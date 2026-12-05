@@ -43,6 +43,7 @@ var (
 	fDrop    = flag.Float64("drop", 0, "TEST ONLY: drop this share of received FEC packets")
 	fRcvBuf  = flag.Int("rcvbuf", 4<<20, "socket receive buffer, bytes")
 	fKey     = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format)")
+	fKeyFile = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
 )
 
 var ob *obfs // nil: no obfuscation
@@ -420,6 +421,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: fecfwd -c|-s -l host:port -r host:port [-f k:m]")
 		flag.PrintDefaults()
 		os.Exit(2)
+	}
+	if *fKeyFile != "" {
+		b, err := os.ReadFile(*fKeyFile)
+		check(err)
+		*fKey = strings.TrimSpace(string(b))
+		if *fKey == "" {
+			log.Fatalf("-kfile %s: empty", *fKeyFile)
+		}
 	}
 	if *fKey != "" {
 		ob = newObfs(*fKey)
