@@ -1,0 +1,306 @@
+package main
+
+// Wire format, 8-byte header, then the payload:
+//
+//	[0]   type: tData or tParity
+//	[1:5] block sequence number, big endian
+//	[5]   index in the block: data 0..k-1, parity k..k+m-1
+//	[6:8] data:   payload length, big endian
+//	[6]   parity: k (data packets in this block)
+//	[7]   parity: m (parity packets in this block)
+//
+// Data packets go out at once, before their block is complete; nothing waits for FEC.
+// A block closes after k data packets or after the timeout, whichever comes first; then
+// its parity packets go out. A short block gets proportionally fewer parity packets.
+//
+// The Reed-Solomon shard of a data packet is bytes [6:6+size] of its wire buffer: the
+// 2-byte length followed by the payload, zero-padded to the block's largest shard. So a
+// rebuilt shard carries its own length, and no payload is ever copied for encoding.
+
+import (
+	"encoding/binary"
+	"time"
+
+	"github.com/klauspost/reedsolomon"
+)
+
+const (
+	hdrLen    = 8
+	bufSize   = 2048 // per packet buffer; payloads up to bufSize-hdrLen
+	maxShards = 255
+	ringSize  = 512 // blocks the decoder keeps
+	tData     = 0xD1
+	tParity   = 0xF2
+)
+
+// pool hands out packet buffers. Buffers given back with put() become reusable only
+// after release(), i.e. after the pending writes that may still point at them are done.
+// One pool per goroutine: no locking.
+type pool struct{ free, pending [][]byte }
+
+func (p *pool) get() []byte {
+	if n := len(p.free); n > 0 {
+		b := p.free[n-1]
+		p.free = p.free[:n-1]
+		return b
+	}
+	return make([]byte, bufSize)
+}
+func (p *pool) put(b []byte) { p.pending = append(p.pending, b) }
+func (p *pool) release() {
+	p.free = append(p.free, p.pending...)
+	p.pending = p.pending[:0]
+}
+
+type codecs map[int]reedsolomon.Encoder
+
+func (c codecs) get(k, m int) reedsolomon.Encoder {
+	key := k<<8 | m
+	if e, ok := c[key]; ok {
+		return e
+	}
+	e, err := reedsolomon.New(k, m, reedsolomon.WithMaxGoroutines(1))
+	if err != nil {
+		panic(err)
+	}
+	c[key] = e
+	return e
+}
+
+// ---------------------------------------------------------------- encoder
+
+type encoder struct {
+	k, m   int
+	seq    uint32
+	n      int      // data packets in the open block
+	size   int      // largest shard so far (length prefix included)
+	data   [][]byte // wire buffers of the open block, kept until it closes
+	tmp    [][]byte
+	opened time.Time
+	cs     codecs
+	p      *pool
+}
+
+func newEncoder(k, m int, seq uint32, p *pool) *encoder {
+	return &encoder{k: k, m: m, seq: seq, data: make([][]byte, k), tmp: make([][]byte, k+m), cs: codecs{}, p: p}
+}
+
+// add takes a buffer whose payload (n bytes) sits at buf[hdrLen:], fills in the header,
+// emits the data packet and keeps the buffer for the block's parity.
+func (e *encoder) add(buf []byte, n int, emit func([]byte)) {
+	if e.n == 0 {
+		e.opened = time.Now()
+	}
+	buf[0] = tData
+	binary.BigEndian.PutUint32(buf[1:5], e.seq)
+	buf[5] = byte(e.n)
+	binary.BigEndian.PutUint16(buf[6:8], uint16(n))
+	emit(buf[:hdrLen+n])
+	e.data[e.n] = buf
+	if n+2 > e.size {
+		e.size = n + 2
+	}
+	e.n++
+	if e.n == e.k {
+		e.flush(emit)
+	}
+}
+
+// flush closes the open block: computes and emits its parity packets.
+func (e *encoder) flush(emit func([]byte)) {
+	k := e.n
+	if k == 0 {
+		return
+	}
+	m := (e.m*k + e.k - 1) / e.k
+	if m > 0 {
+		size := e.size
+		sh := e.tmp[:k+m]
+		for i := 0; i < k; i++ {
+			b := e.data[i]
+			l := int(binary.BigEndian.Uint16(b[6:8]))
+			clear(b[hdrLen+l : 6+size]) // zero padding; beyond what was sent
+			sh[i] = b[6 : 6+size]
+		}
+		par := make([][]byte, 0, m) // small; m slice headers per block
+		for j := 0; j < m; j++ {
+			pb := e.p.get()
+			sh[k+j] = pb[hdrLen : hdrLen+size]
+			par = append(par, pb)
+		}
+		if err := e.cs.get(k, m).Encode(sh); err != nil {
+			panic(err)
+		}
+		for j, pb := range par {
+			pb[0] = tParity
+			binary.BigEndian.PutUint32(pb[1:5], e.seq)
+			pb[5] = byte(k + j)
+			pb[6] = byte(k)
+			pb[7] = byte(m)
+			emit(pb[:hdrLen+size])
+			e.p.put(pb)
+		}
+	}
+	for i := 0; i < k; i++ {
+		e.p.put(e.data[i])
+		e.data[i] = nil
+	}
+	e.seq++
+	e.n, e.size = 0, 0
+}
+
+// ---------------------------------------------------------------- decoder
+
+type block struct {
+	seq  uint32
+	used bool
+	done bool // all data delivered (received or rebuilt)
+	k, m int  // known once a parity packet arrives
+	size int
+	got  int
+	bufs [256][]byte // indexed by the header's 1-byte index
+}
+
+type decoder struct {
+	ring    [ringSize]block
+	top     uint32
+	started bool
+	cs      codecs
+	p       *pool
+	sh      [][]byte
+	miss    []int
+	// counters
+	delivered, rebuilt, dups, stale, bad uint64
+}
+
+func newDecoder(p *pool) *decoder {
+	return &decoder{cs: codecs{}, p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards)}
+}
+
+func (d *decoder) recycle(b *block, seq uint32) {
+	for i, x := range b.bufs {
+		if x != nil {
+			d.p.put(x)
+			b.bufs[i] = nil
+		}
+	}
+	*b = block{seq: seq, used: true}
+}
+
+// packet handles one received wire packet in buf[:n]. Payloads to deliver go to out.
+// It returns true if it kept buf (the caller must not reuse it).
+func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
+	if n < hdrLen {
+		d.bad++
+		return false
+	}
+	typ, seq, idx := buf[0], binary.BigEndian.Uint32(buf[1:5]), int(buf[5])
+	if d.started {
+		if diff := int32(seq - d.top); diff > 0 {
+			d.top = seq
+		} else if -diff >= ringSize/2 {
+			// Too old, or the sender restarted with a new sequence: follow it if far off.
+			if -diff < ringSize {
+				d.stale++
+				return false
+			}
+			d.top = seq
+		}
+	} else {
+		d.top, d.started = seq, true
+	}
+	b := &d.ring[seq%ringSize]
+	if !b.used || b.seq != seq {
+		d.recycle(b, seq)
+	}
+	if b.bufs[idx] != nil {
+		d.dups++
+		return false
+	}
+	switch typ {
+	case tData:
+		l := int(binary.BigEndian.Uint16(buf[6:8]))
+		if l != n-hdrLen || (b.k > 0 && idx >= b.k) {
+			d.bad++
+			return false
+		}
+		b.bufs[idx] = buf
+		b.got++
+		if !b.done {
+			out(buf[hdrLen:n])
+			d.delivered++
+		}
+	case tParity:
+		k, m := int(buf[6]), int(buf[7])
+		if k == 0 || m == 0 || k+m > maxShards || idx < k || idx >= k+m || (b.k > 0 && (b.k != k || b.m != m)) {
+			d.bad++
+			return false
+		}
+		b.k, b.m, b.size = k, m, n-hdrLen
+		b.bufs[idx] = buf
+		b.got++
+	default:
+		d.bad++
+		return false
+	}
+	if b.k > 0 && !b.done && b.got >= b.k {
+		d.rebuild(b, out)
+	}
+	return true
+}
+
+func (d *decoder) rebuild(b *block, out func([]byte)) {
+	k, m, size := b.k, b.m, b.size
+	miss := d.miss[:0]
+	for i := 0; i < k; i++ {
+		if b.bufs[i] == nil {
+			miss = append(miss, i)
+		}
+	}
+	b.done = true
+	if len(miss) == 0 {
+		return
+	}
+	sh := d.sh[:k+m]
+	for i := 0; i < k+m; i++ {
+		x := b.bufs[i]
+		switch {
+		case x == nil && i < k:
+			nb := d.p.get()
+			b.bufs[i] = nb
+			sh[i] = nb[6:6] // empty with capacity: the library fills it in place
+		case x == nil:
+			sh[i] = nil
+		case i < k:
+			l := int(binary.BigEndian.Uint16(x[6:8]))
+			if 2+l > size {
+				d.bad++
+				return
+			}
+			clear(x[hdrLen+l : 6+size])
+			sh[i] = x[6 : 6+size]
+		default:
+			sh[i] = x[hdrLen : hdrLen+size]
+		}
+	}
+	if err := d.cs.get(k, m).ReconstructData(sh); err != nil {
+		d.bad++
+		return
+	}
+	for _, i := range miss {
+		x := b.bufs[i]
+		if len(sh[i]) != size || &sh[i][0] != &x[6] { // must be filled in place, as asked
+			d.bad++
+			continue
+		}
+		l := int(binary.BigEndian.Uint16(x[6:8]))
+		if 2+l > size {
+			d.bad++
+			continue
+		}
+		x[0], x[5] = tData, byte(i)
+		binary.BigEndian.PutUint32(x[1:5], b.seq)
+		out(x[hdrLen : hdrLen+l])
+		d.rebuilt++
+	}
+}

@@ -1,0 +1,50 @@
+# fecfwd
+
+A lean forward-error-correction (FEC) forwarder for UDP tunnels such as WireGuard over lossy links. It does the same job as [UDPspeeder](https://github.com/wangyu-/UDPspeeder) in mode 1, with about a third of the CPU per Mbit/s.
+
+**Status: prototype.** Tested on loopback only (unit tests plus a GL-MT5000). It isn't wire-compatible with UDPspeeder, and it hasn't carried live traffic yet.
+
+## Use
+
+```sh
+# server (e.g. the hub): clients reach UDP FEC_PORT, WireGuard listens on 51820
+fecfwd -s -l 0.0.0.0:FEC_PORT -r 127.0.0.1:51820 -f 20:10
+
+# client (e.g. the router on the lossy side): WireGuard's peer endpoint is 127.0.0.1:LOCAL_PORT
+fecfwd -c -l 127.0.0.1:LOCAL_PORT -r HUB_IP:FEC_PORT -f 20:1
+```
+
+`-f k:m` is what *this end* adds to what it sends: m parity packets for every k data packets. Put the heavy ratio on the end that sends into the lossy direction. Other flags: `-timeout` (close a part-filled block, default 4 ms), `-stats 10s` (log counters), `-rcvbuf`, and `-drop 0.15` (test only: drop that share of received packets).
+
+## How it works
+
+- Data packets go out at once. Parity follows when a block has k packets, or when the timeout closes a short block (which then gets proportionally fewer parity packets). Nothing waits for FEC unless a packet is lost.
+- The decoder delivers each data packet on arrival. Once a block has k of its packets, it rebuilds any missing data packets and delivers them.
+- Reed-Solomon comes from [klauspost/reedsolomon](https://github.com/klauspost/reedsolomon), with NEON on ARM64 and AVX2/GFNI on x86.
+- Socket I/O is batched (recvmmsg/sendmmsg via `golang.org/x/net/ipv4`). Payloads are never copied in user space: the received buffer becomes the wire packet and the Reed-Solomon shard (see the format comment in [fec.go](fec.go)).
+- Each direction runs in its own goroutine. On the server, each client has its own encode goroutine and its own socket to WireGuard, so WireGuard sees one endpoint per client.
+- The client's socket to the server is unconnected, so a new WAN address (e.g. a PPPoE re-dial) is used on the next packet.
+
+## Measured on a GL-MT5000 (4 × Cortex-A53, 2.0 GHz), loopback, 1300-byte packets
+
+Same loopback harness and roles for both programs: iperf3 → client (`-f 20:1`, decodes) → server (`-f 20:10`, encodes) → iperf3, in the server-to-client direction. CPU is % of one core per process, read from `/proc`; fecfwd's can exceed 100 % because the Go runtime uses several threads. Measured 2026-12-05 with UDPspeeder 20230206.
+
+| Data rate | UDPspeeder: server / client % | fecfwd: server / client % | fecfwd with 15 % loss: client %, residual loss |
+|---|---|---|---|
+| 50 Mbit/s | 53 / 30 | 27 / 19 | 24, 0.07 % |
+| 100 Mbit/s | (capped at 87) | 44 / 31 | 40, 0.18 % |
+| 200 Mbit/s | — | 80 / 55 | 70, 0.49 % |
+| Ceiling | **87 Mbit/s** | **~250 Mbit/s** | |
+
+## Before live use
+
+- **No obfuscation.** The header is plain, with a fixed type byte, which is an easy fingerprint. UDPspeeder has options for this (a key and packet obscuring); fecfwd needs something similar, such as a keyed XOR of the header, before it goes on the open Internet.
+- IPv4 only.
+- No authentication: anyone can open a server session (WireGuard still rejects what isn't from its peers). Idle sessions close after 10 minutes, but their goroutines stay.
+
+## Build
+
+```sh
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o fecfwd-arm64 .
+go test ./...
+```
