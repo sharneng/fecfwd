@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"testing"
+	"time"
 )
 
 // run sends count payloads through an encoder and a decoder, dropping wire packets
@@ -62,17 +64,29 @@ func TestNoLoss(t *testing.T) {
 func TestUpToMLossesPerBlock(t *testing.T) {
 	for _, km := range [][2]int{{20, 10}, {20, 1}, {10, 5}, {1, 1}} {
 		k, m := km[0], km[1]
+		const count = 997 // ends in a short block
 		lost := map[uint32]map[int]bool{}
+		var first uint32
 		drop := func(blk uint32, idx int) bool {
+			if len(lost) == 0 {
+				first = blk
+			}
 			if lost[blk] == nil {
+				// The short last block has k' data and m' = ceil(m*k'/k) parity packets,
+				// numbered 0..k'+m'-1, so it can only take m' losses.
+				kk, mm := k, m
+				if int(blk-first) == (count-1)/k {
+					kk = count - (count-1)/k*k
+					mm = (m*kk + k - 1) / k
+				}
 				lost[blk] = map[int]bool{}
-				for len(lost[blk]) < m {
-					lost[blk][rand.IntN(k+m)] = true
+				for len(lost[blk]) < mm {
+					lost[blk][rand.IntN(kk+mm)] = true
 				}
 			}
 			return lost[blk][idx]
 		}
-		sent, got, d := run(t, k, m, 997, randSize, drop) // 997: ends in a short block
+		sent, got, d := run(t, k, m, count, randSize, drop)
 		for p := range sent {
 			if got[p] != 1 {
 				t.Fatalf("%d:%d: payload delivered %d times (rebuilt %d, bad %d)", k, m, got[p], d.rebuilt, d.bad)
@@ -152,5 +166,30 @@ func TestObfsRoundTrip(t *testing.T) {
 	}
 	if len(sizes) < obfsMax {
 		t.Fatalf("padding sizes seen: %d", len(sizes))
+	}
+}
+
+// A reaped session's socket is closed; its encode loop must end, not spin on the error.
+func TestEncodeLoopEndsOnClose(t *testing.T) {
+	src, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	done := make(chan struct{})
+	go func() {
+		encodeLoop(newSock(src), newSock(dst), func() net.Addr { return dst.LocalAddr() }, 20, 10, nil)
+		close(done)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	src.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("encodeLoop still running after its socket was closed")
 	}
 }

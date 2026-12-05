@@ -183,6 +183,9 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, onSrc func(net.Addr
 				p.release()
 				continue
 			}
+			if errors.Is(err, net.ErrClosed) {
+				return // session reaped
+			}
 			log.Printf("read: %v", err)
 			time.Sleep(10 * time.Millisecond)
 			continue
@@ -363,8 +366,8 @@ func server(k, m int) {
 }
 
 // reap closes sessions idle for 10 minutes (a client that re-dialled has a new address).
-// Closing the socket ends its encode loop with errors; it then only sleeps and retries,
-// so the goroutine stays, but it's idle. Good enough for a handful of clients.
+// Closing the socket ends the session's encode loop (net.ErrClosed). Before 2026-12-06 the
+// loop logged and retried every 10 ms forever instead (found on a live hub: ~100 log lines/s).
 func reap(mu *sync.Mutex, sessions map[netip.AddrPort]*session) {
 	for range time.Tick(time.Minute) {
 		cut := time.Now().Add(-10 * time.Minute).Unix()
