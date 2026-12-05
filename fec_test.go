@@ -123,3 +123,34 @@ func BenchmarkEncode20x10(b *testing.B) {
 		p.release()
 	}
 }
+
+func TestObfsRoundTrip(t *testing.T) {
+	o := newObfs("test key")
+	o2 := newObfs("other key")
+	sizes := map[int]bool{}
+	for i := 0; i < 2000; i++ {
+		inner := make([]byte, hdrLen+rand.IntN(1400))
+		for j := range inner {
+			inner[j] = byte(rand.Uint32())
+		}
+		inner[0] = []byte{tData, tParity}[i%2]
+		w := o.wrap(make([]byte, bufSize+obfsOvh+1), inner)
+		sizes[len(w)-len(inner)] = true
+		if bytes.Equal(w[obfsPre:obfsPre+hdrLen], inner[:hdrLen]) {
+			t.Fatal("header not masked")
+		}
+		buf := make([]byte, bufSize+obfsOvh+1)
+		copy(buf, w)
+		if n := o.unwrap(buf, len(w)); n != len(inner) || !bytes.Equal(buf[:n], inner) {
+			t.Fatalf("round trip failed: %d vs %d", n, len(inner))
+		}
+		copy(buf, w)
+		if n := o2.unwrap(buf, len(w)); n >= 0 && i < 50 {
+			// a wrong key passes the checks only by chance (about 1 in 128 × 16/256)
+			t.Logf("wrong key accepted once (by chance)")
+		}
+	}
+	if len(sizes) < obfsMax {
+		t.Fatalf("padding sizes seen: %d", len(sizes))
+	}
+}

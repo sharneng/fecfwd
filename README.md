@@ -34,11 +34,14 @@ Same loopback harness and roles for both programs: iperf3 → client (`-f 20:1`,
 | 50 Mbit/s | 53 / 30 | 27 / 19 | 24, 0.07 % |
 | 100 Mbit/s | (capped at 87) | 44 / 31 | 40, 0.18 % |
 | 200 Mbit/s | — | 80 / 55 | 70, 0.49 % |
-| Ceiling | **87 Mbit/s** | **~250 Mbit/s** | |
+| Ceiling | **87 Mbit/s** | **~250 Mbit/s** (~236 with `-k`) | |
+
+## Obfuscation (`-k KEY`)
+
+Not encryption (the payload is already WireGuard ciphertext); it hides the fixed bytes and sizes. Each wire packet gets a random 2-byte salt; the first 24 bytes (fecfwd's header and WireGuard's own 16-byte header) are XORed with SHA-256(key | salt), precomputed for all 65,536 salts at start-up (under a second on an A53); 0–15 random bytes of padding follow, with their count masked in the last byte. A packet that doesn't unmask to a valid type is dropped before any session is created. Both ends need the same key; without `-k` the wire format is plain. Cost on the MT5000: 5–10 % more CPU, ceiling ~236 instead of ~250 Mbit/s.
 
 ## Before live use
 
-- **No obfuscation.** The header is plain, with a fixed type byte, which is an easy fingerprint. UDPspeeder has options for this (a key and packet obscuring); fecfwd needs something similar, such as a keyed XOR of the header, before it goes on the open Internet.
 - IPv4 only.
 - No authentication: anyone can open a server session (WireGuard still rejects what isn't from its peers). Idle sessions close after 10 minutes, but their goroutines stay.
 

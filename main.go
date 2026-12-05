@@ -42,7 +42,10 @@ var (
 	fStats   = flag.Duration("stats", 0, "log counters at this interval (0: never)")
 	fDrop    = flag.Float64("drop", 0, "TEST ONLY: drop this share of received FEC packets")
 	fRcvBuf  = flag.Int("rcvbuf", 4<<20, "socket receive buffer, bytes")
+	fKey     = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format)")
 )
+
+var ob *obfs // nil: no obfuscation
 
 type counters struct {
 	in, out, enc, flushed atomic.Uint64
@@ -95,12 +98,20 @@ type writer struct {
 	s    sock
 	msgs []ipv4.Message
 	n    int
+	ob   *obfs // set on the wire side: packets are copied in wire form into obuf
+	obuf [][]byte
 }
 
-func newWriter(s sock) *writer {
-	w := &writer{s: s, msgs: make([]ipv4.Message, 4*batch)}
+func newWriter(s sock, o *obfs) *writer {
+	w := &writer{s: s, msgs: make([]ipv4.Message, 4*batch), ob: o}
 	for i := range w.msgs {
 		w.msgs[i].Buffers = make([][]byte, 1)
+	}
+	if o != nil {
+		w.obuf = make([][]byte, len(w.msgs))
+		for i := range w.obuf {
+			w.obuf[i] = make([]byte, bufSize+obfsOvh+1)
+		}
 	}
 	return w
 }
@@ -110,8 +121,19 @@ func (w *writer) add(b []byte, to net.Addr) {
 		w.flush()
 	}
 	m := &w.msgs[w.n]
+	if w.ob != nil {
+		b = w.ob.wrap(w.obuf[w.n], b)
+	}
 	m.Buffers[0], m.Addr = b, to
 	w.n++
+}
+
+// unwire turns a received wire packet into the plain inner packet; -1: not ours.
+func unwire(buf []byte, n int) int {
+	if ob == nil {
+		return n
+	}
+	return ob.unwrap(buf, n)
 }
 
 func (w *writer) flush() {
@@ -136,7 +158,7 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, onSrc func(net.Addr
 	p := &pool{}
 	e := newEncoder(k, m, rand.Uint32(), p)
 	r := newReader(src, hdrLen)
-	w := newWriter(dst)
+	w := newWriter(dst, ob)
 	var addr net.Addr
 	emit := func(b []byte) { w.add(b, addr) }
 	deadline := false
@@ -220,7 +242,7 @@ func client(k, m int) {
 	p := &pool{}
 	d := newDecoder(p)
 	r := newReader(remote, 0)
-	w := newWriter(local)
+	w := newWriter(local, nil)
 	var to net.Addr
 	out := func(b []byte) { w.add(b, to) }
 	go stats(d)
@@ -242,8 +264,12 @@ func client(k, m int) {
 			if !ok || unmapped(ua) != server || lossy() {
 				continue
 			}
+			ln := unwire(r.bufs[i], msg.N)
+			if ln < 0 {
+				continue
+			}
 			ctr.in.Add(1)
-			if d.packet(r.bufs[i], msg.N, out) {
+			if d.packet(r.bufs[i], ln, out) {
 				r.take(i)
 			}
 		}
@@ -294,6 +320,10 @@ func server(k, m int) {
 			if !ok || lossy() {
 				continue
 			}
+			ln := unwire(r.bufs[i], msg.N)
+			if ln < 0 {
+				continue // not ours: no session for it
+			}
 			ap := unmapped(ua)
 			mu.Lock()
 			s := sessions[ap]
@@ -305,7 +335,7 @@ func server(k, m int) {
 					continue
 				}
 				s = &session{local: newSock(c), d: newDecoder(p), peer: ua}
-				s.w = newWriter(s.local)
+				s.w = newWriter(s.local, nil)
 				sw := s.w
 				s.out = func(b []byte) { sw.add(b, nil) }
 				sessions[ap] = s
@@ -316,7 +346,7 @@ func server(k, m int) {
 			mu.Unlock()
 			s.active.Store(now)
 			ctr.in.Add(1)
-			if s.d.packet(r.bufs[i], msg.N, s.out) {
+			if s.d.packet(r.bufs[i], ln, s.out) {
 				r.take(i)
 			}
 			if s.w.n > 0 && (len(touched) == 0 || touched[len(touched)-1] != s) {
@@ -390,6 +420,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: fecfwd -c|-s -l host:port -r host:port [-f k:m]")
 		flag.PrintDefaults()
 		os.Exit(2)
+	}
+	if *fKey != "" {
+		ob = newObfs(*fKey)
 	}
 	if *fClient {
 		client(k, m)
