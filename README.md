@@ -2,7 +2,7 @@
 
 A lean forward-error-correction (FEC) forwarder for UDP tunnels such as WireGuard over lossy links. It does the same job as [UDPspeeder](https://github.com/wangyu-/UDPspeeder) in mode 1, with about a third of the CPU per Mbit/s.
 
-**Status: prototype.** Tested on loopback only (unit tests plus a GL-MT5000). It isn't wire-compatible with UDPspeeder, and it hasn't carried live traffic yet.
+**Status: in use.** Since 2026-12-06 it carries a live WireGuard tunnel between a GL-MT5000 (client) and an x86_64 hub (server), with `-kfile`. It isn't wire-compatible with UDPspeeder.
 
 ## Use
 
@@ -40,10 +40,10 @@ Same loopback harness and roles for both programs: iperf3 → client (`-f 20:1`,
 
 Not encryption (the payload is already WireGuard ciphertext); it hides the fixed bytes and sizes. Each wire packet gets a random 2-byte salt; the first 24 bytes (fecfwd's header and WireGuard's own 16-byte header) are XORed with SHA-256(key | salt), precomputed for all 65,536 salts at start-up (under a second on an A53); 0–15 random bytes of padding follow, with their count masked in the last byte. A packet that doesn't unmask to a valid type is dropped before any session is created. Both ends need the same key; without `-k` the wire format is plain. Cost on the MT5000: 5–10 % more CPU, ceiling ~236 instead of ~250 Mbit/s.
 
-## Before live use
+## Known limits
 
 - IPv4 only.
-- No authentication: anyone can open a server session (WireGuard still rejects what isn't from its peers). Idle sessions close after 10 minutes, but their goroutines stay.
+- No authentication: without `-k` anyone can open a server session; with it, a random packet still passes about 1 time in 2,000 (WireGuard then rejects the payload). Idle sessions close after 10 minutes, but their goroutines stay.
 
 ## Build
 
