@@ -19,8 +19,11 @@ import (
 	"log"
 	"math/rand/v2"
 	"net"
+	"net/http"
+	_ "net/http/pprof"
 	"net/netip"
 	"os"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +47,7 @@ var (
 	fRcvBuf  = flag.Int("rcvbuf", 4<<20, "socket receive buffer, bytes")
 	fKey     = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format)")
 	fKeyFile = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
+	fPprof   = flag.String("pprof", "", "DEBUG: serve net/http/pprof on this address, e.g. 127.0.0.1:6060")
 )
 
 var ob *obfs // nil: no obfuscation
@@ -392,8 +396,29 @@ func stats(d *decoder) {
 		if d != nil { // racy read of plain counters: only for a rough log line
 			s += fmt.Sprintf(" delivered %d rebuilt %d dups %d stale %d bad %d", d.delivered, d.rebuilt, d.dups, d.stale, d.bad)
 		}
-		log.Print(s)
+		log.Print(s + memLine())
 	}
+}
+
+var memSamples = []metrics.Sample{
+	{Name: "/gc/heap/live:bytes"},
+	{Name: "/gc/heap/goal:bytes"},
+	{Name: "/memory/classes/heap/objects:bytes"},
+	{Name: "/memory/classes/heap/free:bytes"},
+	{Name: "/memory/classes/heap/released:bytes"},
+	{Name: "/memory/classes/heap/stacks:bytes"},
+	{Name: "/memory/classes/total:bytes"},
+	{Name: "/gc/cycles/total:gc-cycles"},
+}
+
+// memLine reports the Go runtime's memory in MB: live heap, GC goal, heap in use
+// (live + garbage), free but not returned, returned to the OS, stacks, all mapped,
+// plus packet buffers allocated so far and GC cycles.
+func memLine() string {
+	metrics.Read(memSamples)
+	mb := func(i int) float64 { return float64(memSamples[i].Value.Uint64()) / (1 << 20) }
+	return fmt.Sprintf(" | MB live %.1f goal %.1f objs %.1f free %.1f released %.1f stacks %.1f mapped %.1f | bufs %d gc %d",
+		mb(0), mb(1), mb(2), mb(3), mb(4), mb(5), mb(6), bufsMade.Load(), memSamples[7].Value.Uint64())
 }
 
 // unmapped gives a comparable address: ReadBatch reports IPv4 sources as IPv4-mapped IPv6.
@@ -435,6 +460,9 @@ func main() {
 	}
 	if *fKey != "" {
 		ob = newObfs(*fKey)
+	}
+	if *fPprof != "" {
+		go func() { log.Print(http.ListenAndServe(*fPprof, nil)) }()
 	}
 	if *fClient {
 		client(k, m)

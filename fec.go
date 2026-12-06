@@ -19,18 +19,20 @@ package main
 
 import (
 	"encoding/binary"
+	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/reedsolomon"
 )
 
 const (
-	hdrLen    = 8
-	bufSize   = 2048 // per packet buffer; payloads up to bufSize-hdrLen
-	maxShards = 255
-	ringSize  = 512 // blocks the decoder keeps
-	tData     = 0xD1
-	tParity   = 0xF2
+	hdrLen     = 8
+	bufSize    = 2048 // per packet buffer; payloads up to bufSize-hdrLen
+	maxShards  = 255
+	ringSize   = 512 // blocks the decoder tracks (seen masks, for dups and staleness)
+	holdBlocks = 64  // an incomplete block keeps its buffers until this many newer blocks exist
+	tData      = 0xD1
+	tParity    = 0xF2
 )
 
 // pool hands out packet buffers. Buffers given back with put() become reusable only
@@ -44,8 +46,11 @@ func (p *pool) get() []byte {
 		p.free = p.free[:n-1]
 		return b
 	}
+	bufsMade.Add(1)
 	return make([]byte, bufSize)
 }
+
+var bufsMade atomic.Int64    // packet buffers ever allocated, all pools
 func (p *pool) put(b []byte) { p.pending = append(p.pending, b) }
 func (p *pool) release() {
 	p.free = append(p.free, p.pending...)
@@ -59,7 +64,7 @@ func (c codecs) get(k, m int) reedsolomon.Encoder {
 	if e, ok := c[key]; ok {
 		return e
 	}
-	e, err := reedsolomon.New(k, m, reedsolomon.WithMaxGoroutines(1))
+	e, err := reedsolomon.New(k, m, reedsolomon.WithMaxGoroutines(1), reedsolomon.WithInversionCache(false))
 	if err != nil {
 		panic(err)
 	}
@@ -152,14 +157,19 @@ func (e *encoder) flush(emit func([]byte)) {
 // ---------------------------------------------------------------- decoder
 
 type block struct {
-	seq  uint32
-	used bool
-	done bool // all data delivered (received or rebuilt)
-	k, m int  // known once a parity packet arrives
-	size int
-	got  int
-	bufs [256][]byte // indexed by the header's 1-byte index
+	seq     uint32
+	used    bool
+	done    bool // all data delivered (received or rebuilt)
+	evicted bool // left incomplete too long: its buffers were dropped
+	k, m    int  // known once a parity packet arrives
+	size    int
+	got     int
+	seen    [4]uint64    // indices received, by the header's 1-byte index
+	bufs    *[256][]byte // received buffers; only while the block is open (nil otherwise)
 }
+
+func (b *block) has(i int) bool { return b.seen[i>>6]&(1<<(i&63)) != 0 }
+func (b *block) mark(i int)     { b.seen[i>>6] |= 1 << (i & 63) }
 
 type decoder struct {
 	ring    [ringSize]block
@@ -167,6 +177,7 @@ type decoder struct {
 	started bool
 	cs      codecs
 	p       *pool
+	slots   []*[256][]byte // free slot arrays for open blocks
 	sh      [][]byte
 	miss    []int
 	// counters
@@ -177,14 +188,42 @@ func newDecoder(p *pool) *decoder {
 	return &decoder{cs: codecs{}, p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards)}
 }
 
-func (d *decoder) recycle(b *block, seq uint32) {
+// drop gives back a block's buffers (via the pool: a pending write may still point at
+// them) and its slot array. The seen mask stays, so late packets still count as dups.
+func (d *decoder) drop(b *block) {
+	if b.bufs == nil {
+		return
+	}
 	for i, x := range b.bufs {
 		if x != nil {
 			d.p.put(x)
 			b.bufs[i] = nil
 		}
 	}
+	d.slots = append(d.slots, b.bufs)
+	b.bufs = nil
+}
+
+func (d *decoder) recycle(b *block, seq uint32) {
+	d.drop(b)
 	*b = block{seq: seq, used: true}
+}
+
+// advance moves top to seq, evicting the buffers of blocks that fall holdBlocks behind:
+// a block that hasn't completed by then is given up on (its later data still gets delivered).
+func (d *decoder) advance(seq uint32) {
+	steps := seq - d.top
+	if steps > ringSize {
+		steps = ringSize
+	}
+	for s := seq - steps + 1; s != seq+1; s++ {
+		b := &d.ring[(s-holdBlocks)%ringSize]
+		if b.used && b.seq == s-holdBlocks && b.bufs != nil {
+			d.drop(b)
+			b.evicted = true
+		}
+	}
+	d.top = seq
 }
 
 // packet handles one received wire packet in buf[:n]. Payloads to deliver go to out.
@@ -197,7 +236,7 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 	typ, seq, idx := buf[0], binary.BigEndian.Uint32(buf[1:5]), int(buf[5])
 	if d.started {
 		if diff := int32(seq - d.top); diff > 0 {
-			d.top = seq
+			d.advance(seq)
 		} else if -diff >= ringSize/2 {
 			// Too old, or the sender restarted with a new sequence: follow it if far off.
 			if -diff < ringSize {
@@ -213,7 +252,7 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 	if !b.used || b.seq != seq {
 		d.recycle(b, seq)
 	}
-	if b.bufs[idx] != nil {
+	if b.has(idx) {
 		d.dups++
 		return false
 	}
@@ -224,11 +263,13 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 			d.bad++
 			return false
 		}
-		b.bufs[idx] = buf
-		b.got++
+		b.mark(idx)
 		if !b.done {
 			out(buf[hdrLen:n])
 			d.delivered++
+		}
+		if b.done || b.evicted {
+			return false // nothing left to rebuild: don't keep it
 		}
 	case tParity:
 		k, m := int(buf[6]), int(buf[7])
@@ -236,15 +277,28 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 			d.bad++
 			return false
 		}
+		b.mark(idx)
+		if b.done || b.evicted {
+			return false
+		}
 		b.k, b.m, b.size = k, m, n-hdrLen
-		b.bufs[idx] = buf
-		b.got++
 	default:
 		d.bad++
 		return false
 	}
-	if b.k > 0 && !b.done && b.got >= b.k {
+	if b.bufs == nil {
+		if n := len(d.slots); n > 0 {
+			b.bufs = d.slots[n-1]
+			d.slots = d.slots[:n-1]
+		} else {
+			b.bufs = new([256][]byte)
+		}
+	}
+	b.bufs[idx] = buf
+	b.got++
+	if b.k > 0 && b.got >= b.k {
 		d.rebuild(b, out)
+		d.drop(b)
 	}
 	return true
 }

@@ -1,2 +1,4 @@
 /fecfwd
 /fecfwd-*
+/bench/out/
+/bench/fecfwd*

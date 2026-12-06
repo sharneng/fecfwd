@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -114,6 +116,78 @@ func TestRandomLoss(t *testing.T) {
 	}
 }
 
+// held counts the packet buffers the decoder still keeps.
+func (d *decoder) held() int {
+	n := 0
+	for i := range d.ring {
+		if b := d.ring[i].bufs; b != nil {
+			for _, x := range b {
+				if x != nil {
+					n++
+				}
+			}
+		}
+	}
+	return n
+}
+
+// A completed block must give its buffers back at once, and an incomplete one once it
+// is holdBlocks behind: the decoder keeps only what it may still need.
+func TestDecoderReleasesBuffers(t *testing.T) {
+	for _, loss := range []float64{0, 0.15, 0.6} {
+		sent, got, d := run(t, 20, 10, 20000, randSize, func(uint32, int) bool { return rand.Float64() < loss })
+		// at most holdBlocks incomplete blocks of up to 29 buffers, plus the open one
+		if h := d.held(); h > (holdBlocks+1)*29 {
+			t.Fatalf("loss %.2f: decoder holds %d buffers", loss, h)
+		} else {
+			t.Logf("loss %.2f: holds %d buffers, delivered %d of %d", loss, h, len(got), len(sent))
+		}
+		for p := range got {
+			if sent[p] == 0 || got[p] != 1 {
+				t.Fatalf("loss %.2f: wrong or duplicate payload", loss)
+			}
+		}
+	}
+}
+
+// Packets of a block that was given up on are still delivered (data) or ignored
+// (parity), never kept, and a repeat is still a dup.
+func TestLateAfterEviction(t *testing.T) {
+	p := &pool{}
+	d := newDecoder(p)
+	var got []string
+	out := func(b []byte) { got = append(got, string(b)) }
+	pkt := func(seq uint32, idx int, typ byte, payload string) bool {
+		b := p.get()
+		b[0] = typ
+		binary.BigEndian.PutUint32(b[1:5], seq)
+		b[5] = byte(idx)
+		if typ == tData {
+			binary.BigEndian.PutUint16(b[6:8], uint16(len(payload)))
+		} else {
+			b[6], b[7] = 2, 1
+		}
+		copy(b[hdrLen:], payload)
+		return d.packet(b, hdrLen+len(payload), out)
+	}
+	if !pkt(100, 0, tData, "a") { // block 100 open: kept
+		t.Fatal("open block's packet not kept")
+	}
+	pkt(100+holdBlocks, 0, tData, "x") // block 100 now evicted
+	if d.ring[100%ringSize].bufs != nil || !d.ring[100%ringSize].evicted {
+		t.Fatal("block not evicted")
+	}
+	if pkt(100, 1, tData, "b") {
+		t.Fatal("late packet kept by an evicted block")
+	}
+	if pkt(100, 1, tData, "b"); d.dups != 1 {
+		t.Fatalf("dups %d, want 1", d.dups)
+	}
+	if strings.Join(got, ",") != "a,x,b" {
+		t.Fatalf("delivered %q", got)
+	}
+}
+
 func TestRebuiltBytesExact(t *testing.T) {
 	sent, got, _ := run(t, 4, 2, 4, func(i int) int { return []int{1300, 17, 900, 3}[i] }, func(_ uint32, idx int) bool { return idx == 1 || idx == 3 })
 	for p := range sent {
@@ -135,6 +209,42 @@ func BenchmarkEncode20x10(b *testing.B) {
 		copy(buf[hdrLen:], payload)
 		e.add(buf, 1300, emit)
 		p.release()
+	}
+}
+
+// Decoding 20:10 with 10 % loss: per data packet delivered.
+func BenchmarkDecode20x10Loss10(b *testing.B) {
+	ep, dp := &pool{}, &pool{}
+	e := newEncoder(20, 10, 1, ep)
+	d := newDecoder(dp)
+	payload := bytes.Repeat([]byte{0xAB}, 1300)
+	var wire [][]byte
+	emit := func(x []byte) {
+		if rand.Float64() >= 0.10 {
+			wire = append(wire, append([]byte(nil), x...))
+		}
+	}
+	for i := 0; i < 30000; i++ { // pre-encode a looping stream
+		buf := ep.get()
+		copy(buf[hdrLen:], payload)
+		e.add(buf, 1300, emit)
+		ep.release()
+	}
+	out := func([]byte) {}
+	b.SetBytes(1300)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w := wire[i%len(wire)]
+		if i%len(wire) == 0 && i > 0 {
+			d = newDecoder(dp) // the stream repeats its sequence numbers
+		}
+		x := dp.get()
+		copy(x, w)
+		if !d.packet(x, len(w), out) {
+			dp.put(x)
+		}
+		dp.release()
 	}
 }
 
