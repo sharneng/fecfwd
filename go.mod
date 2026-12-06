@@ -2,6 +2,8 @@ module github.com/sharneng/fecfwd
 
 go 1.26.0
 
+toolchain go1.27.2
+
 require (
 	github.com/klauspost/reedsolomon v1.14.2
 	golang.org/x/net v0.63.0
