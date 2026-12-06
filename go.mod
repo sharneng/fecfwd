@@ -1,4 +1,4 @@
-module fecfwd
+module github.com/sharneng/fecfwd
 
 go 1.26.0
 

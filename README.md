@@ -48,6 +48,7 @@ Not encryption (the payload is already WireGuard ciphertext); it hides the fixed
 ## Build
 
 ```sh
+go install github.com/sharneng/fecfwd@latest   # or, from a checkout:
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o fecfwd-arm64 .
 go test ./...
 ```
