@@ -19,8 +19,6 @@ import (
 	"log"
 	"math/rand/v2"
 	"net"
-	"net/http"
-	_ "net/http/pprof"
 	"net/netip"
 	"os"
 	"runtime/metrics"
@@ -47,10 +45,11 @@ var (
 	fRcvBuf  = flag.Int("rcvbuf", 4<<20, "socket receive buffer, bytes")
 	fKey     = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format)")
 	fKeyFile = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
-	fPprof   = flag.String("pprof", "", "DEBUG: serve net/http/pprof on this address, e.g. 127.0.0.1:6060")
 )
 
 var ob *obfs // nil: no obfuscation
+
+var startDebug func() // set by pprof.go in builds with -tags pprof
 
 type counters struct {
 	in, out, enc, flushed atomic.Uint64
@@ -461,8 +460,8 @@ func main() {
 	if *fKey != "" {
 		ob = newObfs(*fKey)
 	}
-	if *fPprof != "" {
-		go func() { log.Print(http.ListenAndServe(*fPprof, nil)) }()
+	if startDebug != nil {
+		startDebug()
 	}
 	if *fClient {
 		client(k, m)

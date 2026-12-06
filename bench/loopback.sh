@@ -1,6 +1,6 @@
 #!/bin/sh
 # In-container loopback load: iperf3 -R through fecfwd client (decodes 20:10) and server (encodes 20:10).
-# Usage (from the repo root, Docker): GOOS=linux CGO_ENABLED=0 go build -o bench/fecfwd . && \
+# Usage (from the repo root, Docker): GOOS=linux CGO_ENABLED=0 go build -tags pprof -o bench/fecfwd . && \
 #   docker run --rm -v "$PWD/bench":/b -e DROP=0.2 -e RATE=100 -e T=240 -e LABEL=x alpine:3.22 /b/loopback.sh
 # Results (logs, pprof heaps, RSS, CPU) land in bench/out/LABEL.
 apk add -q iperf3 socat curl >/dev/null

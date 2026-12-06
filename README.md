@@ -14,7 +14,7 @@ fecfwd -s -l 0.0.0.0:FEC_PORT -r 127.0.0.1:51820 -f 20:10
 fecfwd -c -l 127.0.0.1:LOCAL_PORT -r HUB_IP:FEC_PORT -f 20:1
 ```
 
-`-f k:m` is what *this end* adds to what it sends: m parity packets for every k data packets. Put the heavy ratio on the end that sends into the lossy direction. Other flags: `-timeout` (close a part-filled block, default 4 ms), `-stats 10s` (log counters), `-rcvbuf`, `-drop 0.15` (test only: drop that share of received packets) and `-pprof 127.0.0.1:6060` (debug: serve Go's pprof; `-stats` lines also carry the runtime's memory figures).
+`-f k:m` is what *this end* adds to what it sends: m parity packets for every k data packets. Put the heavy ratio on the end that sends into the lossy direction. Other flags: `-timeout` (close a part-filled block, default 4 ms), `-stats 10s` (log counters), `-rcvbuf`, `-drop 0.15` (test only: drop that share of received packets) and `-pprof 127.0.0.1:6060` (debug, only in builds with `-tags pprof`: serves Go's pprof). `-stats` lines also carry the runtime's memory figures.
 
 ## How it works
 
@@ -40,12 +40,15 @@ Same loopback harness and roles for both programs: iperf3 → client (`-f 20:1`,
 
 The decoder keeps a packet's buffer only while its block is incomplete: a finished block gives its buffers back at once and keeps just a 256-bit mask of the indices it has seen, so late packets still count as duplicates. A block still incomplete 64 blocks later gives up its buffers too; its late data packets are still delivered. Reed-Solomon's inversion cache is off: it keeps one matrix per loss pattern ever seen and never evicts, which grew without bound under real loss (64 MB in 4 minutes at 20 % loss). Without it, rebuilding costs about 20 % more per lost packet in a microbenchmark, but under load the decoder's CPU still went down (less GC work).
 
-Measured 2026-12-06, linux/arm64 container on an Apple M-series Mac, same loopback roles as below, decoder RSS:
+Decoder RSS, same loopback roles as below, measured 2026-12-06:
 
-| Load | Before | After |
-|---|---|---|
-| 100 Mbit/s, 10 % loss, 60 s | 87 MB | — |
-| 100 Mbit/s, 20 % loss, 240 s | 205 MB and rising | 12 MB, flat (1 MB live heap) |
+| Where | Load | Before | After |
+|---|---|---|---|
+| GL-MT5000 | 100–200 Mbit/s, no loss or 15 % loss, 15 s | 48–83 MB | 10–11 MB |
+| GL-MT5000 | 100 Mbit/s, 20 % loss, 120 s | 134 MB | 11 MB (0.9 MB live heap) |
+| linux/arm64 container, Apple M-series | 100 Mbit/s, 20 % loss, 240 s | 205 MB and rising | 12 MB, flat |
+
+On the MT5000, CPU, the ~250 Mbit/s ceiling and residual loss were unchanged (within run-to-run noise).
 
 ## Obfuscation (`-k KEY`)
 
