@@ -19,8 +19,10 @@ package main
 
 import (
 	"encoding/binary"
+	"reflect"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/klauspost/reedsolomon"
 )
@@ -68,8 +70,33 @@ func (c codecs) get(k, m int) reedsolomon.Encoder {
 	if err != nil {
 		panic(err)
 	}
+	noTable16(e)
 	c[key] = e
 	return e
+}
+
+// noTable16 sets reedsolomon's private skip2B flag (v1.14.2: reedSolomon.o.skip2B).
+// Without assembly (e.g. mips), a codec with fewer than 20 shards in all otherwise
+// builds a global 32 MB two-byte multiplication table on first use, and a short block
+// (closed by the timeout) has fewer. Its per-coefficient 128 KB lookups also miss small
+// CPU caches. The SIMD paths (arm64, amd64) never use the table. It returns false if the
+// field has gone (a newer library): fecfwd still works then, with the table. The test
+// TestNoTable16 fails in that case.
+func noTable16(e reedsolomon.Encoder) bool {
+	v := reflect.ValueOf(e)
+	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
+		return false
+	}
+	o := v.Elem().FieldByName("o")
+	if !o.IsValid() || o.Kind() != reflect.Struct {
+		return false
+	}
+	f := o.FieldByName("skip2B")
+	if !f.IsValid() || f.Kind() != reflect.Bool {
+		return false
+	}
+	*(*bool)(unsafe.Pointer(f.UnsafeAddr())) = true
+	return true
 }
 
 // ---------------------------------------------------------------- encoder

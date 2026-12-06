@@ -50,6 +50,8 @@ Decoder RSS, same loopback roles as below, measured 2026-12-06:
 
 On the MT5000, CPU, the ~250 Mbit/s ceiling and residual loss were unchanged (within run-to-run noise).
 
+Without assembly (MIPS, or `-tags noasm`), reedsolomon builds a global 32 MB two-byte multiplication table the first time a codec with fewer than 20 shards in all is used, and a short block (closed by the timeout) has fewer. fecfwd turns that table off on every codec it makes (`noTable16`, which sets the library's private `skip2B` flag; `TestNoTable16` fails if a newer reedsolomon drops it). Short blocks then cost about twice as much maths there, which only matters at low rates, where CPU is plentiful. Pure-Go build, 10 Mbit/s with 10 % loss: RSS 46–51 MB → 12 MB, live heap 32.6 → 0.7 MB.
+
 ## Obfuscation (`-k KEY`)
 
 Not encryption (the payload is already WireGuard ciphertext); it hides the fixed bytes and sizes. Each wire packet gets a random 2-byte salt; the first 24 bytes (fecfwd's header and WireGuard's own 16-byte header) are XORed with SHA-256(key | salt), precomputed for all 65,536 salts at start-up (under a second on an A53); 0–15 random bytes of padding follow, with their count masked in the last byte. A packet that doesn't unmask to a valid type is dropped before any session is created. Both ends need the same key; without `-k` the wire format is plain. Cost on the MT5000: 5–10 % more CPU, ceiling ~236 instead of ~250 Mbit/s.
@@ -57,6 +59,7 @@ Not encryption (the payload is already WireGuard ciphertext); it hides the fixed
 ## Known limits
 
 - IPv4 only.
+- MIPS (e.g. a Ubiquiti ER-X, kernel 4.14): build with Go 1.27.2 or later. Go 1.26.0 binaries crash there at start-up (`futexwakeup ... returned -89`). Without assembly the Reed-Solomon maths is plain Go. ER-X loopback (MIPS 1004Kc, 880 MHz, 1300-byte packets, % of one core): at 10 Mbit/s the 20:10 encoder takes 64 % and the decoder 38 % (44 % with 10 % loss, 0.17 % left unrecovered); UDPspeeder takes 60 % and 45 %. 20 Mbit/s passes without loss (UDPspeeder loses ~23 % there); both saturate around 30 Mbit/s. RSS 4–7 MB per process. Leave memory headroom on 256 MB routers: an ER-X with ~110 MB free ran out of memory (the OOM killer took tailscaled first) when two fecfwd test processes from before the fixes above ran beside its live services.
 - No authentication: without `-k` anyone can open a server session; with it, a random packet still passes about 1 time in 2,000 (WireGuard then rejects the payload). Idle sessions close after 10 minutes, but their goroutines stay.
 
 ## Build
@@ -64,5 +67,7 @@ Not encryption (the payload is already WireGuard ciphertext); it hides the fixed
 ```sh
 go install github.com/sharneng/fecfwd@latest   # or, from a checkout:
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o fecfwd-arm64 .
+GOTOOLCHAIN=go1.27.2 GOOS=linux GOARCH=mipsle GOMIPS=softfloat CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o fecfwd-mipsle .
 go test ./...
+go test -tags noasm ./...   # the pure-Go maths, as on MIPS
 ```

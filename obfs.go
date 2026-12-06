@@ -47,7 +47,7 @@ func newObfs(key string) *obfs {
 func (o *obfs) wrap(dst, inner []byte) []byte {
 	r := rand.Uint64()
 	salt := uint16(r)
-	p := int(r>>16) % obfsMax
+	p := int((r >> 16) % obfsMax) // reduce before int(): int is 32 bits on mips
 	m := o.masks[int(salt)*32:]
 	n := len(inner)
 	dst = dst[:obfsPre+n+p+1]

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/klauspost/reedsolomon"
 )
 
 // run sends count payloads through an encoder and a decoder, dropping wire packets
@@ -188,6 +190,19 @@ func TestLateAfterEviction(t *testing.T) {
 	}
 }
 
+// The reedsolomon internals noTable16 relies on must still be there.
+func TestNoTable16(t *testing.T) {
+	for _, km := range [][2]int{{1, 1}, {4, 2}, {20, 1}, {20, 10}} {
+		e, err := reedsolomon.New(km[0], km[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !noTable16(e) {
+			t.Fatalf("%d:%d: reedsolomon has no o.skip2B any more: update noTable16", km[0], km[1])
+		}
+	}
+}
+
 func TestRebuiltBytesExact(t *testing.T) {
 	sent, got, _ := run(t, 4, 2, 4, func(i int) int { return []int{1300, 17, 900, 3}[i] }, func(_ uint32, idx int) bool { return idx == 1 || idx == 3 })
 	for p := range sent {
@@ -245,6 +260,29 @@ func BenchmarkDecode20x10Loss10(b *testing.B) {
 			dp.put(x)
 		}
 		dp.release()
+	}
+}
+
+// A short block (4 data, 2 parity, 1302-byte shards), with and without the 2-byte table.
+// Without assembly (-tags noasm, mips) the difference shows; with SIMD it doesn't.
+func BenchmarkShortBlock4x2(b *testing.B) {
+	for _, skip := range []bool{false, true} {
+		b.Run(fmt.Sprintf("noTable16=%v", skip), func(b *testing.B) {
+			e, _ := reedsolomon.New(4, 2, reedsolomon.WithMaxGoroutines(1))
+			if skip {
+				noTable16(e)
+			}
+			sh := make([][]byte, 6)
+			for i := range sh {
+				sh[i] = bytes.Repeat([]byte{byte(i + 1)}, 1302)
+			}
+			e.Encode(sh) // builds the table, if used, outside the timing
+			b.SetBytes(4 * 1302)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				e.Encode(sh)
+			}
+		})
 	}
 }
 
