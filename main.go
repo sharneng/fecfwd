@@ -252,7 +252,12 @@ func client(k, m int) {
 	w := newWriter(local, nil)
 	var to net.Addr
 	out := func(b []byte) { w.add(b, to) }
-	go stats(d)
+	var mu sync.Mutex // the decoder's counters, for the stats line
+	go stats(func() (dcount, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return d.counts(), -1
+	})
 	for {
 		n, err := r.read(p)
 		if err != nil {
@@ -265,6 +270,7 @@ func client(k, m int) {
 		} else {
 			continue
 		}
+		mu.Lock()
 		for i := 0; i < n; i++ {
 			msg := &r.msgs[i]
 			ua, ok := msg.Addr.(*net.UDPAddr)
@@ -280,6 +286,7 @@ func client(k, m int) {
 				r.take(i)
 			}
 		}
+		mu.Unlock()
 		w.flush()
 		p.release()
 	}
@@ -307,11 +314,22 @@ func server(k, m int) {
 
 	p := &pool{} // decode side buffers, all sessions
 	r := newReader(pub, 0)
-	var mu sync.Mutex // guards sessions for the reaper
+	// mu guards sessions and their decoders (the reaper and the stats line read them);
+	// the read loop holds it for each batch, uncontended but for those two.
+	var mu sync.Mutex
 	sessions := map[netip.AddrPort]*session{}
+	var closed dcount // counters of reaped sessions
 	var touched []*session
-	go reap(&mu, sessions)
-	go stats(nil)
+	go reap(&mu, sessions, &closed)
+	go stats(func() (dcount, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		c := closed
+		for _, s := range sessions {
+			c.add(s.d.counts())
+		}
+		return c, len(sessions)
+	})
 
 	for {
 		n, err := r.read(p)
@@ -321,6 +339,7 @@ func server(k, m int) {
 			continue
 		}
 		now := time.Now().Unix()
+		mu.Lock()
 		for i := 0; i < n; i++ {
 			msg := &r.msgs[i]
 			ua, ok := msg.Addr.(*net.UDPAddr)
@@ -332,12 +351,10 @@ func server(k, m int) {
 				continue // not ours: no session for it
 			}
 			ap := unmapped(ua)
-			mu.Lock()
 			s := sessions[ap]
 			if s == nil {
 				c, err := net.DialUDP("udp4", nil, wgAddr) // connected: only WireGuard's replies
 				if err != nil {
-					mu.Unlock()
 					log.Printf("new session %v: %v", ap, err)
 					continue
 				}
@@ -350,7 +367,6 @@ func server(k, m int) {
 				peer := ua
 				go encodeLoop(s.local, pub, func() net.Addr { return peer }, k, m, nil)
 			}
-			mu.Unlock()
 			s.active.Store(now)
 			ctr.in.Add(1)
 			if s.d.packet(r.bufs[i], ln, s.out) {
@@ -360,6 +376,7 @@ func server(k, m int) {
 				touched = append(touched, s)
 			}
 		}
+		mu.Unlock()
 		for _, s := range touched {
 			s.w.flush()
 		}
@@ -371,13 +388,14 @@ func server(k, m int) {
 // reap closes sessions idle for 10 minutes (a client that re-dialled has a new address).
 // Closing the socket ends the session's encode loop (net.ErrClosed). Before 2026-12-06 the
 // loop logged and retried every 10 ms forever instead (found on a live hub: ~100 log lines/s).
-func reap(mu *sync.Mutex, sessions map[netip.AddrPort]*session) {
+func reap(mu *sync.Mutex, sessions map[netip.AddrPort]*session, closed *dcount) {
 	for range time.Tick(time.Minute) {
 		cut := time.Now().Add(-10 * time.Minute).Unix()
 		mu.Lock()
 		for ap, s := range sessions {
 			if s.active.Load() < cut {
 				s.local.c.Close()
+				closed.add(s.d.counts()) // keep the server's totals monotonic
 				delete(sessions, ap)
 				log.Printf("session %v closed (idle)", ap)
 			}
@@ -386,14 +404,18 @@ func reap(mu *sync.Mutex, sessions map[netip.AddrPort]*session) {
 	}
 }
 
-func stats(d *decoder) {
+// stats logs the counters every -stats. dec returns the decoder counters (on a server,
+// summed over its live and reaped sessions) and the number of sessions (-1 on a client).
+func stats(dec func() (dcount, int)) {
 	if *fStats <= 0 {
 		return
 	}
 	for range time.Tick(*fStats) {
 		s := fmt.Sprintf("in %d out %d encoded %d short-blocks %d", ctr.in.Load(), ctr.out.Load(), ctr.enc.Load(), ctr.flushed.Load())
-		if d != nil { // racy read of plain counters: only for a rough log line
-			s += fmt.Sprintf(" delivered %d rebuilt %d dups %d stale %d bad %d", d.delivered, d.rebuilt, d.dups, d.stale, d.bad)
+		c, n := dec()
+		s += fmt.Sprintf(" delivered %d rebuilt %d dups %d stale %d bad %d", c.delivered, c.rebuilt, c.dups, c.stale, c.bad)
+		if n >= 0 {
+			s += fmt.Sprintf(" sessions %d", n)
 		}
 		log.Print(s + memLine())
 	}

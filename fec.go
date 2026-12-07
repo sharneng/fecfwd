@@ -217,6 +217,21 @@ type decoder struct {
 	delivered, rebuilt, dups, stale, bad uint64
 }
 
+// dcount is a snapshot of decoder counters, summed over a server's sessions.
+type dcount struct{ delivered, rebuilt, dups, stale, bad uint64 }
+
+func (d *decoder) counts() dcount {
+	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad}
+}
+
+func (a *dcount) add(b dcount) {
+	a.delivered += b.delivered
+	a.rebuilt += b.rebuilt
+	a.dups += b.dups
+	a.stale += b.stale
+	a.bad += b.bad
+}
+
 func newDecoder(p *pool) *decoder {
 	return &decoder{cs: codecs{}, p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards)}
 }
