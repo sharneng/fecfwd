@@ -68,7 +68,8 @@ func TestLossAccounting(t *testing.T) {
 	// k:0 (one-packet blocks): a lost packet is a gap in the block sequence.
 	dropped := 0
 	_, _, d = run(t, 20, 0, 20000, randSize, func(blk uint32, idx int) bool {
-		if blk >= 7+20000-holdBlocks || rand.Float64() >= 0.05 {
+		// not the first block (the decoder starts at the first one it sees), nor the unaccounted tail
+		if blk == 7 || blk >= 7+20000-holdBlocks || rand.Float64() >= 0.05 {
 			return false
 		}
 		dropped++
@@ -165,13 +166,13 @@ func TestResidualModel(t *testing.T) {
 	if r := residual(20, 1, 0.02); r < 0.003 || r > 0.01 {
 		t.Fatalf("residual(20,1,2%%) = %.4f", r)
 	}
-	a := newAdapt(20, 0, 10)
+	a := newAdapt(20, 0, 10, defaultTarget)
 	for m := 1; m <= 10; m++ {
 		if a.pmax[m] <= a.pmax[m-1] {
 			t.Fatal("pmax not increasing")
 		}
 	}
-	t.Logf("20:m handles random loss up to (at %.1f%% residual): %.2f", 100*residualTarget, a.pmax)
+	t.Logf("20:m handles random loss up to (at %.1f%% residual): %.2f", 100*defaultTarget, a.pmax)
 }
 
 type clock struct{ t time.Time }
@@ -190,7 +191,7 @@ func encodeTestReport(e, l, u uint64) []byte {
 // when reports stop; always within [min, max].
 func TestAdaptController(t *testing.T) {
 	c := &clock{time.Unix(1e9, 0)}
-	a := newAdapt(20, 0, 10)
+	a := newAdapt(20, 0, 10, defaultTarget)
 	if a.target(c.now()) != 10 {
 		t.Fatal("no reports: want max")
 	}
@@ -366,5 +367,20 @@ func TestAdaptClosedLoop(t *testing.T) {
 				t.Errorf("%s: avg m %.2f outside the limits", c.name, m)
 			}
 		}
+	}
+}
+
+// -target: a stricter target picks more parity for the same loss, never beyond max.
+func TestTargetOption(t *testing.T) {
+	loose, strict := newAdapt(20, 0, 10, 0.001), newAdapt(20, 0, 10, 0.0001)
+	for _, p := range []float64{0.01, 0.03, 0.05, 0.08} {
+		l, s := loose.pick(p), strict.pick(p)
+		t.Logf("loss %.0f%%: m %d at 0.1%%, %d at 0.01%%", 100*p, l, s)
+		if s < l || s > 10 {
+			t.Fatalf("loss %.2f: strict m %d, loose m %d", p, s, l)
+		}
+	}
+	if strict.pick(0.05) == loose.pick(0.05) {
+		t.Fatal("stricter target changed nothing at 5 % loss")
 	}
 }

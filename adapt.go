@@ -24,10 +24,8 @@ const (
 	tReport     = 0xA7
 	reportLen   = 7
 	reportEvery = 100 * time.Millisecond
-	// The one target: at most this share of data lost after repair. The sender picks m for it
-	// from the measured loss (random-loss model, no margin); measured unrecovered loss above
-	// it (bursts) raises a floor.
-	residualTarget = 0.001
+	// The default target (-target, in %): at most this share of data lost after repair.
+	defaultTarget = 0.001
 	// The loss estimate rises fast (averaging over about upPkts packets) and falls slowly
 	// (time constant downTau, while reports carry packets).
 	upPkts     = 200
@@ -58,7 +56,8 @@ var actr struct{ pkts, msum, atMin, atMax atomic.Uint64 }
 // count() on the encode goroutine.
 type adapt struct {
 	k, min, max int
-	pmax        []float64 // pmax[m]: the highest random loss at which k:m meets residualTarget
+	goal        float64   // the one target: at most this share of data lost after repair
+	pmax        []float64 // pmax[m]: the highest random loss at which k:m meets target
 
 	cur  atomic.Int32 // chosen m
 	last atomic.Int64 // unix nanoseconds of the last report
@@ -72,10 +71,13 @@ type adapt struct {
 	uAcc, dAcc float64 // unrecovered and data packets in the current window
 }
 
-func newAdapt(k, min, max int) *adapt {
-	a := &adapt{k: k, min: min, max: max, pmax: make([]float64, max+1), floor: min}
+// newAdapt: m in [min, max] for blocks of k, aiming at target (share of data lost after
+// repair). m is picked from the measured loss with a random-loss model, no margin; measured
+// unrecovered loss above target (bursts) raises a floor.
+func newAdapt(k, min, max int, target float64) *adapt {
+	a := &adapt{k: k, min: min, max: max, goal: target, pmax: make([]float64, max+1), floor: min}
 	for m := 0; m <= max; m++ {
-		a.pmax[m] = maxLoss(k, m)
+		a.pmax[m] = maxLoss(k, m, target)
 	}
 	a.cur.Store(int32(max))
 	// Start as if the loss were what max is sized for: m comes down gradually.
@@ -105,11 +107,11 @@ func residual(k, m int, p float64) float64 {
 	return r
 }
 
-func maxLoss(k, m int) float64 {
+func maxLoss(k, m int, target float64) float64 {
 	lo, hi := 0.0, 1.0
 	for i := 0; i < 50; i++ {
 		mid := (lo + hi) / 2
-		if residual(k, m, mid) <= residualTarget {
+		if residual(k, m, mid) <= target {
 			lo = mid
 		} else {
 			hi = mid
@@ -180,7 +182,7 @@ func (a *adapt) report(b []byte, now time.Time) {
 	cur := int(a.cur.Load())
 	a.dAcc += float64(de) * float64(a.k) / float64(a.k+cur) // data share of the shards, roughly
 	a.uAcc += float64(du)
-	if a.uAcc > residualTarget*a.dAcc && (a.dAcc >= floorWindow || a.uAcc >= floorEvidence) {
+	if a.uAcc > a.goal*a.dAcc && (a.dAcc >= floorWindow || a.uAcc >= floorEvidence) {
 		// Lost more than the model expected (bursts): one more parity packet for a while.
 		a.floor = min(max(a.floor, cur+1), a.max)
 		a.floorAt = now

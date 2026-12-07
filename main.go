@@ -40,6 +40,7 @@ var (
 	fListen  = flag.String("l", "", "listen address, host:port")
 	fRemote  = flag.String("r", "", "remote address, host:port")
 	fFEC     = flag.String("f", "20:10", "FEC for what this end sends: k:m (m=0: none), or k:min:max to adapt m to the measured loss")
+	fTarget  = flag.Float64("target", 100*defaultTarget, "with -f k:min:max: aim for at most this % of data lost after repair")
 	fTimeout = flag.Duration("timeout", 4*time.Millisecond, "close a partly filled block after this long")
 	fStats   = flag.Duration("stats", 0, "log counters at this interval (0: never)")
 	fDrop    = flag.Float64("drop", 0, "TEST ONLY: drop this share of received FEC packets")
@@ -512,7 +513,7 @@ func adaptFor(k, mmin, mmax int) *adapt {
 	if mmin == mmax {
 		return nil
 	}
-	return newAdapt(k, mmin, mmax)
+	return newAdapt(k, mmin, mmax, *fTarget/100)
 }
 
 // parseFEC reads -f: k:m (fixed, min = max = m) or k:min:max.
@@ -546,6 +547,9 @@ func main() {
 	k, mmin, mmax, err := parseFEC(*fFEC)
 	check(err)
 	adaptive = mmin < mmax
+	if *fTarget <= 0 || *fTarget >= 100 {
+		log.Fatalf("-target %v: want a percentage between 0 and 100, e.g. 0.1", *fTarget)
+	}
 	if *fListen == "" || *fRemote == "" || *fClient == *fServer {
 		fmt.Fprintln(os.Stderr, "usage: fecfwd -c|-s -l host:port -r host:port [-f k:m | k:min:max]")
 		flag.PrintDefaults()
