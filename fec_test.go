@@ -17,7 +17,7 @@ import (
 // chosen by drop(seq, idx), and returns the payloads delivered.
 func run(t *testing.T, k, m, count int, sizes func(i int) int, drop func(blk uint32, idx int) bool) (sent, got map[string]int, d *decoder) {
 	ep, dp := &pool{}, &pool{}
-	e := newEncoder(k, m, 7, ep)
+	e := newEncoder(k, m, 7, ep, nil)
 	d = newDecoder(dp)
 	sent, got = map[string]int{}, map[string]int{}
 	out := func(b []byte) { got[string(b)]++ }
@@ -215,7 +215,7 @@ func TestRebuiltBytesExact(t *testing.T) {
 
 func BenchmarkEncode20x10(b *testing.B) {
 	p := &pool{}
-	e := newEncoder(20, 10, 1, p)
+	e := newEncoder(20, 10, 1, p, nil)
 	payload := bytes.Repeat([]byte{0xAB}, 1300)
 	emit := func([]byte) {}
 	b.SetBytes(1300)
@@ -230,7 +230,7 @@ func BenchmarkEncode20x10(b *testing.B) {
 // Decoding 20:10 with 10 % loss: per data packet delivered.
 func BenchmarkDecode20x10Loss10(b *testing.B) {
 	ep, dp := &pool{}, &pool{}
-	e := newEncoder(20, 10, 1, ep)
+	e := newEncoder(20, 10, 1, ep, nil)
 	d := newDecoder(dp)
 	payload := bytes.Repeat([]byte{0xAB}, 1300)
 	var wire [][]byte
@@ -330,7 +330,7 @@ func TestEncodeLoopEndsOnClose(t *testing.T) {
 	defer dst.Close()
 	done := make(chan struct{})
 	go func() {
-		encodeLoop(newSock(src), newSock(dst), func() net.Addr { return dst.LocalAddr() }, 20, 10, nil)
+		encodeLoop(newSock(src), newSock(dst), func() net.Addr { return dst.LocalAddr() }, 20, 10, nil, nil)
 		close(done)
 	}()
 	time.Sleep(50 * time.Millisecond)
@@ -379,7 +379,7 @@ func TestNoParity(t *testing.T) {
 func TestReorderNoParity(t *testing.T) {
 	for _, late := range []int{400, 2000} { // 2000: ~200 ms at 100 Mbit/s
 		ep, dp := &pool{}, &pool{}
-		e := newEncoder(20, 0, 7, ep)
+		e := newEncoder(20, 0, 7, ep, nil)
 		var wire [][]byte
 		emit := func(b []byte) { wire = append(wire, append([]byte(nil), b...)) }
 		const count = 5000

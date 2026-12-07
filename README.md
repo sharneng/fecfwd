@@ -14,7 +14,18 @@ fecfwd -s -l 0.0.0.0:FEC_PORT -r 127.0.0.1:51820 -f 20:10
 fecfwd -c -l 127.0.0.1:LOCAL_PORT -r HUB_IP:FEC_PORT -f 20:1
 ```
 
-`-f k:m` is what *this end* adds to what it sends: m parity packets for every k data packets. Put the heavy ratio on the end that sends into the lossy direction. Other flags: `-timeout` (close a part-filled block, default 4 ms), `-stats 10s` (log counters), `-rcvbuf`, `-drop 0.15` (test only: drop that share of received packets) and `-pprof 127.0.0.1:6060` (debug, only in builds with `-tags pprof`: serves Go's pprof). `-stats` lines also carry the decoder's counters (`delivered`, `rebuilt`, `dups`, `stale`, `bad`; on a server summed over all sessions, including closed ones, plus the live `sessions` count) and the runtime's memory figures. `rebuilt / (delivered + rebuilt)` is the share of packets FEC repaired, i.e. the path's loss as FEC saw it.
+`-f k:m` is what *this end* adds to what it sends: m parity packets for every k data packets. Put the heavy ratio on the end that sends into the lossy direction. Other flags: `-timeout` (close a part-filled block, default 4 ms), `-stats 10s` (log counters), `-rcvbuf`, `-drop 0.15` (test only: drop that share of received packets) and `-pprof 127.0.0.1:6060` (debug, only in builds with `-tags pprof`: serves Go's pprof). `-stats` lines also carry the decoder's counters (`delivered`, `rebuilt`, `dups`, `stale`, `bad`; on a server summed over all sessions, including closed ones, plus the live `sessions` count) and the runtime's memory figures. `rebuilt / (delivered + rebuilt)` is the share of packets FEC repaired. After `|`, `wire` gives the loss of the direction this end receives, accounted per block once it is 64 blocks old: `expected` shards (data + parity), `lost`, `late` (arrived after their block was accounted as lost: subtract them), `unrecovered` (data lost and not rebuilt), and `reports` received from the peer.
+
+### Adaptive FEC: `-f k:min:max`
+
+`-f 20:5:10` lets this end pick m per block between 5 and 10 from the loss the other end measures; `20:10` is the same as `20:10:10` (fixed). Design and reasoning: [issue #1](https://github.com/sharneng/fecfwd/issues/1).
+
+- Every receiver (any version from this one on, adaptive or not) sends a 7-byte report back about every 100 ms while packets arrive: its cumulative `expected`, `lost` (net of late) and `unrecovered` counters. Older versions drop it (too short for them); without `-k` they count it as `bad`.
+- The sender keeps a loss estimate that rises within ~200 packets and falls with a 10 s time constant, and picks the smallest m whose residual loss under random loss at 1.5 × the estimate is at most 0.1 %. If the peer reports more unrecovered loss than that (bursts), a floor raises m by one at a time; it decays by one per 10 s.
+- m is chosen when a block closes, so it uses the latest report. If the target is 0 when a block opens, the block is one packet with no parity, as with `-f k:0`.
+- Starts at max, and goes back to max if no report arrives for 2 s (older peer, or reports lost). So max is never exceeded and is the fail-safe: set it to the fixed value you would use otherwise. More parity can't fix congestion loss; the cap keeps adaptation from adding more load than the fixed setting would.
+- With `min < max` the stats line adds, since the previous line and per data packet sent: `fec m` (average m), `at-min` and `at-max` (% of packets). Often at max: raise max, or the path is congested. Rarely near min: raise min.
+- Simulated (60 s at 5,000 packets/s after a 60 s warm-up; `TestAdaptClosedLoop`), `20:0:10` against fixed `20:10`: clean path m 0; 1 % random loss m 3.0; 5 % m 7.5, residual 0 in both; 15 % m 10 (the max); bursty ~2 % loss in 2-packet bursts m 6.1, residual 0.04 % (fixed 0.003 %).
 
 ## How it works
 
@@ -60,6 +71,7 @@ Not encryption (the payload is already WireGuard ciphertext); it hides the fixed
 
 - IPv4 only.
 - MIPS (e.g. a Ubiquiti ER-X, kernel 4.14): build with Go 1.27.2 or later (`go.mod` pins `toolchain go1.27.2`, so `go build` fetches it). Go 1.26.0 binaries crash there at start-up (`futexwakeup ... returned -89`). Without assembly the Reed-Solomon maths is plain Go. ER-X loopback (MIPS 1004Kc, 880 MHz, 1300-byte packets, % of one core): at 10 Mbit/s the 20:10 encoder takes 64 % and the decoder 38 % (44 % with 10 % loss, 0.17 % left unrecovered); UDPspeeder takes 60 % and 45 %. 20 Mbit/s passes without loss (UDPspeeder loses ~23 % there); both saturate around 30 Mbit/s. RSS 4–7 MB per process. Leave memory headroom on 256 MB routers: an ER-X with ~110 MB free ran out of memory (the OOM killer took tailscaled first) when two fecfwd test processes from before the fixes above ran beside its live services.
+- Adaptive FEC can't tell congestion loss from random loss: on a path whose loss grows with the parity sent, it goes to max (simulated: same as fixed). Max is the guard.
 - No authentication: without `-k` anyone can open a server session; with it, a random packet still passes about 1 time in 2,000 (WireGuard then rejects the payload). Idle sessions close after 10 minutes, but their goroutines stay.
 
 ## Build
