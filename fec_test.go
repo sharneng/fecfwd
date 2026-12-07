@@ -372,3 +372,52 @@ func TestNoParity(t *testing.T) {
 		}
 	}
 }
+
+// With k:0 every packet is its own block, so the ring is the reordering window in packets:
+// a packet up to ringSize/2 blocks late must still be delivered, not dropped as stale.
+// (With ringSize 512, packets 256-511 late were dropped.)
+func TestReorderNoParity(t *testing.T) {
+	for _, late := range []int{400, 2000} { // 2000: ~200 ms at 100 Mbit/s
+		ep, dp := &pool{}, &pool{}
+		e := newEncoder(20, 0, 7, ep)
+		var wire [][]byte
+		emit := func(b []byte) { wire = append(wire, append([]byte(nil), b...)) }
+		const count = 5000
+		for i := 0; i < count; i++ {
+			b := ep.get()
+			n := copy(b[hdrLen:], fmt.Sprintf("pkt-%06d", i))
+			e.add(b, n, emit)
+			ep.release()
+		}
+		// every 100th packet arrives `late` packets after its turn
+		var order [][]byte
+		held := map[int][]byte{}
+		for i, w := range wire {
+			if i%100 == 0 {
+				held[i+late] = w
+			} else {
+				order = append(order, w)
+			}
+			if h, ok := held[i]; ok {
+				order = append(order, h)
+				delete(held, i)
+			}
+		}
+		for _, w := range held {
+			order = append(order, w)
+		}
+		d := newDecoder(dp)
+		got := 0
+		for _, w := range order {
+			b := dp.get()
+			copy(b, w)
+			if !d.packet(b, len(w), func([]byte) { got++ }) {
+				dp.put(b)
+			}
+			dp.release()
+		}
+		if got != count || d.stale != 0 || d.dups != 0 {
+			t.Fatalf("late by %d packets: delivered %d of %d, stale %d, dups %d", late, got, count, d.stale, d.dups)
+		}
+	}
+}

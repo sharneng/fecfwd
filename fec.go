@@ -28,11 +28,15 @@ import (
 )
 
 const (
-	hdrLen     = 8
-	bufSize    = 2048 // per packet buffer; payloads up to bufSize-hdrLen
-	maxShards  = 255
-	ringSize   = 512 // blocks the decoder tracks (seen masks, for dups and staleness)
-	holdBlocks = 64  // an incomplete block keeps its buffers until this many newer blocks exist
+	hdrLen    = 8
+	bufSize   = 2048 // per packet buffer; payloads up to bufSize-hdrLen
+	maxShards = 255
+	// ringSize is how many blocks the decoder tracks (seen masks, for dups and staleness); a
+	// packet more than ringSize/2 blocks behind the newest is dropped as stale. With -f k:0 a
+	// block is one packet, so this is also the reordering tolerance in packets: 2048, ~200 ms at
+	// 100 Mbit/s of 1300-byte packets (512 until v0.1.1 gave only 256). ~80 bytes a block.
+	ringSize   = 4096
+	holdBlocks = 64 // an incomplete block keeps its buffers until this many newer blocks exist
 	tData      = 0xD1
 	tParity    = 0xF2
 )
