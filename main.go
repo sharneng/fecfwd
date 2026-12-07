@@ -529,8 +529,9 @@ func parseFEC(f string) (k, mmin, mmax int, err error) {
 		}
 	}
 	k, mmin, mmax = v[0], v[1], v[len(v)-1]
-	if k < 1 || mmin < 0 || mmin > mmax || k+mmax > maxShards {
-		return 0, 0, 0, fmt.Errorf("-f %q: want k >= 1, 0 <= min <= max, k+max <= %d", f, maxShards)
+	// k = 1 (every packet its own block, parity = copies) has no real use; refused since adaptive FEC.
+	if k < 2 || mmin < 0 || mmin > mmax || k+mmax > maxShards {
+		return 0, 0, 0, fmt.Errorf("-f %q: want k >= 2, 0 <= min <= max, k+max <= %d", f, maxShards)
 	}
 	return
 }

@@ -112,6 +112,7 @@ func noTable16(e reedsolomon.Encoder) bool {
 type encoder struct {
 	k, m   int    // block size; parity per k data packets (fixed, when a is nil)
 	bk     int    // size of the open block: k, or 1 when it gets no parity
+	noPar  bool   // adaptive: the open block was opened at target 0, so it gets no parity
 	a      *adapt // -f k:min:max: chooses m per block; nil: fixed
 	seq    uint32
 	n      int      // data packets in the open block
@@ -145,8 +146,9 @@ func (e *encoder) add(buf []byte, n int, emit func([]byte)) {
 		e.opened = e.now()
 		if e.a != nil {
 			// Adaptive: a block that will get no parity is one packet (see newEncoder).
+			e.noPar = e.a.target(e.opened) == 0
 			e.bk = e.k
-			if e.a.target(e.opened) == 0 {
+			if e.noPar {
 				e.bk = 1
 			}
 		}
@@ -178,7 +180,7 @@ func (e *encoder) flush(emit func([]byte)) {
 	} else {
 		// m is chosen now, from the latest report; a short block gets proportionally fewer.
 		t := 0
-		if e.bk > 1 {
+		if !e.noPar {
 			t = e.a.target(e.opened)
 		}
 		e.a.count(t, k)
@@ -241,7 +243,7 @@ type decoder struct {
 	ring    [ringSize]block
 	top     uint32
 	started bool
-	age     int // blocks since the start (or a sender restart), up to holdBlocks: older ones aren't accounted (negative: none)
+	age     int // blocks since the start (or a sender restart), up to ringSize: blocks before it aren't accounted (negative: none)
 	lastN   int // shards and data packets of the last block accounted: the size assumed for a gap
 	lastK   int
 	cs      codecs
@@ -351,11 +353,11 @@ func (d *decoder) advance(seq uint32) {
 			d.drop(b)
 			b.evicted = true
 		}
+		if d.age < ringSize {
+			d.age++ // saturates beyond the stale limit: see the late check in packet()
+		}
 		if d.age < holdBlocks {
-			d.age++
-			if d.age < holdBlocks {
-				continue // old is before the first block: nothing to account
-			}
+			continue // old is before the first block: nothing to account
 		}
 		if seen {
 			d.account(b)
@@ -405,8 +407,9 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 		d.dups++
 		return false
 	}
-	if d.age >= holdBlocks && int32(d.top-seq) >= holdBlocks {
-		// Its block was already accounted, with this packet lost.
+	if behind := int(int32(d.top - seq)); behind >= holdBlocks && behind <= d.age {
+		// Its block was already accounted (it is at least holdBlocks old and not before the first
+		// block or a restart: accounted blocks are top-age .. top-holdBlocks), with this packet lost.
 		d.late++
 		if typ == tData && !b.done {
 			d.lateData++

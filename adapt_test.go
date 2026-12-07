@@ -22,6 +22,9 @@ func TestParseFEC(t *testing.T) {
 		{"20", 0, 0, 0, false},
 		{"20:1:2:3", 0, 0, 0, false},
 		{"0:1", 0, 0, 0, false},
+		{"1:1", 0, 0, 0, false},
+		{"1:1:2", 0, 0, 0, false},
+		{"2:0:1", 2, 0, 1, true},
 		{"250:0:10", 0, 0, 0, false},
 		{"20:-1:2", 0, 0, 0, false},
 	} {
@@ -382,5 +385,54 @@ func TestTargetOption(t *testing.T) {
 	}
 	if strict.pick(0.05) == loose.pick(0.05) {
 		t.Fatal("stricter target changed nothing at 5 % loss")
+	}
+}
+
+// A packet late for a block that was never accounted (before the decoder's first block) is
+// not "late": subtracting it would wrap the report's net counters (PR #2 review).
+func TestLateBeforeFirstBlock(t *testing.T) {
+	ep := &pool{}
+	e := newEncoder(20, 0, 7, ep, nil)
+	var wire [][]byte
+	for i := 0; i < 101; i++ {
+		b := ep.get()
+		n := copy(b[hdrLen:], fmt.Sprintf("pkt-%06d", i))
+		e.add(b, n, func(b []byte) { wire = append(wire, append([]byte(nil), b...)) })
+		ep.release()
+	}
+	d := newDecoder(&pool{})
+	for _, w := range append(wire[1:], wire[0]) { // blocks 8..107, then 7
+		b := d.p.get()
+		copy(b, w)
+		if !d.packet(b, len(w), func([]byte) {}) {
+			d.p.put(b)
+		}
+		d.p.release()
+	}
+	rb := make([]byte, reportLen)
+	d.encodeReport(rb)
+	if d.lost != 0 || d.late != 0 || d.lateData != 0 || binary.BigEndian.Uint16(rb[3:5]) != 0 || binary.BigEndian.Uint16(rb[5:7]) != 0 {
+		t.Fatalf("lost %d late %d lateData %d, report % x", d.lost, d.late, d.lateData, rb)
+	}
+}
+
+// An adaptive encoder with k = 1 (refused by -f, but the encoder must still be right) sends
+// the parity the controller asks for: max before any report (PR #2 review).
+func TestAdaptiveK1Parity(t *testing.T) {
+	ep := &pool{}
+	e := newEncoder(1, 1, 7, ep, newAdapt(1, 1, 2, defaultTarget))
+	par := 0
+	for i := 0; i < 10; i++ {
+		b := ep.get()
+		n := copy(b[hdrLen:], "x")
+		e.add(b, n, func(b []byte) {
+			if b[0] == tParity {
+				par++
+			}
+		})
+		ep.release()
+	}
+	if par != 20 {
+		t.Fatalf("parity packets %d, want 20 (m = max = 2 per one-packet block)", par)
 	}
 }
