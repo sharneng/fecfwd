@@ -21,11 +21,11 @@ fecfwd -c -l 127.0.0.1:LOCAL_PORT -r HUB_IP:FEC_PORT -f 20:1
 `-f 20:5:10` lets this end pick m per block between 5 and 10 from the loss the other end measures; `20:10` is the same as `20:10:10` (fixed). Design and reasoning: [issue #1](https://github.com/sharneng/fecfwd/issues/1).
 
 - Every receiver (any version from this one on, adaptive or not) sends a 7-byte report back about every 100 ms while packets arrive: its cumulative `expected`, `lost` (net of late) and `unrecovered` counters. Older versions drop it (too short for them); without `-k` they count it as `bad`.
-- The sender keeps a loss estimate that rises within ~200 packets and falls with a 10 s time constant, and picks the smallest m whose residual loss under random loss at 1.5 × the estimate is at most 0.1 %. If the peer reports more unrecovered loss than that (bursts), a floor raises m by one at a time; it decays by one per 10 s.
+- There is one target: at most 0.1 % of data lost after repair (each lost packet is a TCP resend end to end, and TCP slows down on loss). The sender keeps a loss estimate that rises within ~200 packets and falls with a 10 s time constant, and picks the smallest m that meets the target under random loss at that estimate, with no extra margin. If the peer reports more unrecovered loss than the target (bursts), a floor raises m by one at a time; it decays by one per 10 s.
 - m is chosen when a block closes, so it uses the latest report. If the target is 0 when a block opens, the block is one packet with no parity, as with `-f k:0`.
 - Starts at max, and goes back to max if no report arrives for 2 s (older peer, or reports lost). So max is never exceeded and is the fail-safe: set it to the fixed value you would use otherwise. More parity can't fix congestion loss; the cap keeps adaptation from adding more load than the fixed setting would.
 - With `min < max` the stats line adds, since the previous line and per data packet sent: `fec m` (average m), `at-min` and `at-max` (% of packets). Often at max: raise max, or the path is congested. Rarely near min: raise min.
-- Simulated (60 s at 5,000 packets/s after a 60 s warm-up; `TestAdaptClosedLoop`), `20:0:10` against fixed `20:10`: clean path m 0; 1 % random loss m 3.0; 5 % m 7.5, residual 0 in both; 15 % m 10 (the max); bursty ~2 % loss in 2-packet bursts m 6.1, residual 0.04 % (fixed 0.003 %).
+- Simulated (60 s at 5,000 packets/s after a 60 s warm-up; `TestAdaptClosedLoop`), `20:0:10` against fixed `20:10`: clean path m 0; 1 % random loss m 2.3, residual 0.011 %; 5 % m 5.6, residual 0.016 %; 15 % m 10 (the max), residual 0.11 % as fixed; ~2 % loss in 2-packet bursts m 6.5, residual 0.05 % (fixed 0.006 %).
 
 ## How it works
 

@@ -24,10 +24,10 @@ const (
 	tReport     = 0xA7
 	reportLen   = 7
 	reportEvery = 100 * time.Millisecond
-	// The sender aims for at most this share of data lost after repair, at 1.5 times the
-	// measured loss (random-loss model); measured unrecovered loss above it raises a floor.
+	// The one target: at most this share of data lost after repair. The sender picks m for it
+	// from the measured loss (random-loss model, no margin); measured unrecovered loss above
+	// it (bursts) raises a floor.
 	residualTarget = 0.001
-	lossMargin     = 1.5
 	// The loss estimate rises fast (averaging over about upPkts packets) and falls slowly
 	// (time constant downTau, while reports carry packets).
 	upPkts     = 200
@@ -79,7 +79,7 @@ func newAdapt(k, min, max int) *adapt {
 	}
 	a.cur.Store(int32(max))
 	// Start as if the loss were what max is sized for: m comes down gradually.
-	a.est = a.pmax[max] / lossMargin
+	a.est = a.pmax[max]
 	return a
 }
 
@@ -192,6 +192,6 @@ func (a *adapt) report(b []byte, now time.Time) {
 			a.floorAt = now
 		}
 	}
-	m := max(a.pick(lossMargin*a.est), a.floor)
+	m := max(a.pick(a.est), a.floor)
 	a.cur.Store(int32(m))
 }
