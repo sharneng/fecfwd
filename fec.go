@@ -114,6 +114,12 @@ type encoder struct {
 }
 
 func newEncoder(k, m int, seq uint32, p *pool) *encoder {
+	if m == 0 {
+		// No parity: block size only matters to the decoder, which can't tell from a data packet that
+		// no parity will follow and keeps it until the block is holdBlocks behind. One-packet blocks
+		// keep that to holdBlocks buffers instead of holdBlocks*k, and skip the short-block timer.
+		k = 1
+	}
 	return &encoder{k: k, m: m, seq: seq, data: make([][]byte, k), tmp: make([][]byte, k+m), cs: codecs{}, p: p}
 }
 

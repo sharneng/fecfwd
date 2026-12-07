@@ -341,3 +341,34 @@ func TestEncodeLoopEndsOnClose(t *testing.T) {
 		t.Fatal("encodeLoop still running after its socket was closed")
 	}
 }
+
+// k:0 (no parity, e.g. -f 20:0 for an upload): every packet that arrives is delivered once,
+// nothing is rebuilt, a lost one stays lost, and the decoder still frees its buffers.
+func TestNoParity(t *testing.T) {
+	for _, k := range []int{20, 1} {
+		for _, loss := range []float64{0, 0.05} {
+			dropped := 0
+			sent, got, d := run(t, k, 0, 20000, randSize, func(uint32, int) bool {
+				if rand.Float64() < loss {
+					dropped++
+					return true
+				}
+				return false
+			})
+			for p, n := range got {
+				if sent[p] == 0 || n != 1 {
+					t.Fatalf("%d:0 loss %.2f: wrong or duplicate payload", k, loss)
+				}
+			}
+			if len(got) != len(sent)-dropped || d.rebuilt != 0 || d.bad != 0 {
+				t.Fatalf("%d:0 loss %.2f: sent %d dropped %d got %d rebuilt %d bad %d",
+					k, loss, len(sent), dropped, len(got), d.rebuilt, d.bad)
+			}
+			if h := d.held(); h > holdBlocks+1 { // m=0 sends one-packet blocks, whatever k is
+				t.Fatalf("%d:0 loss %.2f: decoder holds %d buffers", k, loss, h)
+			} else {
+				t.Logf("%d:0 loss %.2f: delivered %d of %d, holds %d buffers", k, loss, len(got), len(sent), h)
+			}
+		}
+	}
+}
