@@ -244,7 +244,7 @@ type block struct {
 	seq     uint32
 	used    bool
 	done    bool // all data delivered (received or rebuilt)
-	evicted bool // left incomplete too long: its buffers were dropped
+	evicted bool // left incomplete too long, or its repair failed: its buffers were dropped
 	acct    bool // accounted for loss: indices < acctN were charged as lost unless seen,
 	acctN   int  // data indices < acctK as unrecovered unless seen or done
 	acctK   int
@@ -252,11 +252,15 @@ type block struct {
 	size    int
 	got     int
 	seen    [4]uint64    // indices received, by the header's 1-byte index
+	deliv   [4]uint64    // data indices delivered, received or rebuilt
 	bufs    *[256][]byte // received buffers; only while the block is open (nil otherwise)
 }
 
 func (b *block) has(i int) bool { return b.seen[i>>6]&(1<<(i&63)) != 0 }
 func (b *block) mark(i int)     { b.seen[i>>6] |= 1 << (i & 63) }
+
+func (b *block) delivered(i int) bool { return b.deliv[i>>6]&(1<<(i&63)) != 0 }
+func (b *block) deliver(i int)        { b.deliv[i>>6] |= 1 << (i & 63) }
 
 type decoder struct {
 	ring    [ringSize]block
@@ -326,14 +330,10 @@ func (d *decoder) account(b *block) {
 	}
 	d.expected += uint64(n)
 	d.lost += uint64(n - got)
-	if !b.done {
-		data := 0
-		for i := 0; i < k; i++ {
-			if b.has(i) {
-				data++
-			}
+	for i := 0; i < k; i++ {
+		if !b.delivered(i) {
+			d.unrecovered++
 		}
-		d.unrecovered += uint64(k - data)
 	}
 	d.lastN, d.lastK = n, k
 	b.acct, b.acctN, b.acctK = true, n, k
@@ -401,9 +401,9 @@ func (d *decoder) valid(buf []byte, n int) bool {
 		return false
 	}
 	seq, idx := binary.BigEndian.Uint32(buf[1:5]), int(buf[5])
-	bk, bm := 0, 0
+	bk, bm, bsize := 0, 0, 0
 	if b := &d.ring[seq%ringSize]; b.used && b.seq == seq {
-		bk, bm = b.k, b.m
+		bk, bm, bsize = b.k, b.m, b.size
 	}
 	switch buf[0] {
 	case tData:
@@ -411,7 +411,11 @@ func (d *decoder) valid(buf []byte, n int) bool {
 		return l == n-hdrLen && l <= maxPayload && idx < maxShards && (bk == 0 || idx < bk)
 	case tParity:
 		k, m := int(buf[6]), int(buf[7])
-		return k > 0 && m > 0 && k+m <= maxShards && idx >= k && idx < k+m && (bk == 0 || (bk == k && bm == m))
+		// A shard is the 2-byte length and a payload of at least 1 byte (empty ones aren't sent);
+		// all parity of a block has the same size.
+		size := n - hdrLen
+		return k > 0 && m > 0 && k+m <= maxShards && idx >= k && idx < k+m && size >= 3 &&
+			(bk == 0 || (bk == k && bm == m && bsize == size))
 	}
 	return false
 }
@@ -459,7 +463,7 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 		// accounted before any parity arrived) just becomes expected.
 		if idx < b.acctN {
 			d.late++
-			if typ == tData && idx < b.acctK && !b.done {
+			if typ == tData && idx < b.acctK && !b.delivered(idx) {
 				d.lateData++
 			}
 		} else {
@@ -469,7 +473,8 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 	switch typ {
 	case tData:
 		b.mark(idx)
-		if !b.done {
+		if !b.delivered(idx) {
+			b.deliver(idx)
 			out(buf[hdrLen:n])
 			d.delivered++
 		}
@@ -494,13 +499,18 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 	b.bufs[idx] = buf
 	b.got++
 	if b.k > 0 && b.got >= b.k {
-		d.rebuild(b, out)
+		if !d.rebuild(b, out) {
+			// Inconsistent shards: give up on repair, but data still arriving is delivered.
+			b.evicted = true
+		}
 		d.drop(b)
 	}
 	return true
 }
 
-func (d *decoder) rebuild(b *block, out func([]byte)) {
+// rebuild delivers a complete block's missing data. It marks the block done only if all of it
+// was delivered; false: the shards were inconsistent, and what is still missing wasn't rebuilt.
+func (d *decoder) rebuild(b *block, out func([]byte)) bool {
 	k, m, size := b.k, b.m, b.size
 	miss := d.miss[:0]
 	for i := 0; i < k; i++ {
@@ -508,9 +518,9 @@ func (d *decoder) rebuild(b *block, out func([]byte)) {
 			miss = append(miss, i)
 		}
 	}
-	b.done = true
 	if len(miss) == 0 {
-		return
+		b.done = true
+		return true
 	}
 	sh := d.sh[:k+m]
 	for i := 0; i < k+m; i++ {
@@ -526,7 +536,7 @@ func (d *decoder) rebuild(b *block, out func([]byte)) {
 			l := int(binary.BigEndian.Uint16(x[6:8]))
 			if 2+l > size {
 				d.bad++
-				return
+				return false
 			}
 			clear(x[hdrLen+l : 6+size])
 			sh[i] = x[6 : 6+size]
@@ -536,22 +546,28 @@ func (d *decoder) rebuild(b *block, out func([]byte)) {
 	}
 	if err := d.cs.get(k, m).ReconstructData(sh); err != nil {
 		d.bad++
-		return
+		return false
 	}
+	ok := true
 	for _, i := range miss {
 		x := b.bufs[i]
 		if len(sh[i]) != size || &sh[i][0] != &x[6] { // must be filled in place, as asked
 			d.bad++
+			ok = false
 			continue
 		}
 		l := int(binary.BigEndian.Uint16(x[6:8]))
 		if 2+l > size {
 			d.bad++
+			ok = false
 			continue
 		}
 		x[0], x[5] = tData, byte(i)
 		binary.BigEndian.PutUint32(x[1:5], b.seq)
+		b.deliver(i)
 		out(x[hdrLen : hdrLen+l])
 		d.rebuilt++
 	}
+	b.done = ok
+	return ok
 }
