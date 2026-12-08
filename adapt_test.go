@@ -498,8 +498,9 @@ func TestAdaptDecayIndependentOfReportRate(t *testing.T) {
 		t.Fatalf("1 s reports: est %.9f m %d; 100 ms reports: est %.9f m %d",
 			estSlow, slow.cur.Load(), estFast, fast.cur.Load())
 	}
-	// 60 s at a 10 s time constant from pmax[max]: e^-6 of it, well under what m=1 needs.
-	if want := newAdapt(20, 0, 10, defaultTarget).pmax[10] * math.Exp(-6); math.Abs(estSlow-want) > 1e-9 || slow.cur.Load() != 0 {
+	// 60 s at a 10 s time constant from pmax[5] (the start, halfway between 0 and 10): e^-6 of
+	// it, well under what m=1 needs.
+	if want := newAdapt(20, 0, 10, defaultTarget).pmax[5] * math.Exp(-6); math.Abs(estSlow-want) > 1e-9 || slow.cur.Load() != 0 {
 		t.Fatalf("est %.9f (want %.9f) m %d (want 0)", estSlow, want, slow.cur.Load())
 	}
 }
@@ -521,5 +522,31 @@ func TestAdaptHeartbeatReports(t *testing.T) {
 	a.report(reportOf(100, 0, 0), c.now())
 	if want := before * math.Exp(-0.3); math.Abs(a.est-want) > 1e-12 {
 		t.Fatalf("after 3 s: est %.9f, want %.9f (decay over the whole 3 s)", a.est, want)
+	}
+}
+
+// The controller sends max until the first report, then starts halfway between min and max
+// (rounded up), and reaches max within about half a second of 15 % loss.
+func TestAdaptStartMid(t *testing.T) {
+	for _, tc := range []struct{ min, max, mid int }{{0, 10, 5}, {5, 10, 8}, {0, 2, 1}, {3, 3, 3}} {
+		a := newAdapt(20, tc.min, tc.max, defaultTarget)
+		c := &clock{t: time.Unix(1000, 0)}
+		if m := a.target(c.now()); m != tc.max {
+			t.Fatalf("%d:%d before any report: m %d, want max %d", tc.min, tc.max, m, tc.max)
+		}
+		e, l := 0, 0
+		a.report(reportOf(e, l, 0), c.now())
+		if m := a.target(c.now()); m != tc.mid {
+			t.Fatalf("%d:%d after the first report: m %d, want %d", tc.min, tc.max, m, tc.mid)
+		}
+		for i := 0; i < 5; i++ { // 0.5 s at 5,000 shards/s, 15 % lost
+			c.step(reportEvery)
+			e += 500
+			l += 75
+			a.report(reportOf(e, l, 0), c.now())
+		}
+		if m := a.target(c.now()); m != tc.max {
+			t.Fatalf("%d:%d after 0.5 s at 15 %% loss: m %d, want max %d", tc.min, tc.max, m, tc.max)
+		}
 	}
 }
