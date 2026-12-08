@@ -32,9 +32,9 @@ import (
 )
 
 const (
-	hdrLen    = 8
-	bufSize   = 2048 // per packet buffer; payloads up to bufSize-hdrLen
-	maxShards = 255
+	hdrLen            = 8
+	defaultMaxPayload = 1500 // -maxpkt: largest plain UDP payload forwarded; larger ones are dropped
+	maxShards         = 255
 	// ringSize is how many blocks the decoder tracks (seen masks, for dups and staleness); a
 	// packet more than ringSize/2 blocks behind the newest is dropped as stale. With -f k:0 a
 	// block is one packet, so this is also the reordering tolerance in packets: 2048, ~200 ms at
@@ -44,6 +44,22 @@ const (
 	tData      = 0xD1
 	tParity    = 0xF2
 )
+
+// Packet sizes, set from -maxpkt by setMaxPayload:
+//
+//	maxPayload  plain payload, as WireGuard sends it
+//	maxInner    fecfwd packet: header + 2-byte length + payload (parity carries the length too)
+//	bufSize     per packet buffer: maxInner + worst-case obfuscation growth + 1, so wrap fits
+//	            and any datagram longer than the limits (or truncated to the buffer) shows as too long
+var maxPayload, maxInner, bufSize int
+
+func init() { setMaxPayload(defaultMaxPayload) }
+
+func setMaxPayload(n int) {
+	maxPayload = n
+	maxInner = hdrLen + 2 + n
+	bufSize = maxInner + obfsOvh + 1
+}
 
 // pool hands out packet buffers. Buffers given back with put() become reusable only
 // after release(), i.e. after the pending writes that may still point at them are done.
@@ -381,7 +397,7 @@ func (d *decoder) advance(seq uint32) {
 // packet handles one received wire packet in buf[:n]. Payloads to deliver go to out.
 // It returns true if it kept buf (the caller must not reuse it).
 func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
-	if n < hdrLen {
+	if n < hdrLen || n > maxInner {
 		d.bad++
 		return false
 	}
@@ -431,7 +447,7 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 	switch typ {
 	case tData:
 		l := int(binary.BigEndian.Uint16(buf[6:8]))
-		if l != n-hdrLen || (b.k > 0 && idx >= b.k) {
+		if l != n-hdrLen || l > maxPayload || (b.k > 0 && idx >= b.k) {
 			d.bad++
 			return false
 		}
