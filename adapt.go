@@ -60,11 +60,12 @@ type adapt struct {
 	pmax        []float64 // pmax[m]: the highest random loss at which k:m meets target
 
 	cur  atomic.Int32 // chosen m
-	last atomic.Int64 // unix nanoseconds of the last report
+	last atomic.Int64 // unix nanoseconds of the last report: the peer is there
 
 	// decode goroutine only
 	have       bool
 	e0, l0, u0 uint16
+	at0        time.Time // when e0, l0, u0 were taken: the next sample covers the time since
 	est        float64 // loss estimate
 	floor      int
 	floorAt    time.Time
@@ -158,25 +159,27 @@ func (a *adapt) report(b []byte, now time.Time) {
 	a.last.Store(now.UnixNano())
 	if !a.have || stale {
 		// First report, or after a gap long enough for the counters to have wrapped.
-		a.have, a.e0, a.l0, a.u0 = true, e, l, u
+		a.have, a.e0, a.l0, a.u0, a.at0 = true, e, l, u, now
 		return
 	}
 	de := int(e - a.e0)
 	dl := max(int(int16(l-a.l0)), 0) // net of late arrivals: may go down a little
 	du := max(int(int16(u-a.u0)), 0)
 	if de == 0 {
-		return // nothing accounted since the last report; it still shows the peer is there
-	}
-	if de > 1<<15 || dl > de || du > de {
-		a.e0, a.l0, a.u0 = e, l, u // implausible: resync
+		// Nothing accounted since the last sample (accounting is per block); it still shows the
+		// peer is there. The next sample covers this time too: the decay is per time, not report.
 		return
 	}
-	a.e0, a.l0, a.u0 = e, l, u
+	span := now.Sub(a.at0)
+	a.e0, a.l0, a.u0, a.at0 = e, l, u, now
+	if de > 1<<15 || dl > de || du > de {
+		return // implausible: resync
+	}
 	p := float64(dl) / float64(de)
 	if p > a.est {
 		a.est += float64(de) / float64(de+upPkts) * (p - a.est)
 	} else {
-		a.est += -math.Expm1(-float64(dt)/float64(downTau)) * (p - a.est)
+		a.est += -math.Expm1(-float64(span)/float64(downTau)) * (p - a.est)
 	}
 
 	cur := int(a.cur.Load())

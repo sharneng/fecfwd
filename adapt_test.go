@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -473,5 +474,52 @@ func TestLateUnchargedParity(t *testing.T) {
 	d.encodeReport(rb)
 	if d.lost != 0 || d.late != 0 || d.expected != before+1 || binary.BigEndian.Uint16(rb[3:5]) != 0 {
 		t.Fatalf("lost %d late %d expected %d (was %d), report % x", d.lost, d.late, d.expected, before, rb)
+	}
+}
+
+// Issue #6: the decay is per time, not per report. Counters that grow by 30 each second with no
+// loss, reported once a second or every 100 ms (repeating the counters in between), give the
+// same estimate and m; extra reports used to stretch the 10 s decay to ~100 s.
+func TestAdaptDecayIndependentOfReportRate(t *testing.T) {
+	run := func(every time.Duration) (*adapt, float64) {
+		a := newAdapt(20, 0, 10, defaultTarget)
+		c := &clock{t: time.Unix(1000, 0)}
+		start := c.t
+		for c.t.Sub(start) <= 60*time.Second {
+			e := 30 * int(c.t.Sub(start)/time.Second) // accounted once a second, per block
+			a.report(reportOf(e, 0, 0), c.now())
+			c.step(every)
+		}
+		return a, a.est
+	}
+	slow, estSlow := run(time.Second)
+	fast, estFast := run(100 * time.Millisecond)
+	if math.Abs(estSlow-estFast) > 1e-12 || slow.cur.Load() != fast.cur.Load() {
+		t.Fatalf("1 s reports: est %.9f m %d; 100 ms reports: est %.9f m %d",
+			estSlow, slow.cur.Load(), estFast, fast.cur.Load())
+	}
+	// 60 s at a 10 s time constant from pmax[max]: e^-6 of it, well under what m=1 needs.
+	if want := newAdapt(20, 0, 10, defaultTarget).pmax[10] * math.Exp(-6); math.Abs(estSlow-want) > 1e-9 || slow.cur.Load() != 0 {
+		t.Fatalf("est %.9f (want %.9f) m %d (want 0)", estSlow, want, slow.cur.Load())
+	}
+}
+
+// Reports with unchanged counters keep the peer alive (no fallback to max), and the next
+// useful sample decays over the whole time since the previous one.
+func TestAdaptHeartbeatReports(t *testing.T) {
+	a := newAdapt(20, 0, 10, defaultTarget)
+	c := &clock{t: time.Unix(1000, 0)}
+	a.report(reportOf(0, 0, 0), c.now())
+	for i := 0; i < 30; i++ { // 3 s of heartbeats: more than reportsLost
+		c.step(100 * time.Millisecond)
+		a.report(reportOf(0, 0, 0), c.now())
+		if m := a.target(c.now()); m != int(a.cur.Load()) {
+			t.Fatalf("heartbeats at %d: target %d, want the chosen m", i, m)
+		}
+	}
+	before := a.est
+	a.report(reportOf(100, 0, 0), c.now())
+	if want := before * math.Exp(-0.3); math.Abs(a.est-want) > 1e-12 {
+		t.Fatalf("after 3 s: est %.9f, want %.9f (decay over the whole 3 s)", a.est, want)
 	}
 }
