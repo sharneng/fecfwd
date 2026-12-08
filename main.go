@@ -337,7 +337,38 @@ type session struct {
 	peer    *net.UDPAddr
 	lastRep time.Time
 	got     bool         // packets decoded since the last report
-	active  atomic.Int64 // unix seconds of the last packet either way
+	active  atomic.Int64 // unix seconds of the last packet either way (unixNow)
+	done    chan struct{} // closed when the encode loop has ended (the socket was closed)
+}
+
+// newSession starts a session for the client at peer on its own socket c towards WireGuard:
+// its encode loop sends what WireGuard sends to c FEC-encoded to peer through pub.
+func newSession(c *net.UDPConn, pub sock, p *pool, peer *net.UDPAddr, k, mmin, mmax int) *session {
+	s := &session{local: newSock(c), d: newDecoder(p), a: adaptFor(k, mmin, mmax), peer: peer, done: make(chan struct{})}
+	s.w = newWriter(s.local, nil)
+	sw := s.w
+	s.out = func(b []byte) { sw.add(b, nil) }
+	s.touch()
+	go func() {
+		// WireGuard sending to the client keeps the session too (a stream the client only
+		// receives). A client that re-dialled gets a new session, and WireGuard, roaming to
+		// its socket, stops sending to the old one, which then expires.
+		encodeLoop(s.local, pub, func() net.Addr { return peer }, k, mmax, s.a, func(net.Addr) { s.touch() })
+		close(s.done)
+	}()
+	return s
+}
+
+// touch records traffic on the session: client data or reports, or WireGuard sending to it.
+func (s *session) touch() { s.active.Store(unixNow()) }
+
+var fakeNow atomic.Int64 // tests: the unix seconds unixNow returns (0: the real clock)
+
+func unixNow() int64 {
+	if t := fakeNow.Load(); t != 0 {
+		return t
+	}
+	return time.Now().Unix()
 }
 
 func server(k, mmin, mmax int) {
@@ -378,7 +409,6 @@ func server(k, mmin, mmax int) {
 			continue
 		}
 		tnow := time.Now()
-		now := tnow.Unix()
 		mu.Lock()
 		for i := 0; i < n; i++ {
 			msg := &r.msgs[i]
@@ -394,8 +424,11 @@ func server(k, mmin, mmax int) {
 			s := sessions[ap]
 			if isReport(r.bufs[i], ln) {
 				ctr.reports.Add(1)
-				if s != nil && s.a != nil {
-					s.a.report(r.bufs[i], tnow)
+				if s != nil {
+					s.touch() // the client is there, receiving what WireGuard sends it
+					if s.a != nil {
+						s.a.report(r.bufs[i], tnow)
+					}
 				}
 				continue // never opens a session
 			}
@@ -405,16 +438,11 @@ func server(k, mmin, mmax int) {
 					log.Printf("new session %v: %v", ap, err)
 					continue
 				}
-				s = &session{local: newSock(c), d: newDecoder(p), a: adaptFor(k, mmin, mmax), peer: ua}
-				s.w = newWriter(s.local, nil)
-				sw := s.w
-				s.out = func(b []byte) { sw.add(b, nil) }
+				s = newSession(c, pub, p, ua, k, mmin, mmax)
 				sessions[ap] = s
 				log.Printf("session %v -> local %v", ap, c.LocalAddr())
-				peer := ua
-				go encodeLoop(s.local, pub, func() net.Addr { return peer }, k, mmax, s.a, nil)
 			}
-			s.active.Store(now)
+			s.touch()
 			ctr.in.Add(1)
 			if !s.got {
 				s.got = true
@@ -445,22 +473,29 @@ func server(k, mmin, mmax int) {
 	}
 }
 
-// reap closes sessions idle for 10 minutes (a client that re-dialled has a new address).
-// Closing the socket ends the session's encode loop (net.ErrClosed). Before 2026-12-06 the
-// loop logged and retried every 10 ms forever instead (found on a live hub: ~100 log lines/s).
+const idleAfter = 10 * time.Minute
+
+// reap closes sessions with no traffic either way for idleAfter (a client that re-dialled has
+// a new address). Closing the socket ends the session's encode loop (net.ErrClosed). Before
+// 2026-12-06 the loop logged and retried every 10 ms forever instead (found on a live hub:
+// ~100 log lines/s).
 func reap(mu *sync.Mutex, sessions map[netip.AddrPort]*session, closed *dcount) {
 	for range time.Tick(time.Minute) {
-		cut := time.Now().Add(-10 * time.Minute).Unix()
-		mu.Lock()
-		for ap, s := range sessions {
-			if s.active.Load() < cut {
-				s.local.c.Close()
-				closed.add(s.d.counts()) // keep the server's totals monotonic
-				delete(sessions, ap)
-				log.Printf("session %v closed (idle)", ap)
-			}
+		reapIdle(mu, sessions, closed, unixNow())
+	}
+}
+
+func reapIdle(mu *sync.Mutex, sessions map[netip.AddrPort]*session, closed *dcount, now int64) {
+	cut := now - int64(idleAfter/time.Second)
+	mu.Lock()
+	defer mu.Unlock()
+	for ap, s := range sessions {
+		if s.active.Load() < cut {
+			s.local.c.Close()
+			closed.add(s.d.counts()) // keep the server's totals monotonic
+			delete(sessions, ap)
+			log.Printf("session %v closed (idle)", ap)
 		}
-		mu.Unlock()
 	}
 }
 

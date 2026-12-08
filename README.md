@@ -72,7 +72,7 @@ Not encryption (the payload is already WireGuard ciphertext); it hides the fixed
 - IPv4 only.
 - MIPS (e.g. a Ubiquiti ER-X, kernel 4.14): build with Go 1.27.2 or later (`go.mod` pins `toolchain go1.27.2`, so `go build` fetches it). Go 1.26.0 binaries crash there at start-up (`futexwakeup ... returned -89`). Without assembly the Reed-Solomon maths is plain Go. ER-X loopback (MIPS 1004Kc, 880 MHz, 1300-byte packets, % of one core): at 10 Mbit/s the 20:10 encoder takes 64 % and the decoder 38 % (44 % with 10 % loss, 0.17 % left unrecovered); UDPspeeder takes 60 % and 45 %. 20 Mbit/s passes without loss (UDPspeeder loses ~23 % there); both saturate around 30 Mbit/s. RSS 4–7 MB per process. Leave memory headroom on 256 MB routers: an ER-X with ~110 MB free ran out of memory (the OOM killer took tailscaled first) when two fecfwd test processes from before the fixes above ran beside its live services.
 - Adaptive FEC can't tell congestion loss from random loss: on a path whose loss grows with the parity sent, it goes to max (simulated: same as fixed). Max is the guard.
-- No authentication: without `-k` anyone can open a server session; with it, a random packet still passes about 1 time in 2,000 (WireGuard then rejects the payload). Idle sessions close after 10 minutes, but their goroutines stay.
+- No authentication: without `-k` anyone can open a server session; with it, a random packet still passes about 1 time in 2,000 (WireGuard then rejects the payload). Sessions close after 10 minutes with no traffic either way (client data or reports, or WireGuard sending to the client).
 
 ## Build
 
