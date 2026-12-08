@@ -229,7 +229,10 @@ type block struct {
 	used    bool
 	done    bool // all data delivered (received or rebuilt)
 	evicted bool // left incomplete too long: its buffers were dropped
-	k, m    int  // known once a parity packet arrives
+	acct    bool // accounted for loss: indices < acctN were charged as lost unless seen,
+	acctN   int  // data indices < acctK as unrecovered unless seen or done
+	acctK   int
+	k, m    int // known once a parity packet arrives
 	size    int
 	got     int
 	seen    [4]uint64    // indices received, by the header's 1-byte index
@@ -243,7 +246,7 @@ type decoder struct {
 	ring    [ringSize]block
 	top     uint32
 	started bool
-	age     int // blocks since the start (or a sender restart), up to ringSize: blocks before it aren't accounted (negative: none)
+	age     int // blocks since the start (or a sender restart), up to holdBlocks: blocks before it aren't accounted (negative: none)
 	lastN   int // shards and data packets of the last block accounted: the size assumed for a gap
 	lastK   int
 	cs      codecs
@@ -286,14 +289,17 @@ func newDecoder(p *pool) *decoder {
 
 // account adds a block that has fallen holdBlocks behind to the loss counters. Shards
 // expected: k+m once a parity packet told us; otherwise the highest index seen + 1 (a block
-// whose parity was all lost is under-counted). Packets arriving later are counted as late.
+// whose parity was all lost is under-counted); a block never seen is sized like the last one.
+// The block keeps what it was charged (acct*), so packets arriving later are matched to it.
 func (d *decoder) account(b *block) {
 	got := 0
 	for _, w := range b.seen {
 		got += bits.OnesCount64(w)
 	}
 	n, k := b.k+b.m, b.k
-	if k == 0 {
+	if got == 0 {
+		n, k = d.lastN, d.lastK // a gap: a whole block lost, sized like the last one
+	} else if k == 0 {
 		for i := 3; i >= 0; i-- {
 			if b.seen[i] != 0 {
 				n = i*64 + bits.Len64(b.seen[i])
@@ -314,6 +320,7 @@ func (d *decoder) account(b *block) {
 		d.unrecovered += uint64(k - data)
 	}
 	d.lastN, d.lastK = n, k
+	b.acct, b.acctN, b.acctK = true, n, k
 }
 
 // drop gives back a block's buffers (via the pool: a pending write may still point at
@@ -353,19 +360,20 @@ func (d *decoder) advance(seq uint32) {
 			d.drop(b)
 			b.evicted = true
 		}
-		if d.age < ringSize {
-			d.age++ // saturates beyond the stale limit: see the late check in packet()
+		if d.age < holdBlocks {
+			d.age++
 		}
 		if d.age < holdBlocks {
 			continue // old is before the first block: nothing to account
 		}
-		if seen {
-			d.account(b)
-		} else {
-			d.expected += uint64(d.lastN)
-			d.lost += uint64(d.lastN)
-			d.unrecovered += uint64(d.lastK)
+		if !seen {
+			// A gap: charge it as a whole block lost, sized like the last one, and keep that in
+			// its slot so late packets can be matched to the charge. The slot's old content is a
+			// block ringSize back, past the stale limit.
+			d.recycle(b, old)
+			b.evicted = true
 		}
+		d.account(b)
 	}
 	d.top = seq
 }
@@ -407,12 +415,17 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 		d.dups++
 		return false
 	}
-	if behind := int(int32(d.top - seq)); behind >= holdBlocks && behind <= d.age {
-		// Its block was already accounted (it is at least holdBlocks old and not before the first
-		// block or a restart: accounted blocks are top-age .. top-holdBlocks), with this packet lost.
-		d.late++
-		if typ == tData && !b.done {
-			d.lateData++
+	if b.acct {
+		// Its block was already accounted. Only a shard that was charged as lost is "late" (and
+		// netted out of the report); one the accounting didn't know of (e.g. parity of a block
+		// accounted before any parity arrived) just becomes expected.
+		if idx < b.acctN {
+			d.late++
+			if typ == tData && idx < b.acctK && !b.done {
+				d.lateData++
+			}
+		} else {
+			d.expected++
 		}
 	}
 	switch typ {

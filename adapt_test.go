@@ -436,3 +436,42 @@ func TestAdaptiveK1Parity(t *testing.T) {
 		t.Fatalf("parity packets %d, want 20 (m = max = 2 per one-packet block)", par)
 	}
 }
+
+// A shard the accounting didn't charge (here the parity of a block accounted before its
+// parity arrived, so sized from its data) must not count as late: it only adds to expected
+// (PR #2 review, second round).
+func TestLateUnchargedParity(t *testing.T) {
+	ep := &pool{}
+	e := newEncoder(20, 1, 7, ep, nil)
+	var wire [][]byte
+	for i := 0; i < 20*100; i++ {
+		b := ep.get()
+		n := copy(b[hdrLen:], fmt.Sprintf("pkt-%06d", i))
+		e.add(b, n, func(b []byte) { wire = append(wire, append([]byte(nil), b...)) })
+		ep.release()
+	}
+	d := newDecoder(&pool{})
+	feed := func(w []byte) {
+		b := d.p.get()
+		copy(b, w)
+		if !d.packet(b, len(w), func([]byte) {}) {
+			d.p.put(b)
+		}
+		d.p.release()
+	}
+	var held []byte
+	for _, w := range wire {
+		if w[0] == tParity && binary.BigEndian.Uint32(w[1:5]) == 7 {
+			held = w // the first block's only parity packet
+			continue
+		}
+		feed(w)
+	}
+	before := d.expected
+	feed(held) // block 7 was accounted 99 - 64 blocks ago
+	rb := make([]byte, reportLen)
+	d.encodeReport(rb)
+	if d.lost != 0 || d.late != 0 || d.expected != before+1 || binary.BigEndian.Uint16(rb[3:5]) != 0 {
+		t.Fatalf("lost %d late %d expected %d (was %d), report % x", d.lost, d.late, d.expected, before, rb)
+	}
+}
