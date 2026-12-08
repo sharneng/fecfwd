@@ -47,6 +47,7 @@ var (
 	fRcvBuf  = flag.Int("rcvbuf", 4<<20, "socket receive buffer, bytes")
 	fKey     = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format)")
 	fKeyFile = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
+	fMaxPkt  = flag.Int("maxpkt", defaultMaxPayload, "largest UDP payload forwarded, bytes; larger ones are dropped (both ends: the same)")
 )
 
 var ob *obfs // nil: no obfuscation
@@ -54,7 +55,7 @@ var ob *obfs // nil: no obfuscation
 var startDebug func() // set by pprof.go in builds with -tags pprof
 
 type counters struct {
-	in, out, enc, flushed, reports atomic.Uint64
+	in, out, enc, flushed, reports, oversize atomic.Uint64
 }
 
 var ctr counters
@@ -134,10 +135,18 @@ func (w *writer) add(b []byte, to net.Addr) {
 	w.n++
 }
 
-// unwire turns a received wire packet into the plain inner packet; -1: not ours.
+// unwire turns a received wire packet into the plain inner packet; -1: not ours, or too long.
 func unwire(buf []byte, n int) int {
 	if ob == nil {
+		if n > maxInner {
+			ctr.oversize.Add(1)
+			return -1
+		}
 		return n
+	}
+	if n > maxInner+obfsOvh {
+		ctr.oversize.Add(1)
+		return -1
 	}
 	return ob.unwrap(buf, n)
 }
@@ -200,6 +209,10 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 			if onSrc != nil {
 				onSrc(msg.Addr)
 				addr = to()
+			}
+			if msg.N > maxPayload {
+				ctr.oversize.Add(1) // or truncated: the buffer holds more than maxPayload
+				continue
 			}
 			if addr == nil || msg.N == 0 {
 				continue
@@ -459,7 +472,7 @@ func stats(dec func() (dcount, int)) {
 	}
 	var pk0, ms0, mn0, mx0 uint64
 	for range time.Tick(*fStats) {
-		s := fmt.Sprintf("in %d out %d encoded %d short-blocks %d", ctr.in.Load(), ctr.out.Load(), ctr.enc.Load(), ctr.flushed.Load())
+		s := fmt.Sprintf("in %d out %d encoded %d short-blocks %d oversize %d", ctr.in.Load(), ctr.out.Load(), ctr.enc.Load(), ctr.flushed.Load(), ctr.oversize.Load())
 		c, n := dec()
 		s += fmt.Sprintf(" delivered %d rebuilt %d dups %d stale %d bad %d", c.delivered, c.rebuilt, c.dups, c.stale, c.bad)
 		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load())
@@ -551,6 +564,11 @@ func main() {
 	if *fTarget <= 0 || *fTarget >= 100 {
 		log.Fatalf("-target %v: want a percentage between 0 and 100, e.g. 0.1", *fTarget)
 	}
+	// The wire packet (payload + 10, + 18 with -k) must fit in one UDP datagram.
+	if *fMaxPkt < 1 || *fMaxPkt > 65507-hdrLen-2-obfsOvh {
+		log.Fatalf("-maxpkt %d: want 1..%d", *fMaxPkt, 65507-hdrLen-2-obfsOvh)
+	}
+	setMaxPayload(*fMaxPkt)
 	if *fListen == "" || *fRemote == "" || *fClient == *fServer {
 		fmt.Fprintln(os.Stderr, "usage: fecfwd -c|-s -l host:port -r host:port [-f k:m | k:min:max]")
 		flag.PrintDefaults()
