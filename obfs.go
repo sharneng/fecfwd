@@ -68,14 +68,14 @@ func (o *obfs) wrap(dst, inner []byte) []byte {
 // unwrap turns buf[:n] from wire form back into the inner packet at buf[0:], in place.
 // It returns the inner length, or -1 if the packet can't be ours.
 func (o *obfs) unwrap(buf []byte, n int) int {
-	if n < obfsPre+hdrLen+1 {
+	if n < obfsPre+reportLen+1 {
 		return -1
 	}
 	salt := binary.BigEndian.Uint16(buf)
 	m := o.masks[int(salt)*32:]
 	p := int(buf[n-1] ^ m[obfsXor])
 	inner := n - obfsPre - p - 1
-	if p >= obfsMax || inner < hdrLen {
+	if p >= obfsMax || inner < reportLen {
 		return -1
 	}
 	copy(buf, buf[obfsPre:obfsPre+inner])
@@ -83,7 +83,7 @@ func (o *obfs) unwrap(buf []byte, n int) int {
 	for i := 0; i < x; i++ {
 		buf[i] ^= m[i]
 	}
-	if t := buf[0]; t != tData && t != tParity {
+	if t := buf[0]; t != tData && t != tParity && t != tReport {
 		return -1 // wrong key, or not ours
 	}
 	return inner

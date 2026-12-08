@@ -9,6 +9,9 @@ package main
 //	[6]   parity: k (data packets in this block)
 //	[7]   parity: m (parity packets in this block)
 //
+// A third type, tReport (7 bytes, shorter than the header), carries the receiver's loss
+// counters back to the sender for -f k:min:max; see adapt.go.
+//
 // Data packets go out at once, before their block is complete; nothing waits for FEC.
 // A block closes after k data packets or after the timeout, whichever comes first; then
 // its parity packets go out. A short block gets proportionally fewer parity packets.
@@ -19,6 +22,7 @@ package main
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"reflect"
 	"sync/atomic"
 	"time"
@@ -106,32 +110,48 @@ func noTable16(e reedsolomon.Encoder) bool {
 // ---------------------------------------------------------------- encoder
 
 type encoder struct {
-	k, m   int
+	k, m   int    // block size; parity per k data packets (fixed, when a is nil)
+	bk     int    // size of the open block: k, or 1 when it gets no parity
+	noPar  bool   // adaptive: the open block was opened at target 0, so it gets no parity
+	a      *adapt // -f k:min:max: chooses m per block; nil: fixed
 	seq    uint32
 	n      int      // data packets in the open block
 	size   int      // largest shard so far (length prefix included)
 	data   [][]byte // wire buffers of the open block, kept until it closes
 	tmp    [][]byte
 	opened time.Time
+	now    func() time.Time // the clock (tests replace it)
 	cs     codecs
 	p      *pool
 }
 
-func newEncoder(k, m int, seq uint32, p *pool) *encoder {
-	if m == 0 {
+func newEncoder(k, m int, seq uint32, p *pool, a *adapt) *encoder {
+	if a == nil && m == 0 {
 		// No parity: block size only matters to the decoder, which can't tell from a data packet that
 		// no parity will follow and keeps it until the block is holdBlocks behind. One-packet blocks
 		// keep that to holdBlocks buffers instead of holdBlocks*k, and skip the short-block timer.
 		k = 1
 	}
-	return &encoder{k: k, m: m, seq: seq, data: make([][]byte, k), tmp: make([][]byte, k+m), cs: codecs{}, p: p}
+	mx := m
+	if a != nil {
+		mx = a.max
+	}
+	return &encoder{k: k, m: m, bk: k, a: a, now: time.Now, seq: seq, data: make([][]byte, k), tmp: make([][]byte, k+mx), cs: codecs{}, p: p}
 }
 
 // add takes a buffer whose payload (n bytes) sits at buf[hdrLen:], fills in the header,
 // emits the data packet and keeps the buffer for the block's parity.
 func (e *encoder) add(buf []byte, n int, emit func([]byte)) {
 	if e.n == 0 {
-		e.opened = time.Now()
+		e.opened = e.now()
+		if e.a != nil {
+			// Adaptive: a block that will get no parity is one packet (see newEncoder).
+			e.noPar = e.a.target(e.opened) == 0
+			e.bk = e.k
+			if e.noPar {
+				e.bk = 1
+			}
+		}
 	}
 	buf[0] = tData
 	binary.BigEndian.PutUint32(buf[1:5], e.seq)
@@ -143,7 +163,7 @@ func (e *encoder) add(buf []byte, n int, emit func([]byte)) {
 		e.size = n + 2
 	}
 	e.n++
-	if e.n == e.k {
+	if e.n == e.bk {
 		e.flush(emit)
 	}
 }
@@ -154,7 +174,18 @@ func (e *encoder) flush(emit func([]byte)) {
 	if k == 0 {
 		return
 	}
-	m := (e.m*k + e.k - 1) / e.k
+	var m int
+	if e.a == nil {
+		m = (e.m*k + e.k - 1) / e.k
+	} else {
+		// m is chosen now, from the latest report; a short block gets proportionally fewer.
+		t := 0
+		if !e.noPar {
+			t = e.a.target(e.opened)
+		}
+		e.a.count(t, k)
+		m = (t*k + e.bk - 1) / e.bk
+	}
 	if m > 0 {
 		size := e.size
 		sh := e.tmp[:k+m]
@@ -198,7 +229,10 @@ type block struct {
 	used    bool
 	done    bool // all data delivered (received or rebuilt)
 	evicted bool // left incomplete too long: its buffers were dropped
-	k, m    int  // known once a parity packet arrives
+	acct    bool // accounted for loss: indices < acctN were charged as lost unless seen,
+	acctN   int  // data indices < acctK as unrecovered unless seen or done
+	acctK   int
+	k, m    int // known once a parity packet arrives
 	size    int
 	got     int
 	seen    [4]uint64    // indices received, by the header's 1-byte index
@@ -212,6 +246,9 @@ type decoder struct {
 	ring    [ringSize]block
 	top     uint32
 	started bool
+	age     int // blocks since the start (or a sender restart), up to holdBlocks: blocks before it aren't accounted (negative: none)
+	lastN   int // shards and data packets of the last block accounted: the size assumed for a gap
+	lastK   int
 	cs      codecs
 	p       *pool
 	slots   []*[256][]byte // free slot arrays for open blocks
@@ -219,13 +256,19 @@ type decoder struct {
 	miss    []int
 	// counters
 	delivered, rebuilt, dups, stale, bad uint64
+	// wire loss, accounted per block once it is holdBlocks behind (see account)
+	expected, lost, unrecovered, late uint64
+	lateData                          uint64 // late data packets of blocks not rebuilt: unrecovered, net
 }
 
 // dcount is a snapshot of decoder counters, summed over a server's sessions.
-type dcount struct{ delivered, rebuilt, dups, stale, bad uint64 }
+type dcount struct {
+	delivered, rebuilt, dups, stale, bad uint64
+	expected, lost, unrecovered, late    uint64
+}
 
 func (d *decoder) counts() dcount {
-	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad}
+	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad, d.expected, d.lost, d.unrecovered, d.late}
 }
 
 func (a *dcount) add(b dcount) {
@@ -234,10 +277,50 @@ func (a *dcount) add(b dcount) {
 	a.dups += b.dups
 	a.stale += b.stale
 	a.bad += b.bad
+	a.expected += b.expected
+	a.lost += b.lost
+	a.unrecovered += b.unrecovered
+	a.late += b.late
 }
 
 func newDecoder(p *pool) *decoder {
-	return &decoder{cs: codecs{}, p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards)}
+	return &decoder{cs: codecs{}, p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1}
+}
+
+// account adds a block that has fallen holdBlocks behind to the loss counters. Shards
+// expected: k+m once a parity packet told us; otherwise the highest index seen + 1 (a block
+// whose parity was all lost is under-counted); a block never seen is sized like the last one.
+// The block keeps what it was charged (acct*), so packets arriving later are matched to it.
+func (d *decoder) account(b *block) {
+	got := 0
+	for _, w := range b.seen {
+		got += bits.OnesCount64(w)
+	}
+	n, k := b.k+b.m, b.k
+	if got == 0 {
+		n, k = d.lastN, d.lastK // a gap: a whole block lost, sized like the last one
+	} else if k == 0 {
+		for i := 3; i >= 0; i-- {
+			if b.seen[i] != 0 {
+				n = i*64 + bits.Len64(b.seen[i])
+				break
+			}
+		}
+		k = n
+	}
+	d.expected += uint64(n)
+	d.lost += uint64(n - got)
+	if !b.done {
+		data := 0
+		for i := 0; i < k; i++ {
+			if b.has(i) {
+				data++
+			}
+		}
+		d.unrecovered += uint64(k - data)
+	}
+	d.lastN, d.lastK = n, k
+	b.acct, b.acctN, b.acctK = true, n, k
 }
 
 // drop gives back a block's buffers (via the pool: a pending write may still point at
@@ -263,17 +346,34 @@ func (d *decoder) recycle(b *block, seq uint32) {
 
 // advance moves top to seq, evicting the buffers of blocks that fall holdBlocks behind:
 // a block that hasn't completed by then is given up on (its later data still gets delivered).
+// Those blocks are accounted for loss; a block never seen is a gap, lost whole.
 func (d *decoder) advance(seq uint32) {
 	steps := seq - d.top
 	if steps > ringSize {
 		steps = ringSize
 	}
 	for s := seq - steps + 1; s != seq+1; s++ {
-		b := &d.ring[(s-holdBlocks)%ringSize]
-		if b.used && b.seq == s-holdBlocks && b.bufs != nil {
+		old := s - holdBlocks
+		b := &d.ring[old%ringSize]
+		seen := b.used && b.seq == old
+		if seen && b.bufs != nil {
 			d.drop(b)
 			b.evicted = true
 		}
+		if d.age < holdBlocks {
+			d.age++
+		}
+		if d.age < holdBlocks {
+			continue // old is before the first block: nothing to account
+		}
+		if !seen {
+			// A gap: charge it as a whole block lost, sized like the last one, and keep that in
+			// its slot so late packets can be matched to the charge. The slot's old content is a
+			// block ringSize back, past the stale limit.
+			d.recycle(b, old)
+			b.evicted = true
+		}
+		d.account(b)
 	}
 	d.top = seq
 }
@@ -288,14 +388,21 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 	typ, seq, idx := buf[0], binary.BigEndian.Uint32(buf[1:5]), int(buf[5])
 	if d.started {
 		if diff := int32(seq - d.top); diff > 0 {
-			d.advance(seq)
+			if diff >= ringSize/2 {
+				// A sender restart (new random sequence), not a loss: evict, account nothing.
+				d.age = -ringSize
+				d.advance(seq)
+				d.age = 0
+			} else {
+				d.advance(seq)
+			}
 		} else if -diff >= ringSize/2 {
 			// Too old, or the sender restarted with a new sequence: follow it if far off.
 			if -diff < ringSize {
 				d.stale++
 				return false
 			}
-			d.top = seq
+			d.top, d.age = seq, 0
 		}
 	} else {
 		d.top, d.started = seq, true
@@ -307,6 +414,19 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 	if b.has(idx) {
 		d.dups++
 		return false
+	}
+	if b.acct {
+		// Its block was already accounted. Only a shard that was charged as lost is "late" (and
+		// netted out of the report); one the accounting didn't know of (e.g. parity of a block
+		// accounted before any parity arrived) just becomes expected.
+		if idx < b.acctN {
+			d.late++
+			if typ == tData && idx < b.acctK && !b.done {
+				d.lateData++
+			}
+		} else {
+			d.expected++
+		}
 	}
 	switch typ {
 	case tData:
