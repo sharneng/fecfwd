@@ -394,10 +394,32 @@ func (d *decoder) advance(seq uint32) {
 	d.top = seq
 }
 
+// valid checks a packet's own fields, and its block's k and m if the decoder holds that block,
+// before anything changes: a rejected packet touches nothing but the bad counter.
+func (d *decoder) valid(buf []byte, n int) bool {
+	if n < hdrLen || n > maxInner {
+		return false
+	}
+	seq, idx := binary.BigEndian.Uint32(buf[1:5]), int(buf[5])
+	bk, bm := 0, 0
+	if b := &d.ring[seq%ringSize]; b.used && b.seq == seq {
+		bk, bm = b.k, b.m
+	}
+	switch buf[0] {
+	case tData:
+		l := int(binary.BigEndian.Uint16(buf[6:8]))
+		return l == n-hdrLen && l <= maxPayload && idx < maxShards && (bk == 0 || idx < bk)
+	case tParity:
+		k, m := int(buf[6]), int(buf[7])
+		return k > 0 && m > 0 && k+m <= maxShards && idx >= k && idx < k+m && (bk == 0 || (bk == k && bm == m))
+	}
+	return false
+}
+
 // packet handles one received wire packet in buf[:n]. Payloads to deliver go to out.
 // It returns true if it kept buf (the caller must not reuse it).
 func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
-	if n < hdrLen || n > maxInner {
+	if !d.valid(buf, n) {
 		d.bad++
 		return false
 	}
@@ -446,11 +468,6 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 	}
 	switch typ {
 	case tData:
-		l := int(binary.BigEndian.Uint16(buf[6:8]))
-		if l != n-hdrLen || l > maxPayload || (b.k > 0 && idx >= b.k) {
-			d.bad++
-			return false
-		}
 		b.mark(idx)
 		if !b.done {
 			out(buf[hdrLen:n])
@@ -460,19 +477,11 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 			return false // nothing left to rebuild: don't keep it
 		}
 	case tParity:
-		k, m := int(buf[6]), int(buf[7])
-		if k == 0 || m == 0 || k+m > maxShards || idx < k || idx >= k+m || (b.k > 0 && (b.k != k || b.m != m)) {
-			d.bad++
-			return false
-		}
 		b.mark(idx)
 		if b.done || b.evicted {
 			return false
 		}
-		b.k, b.m, b.size = k, m, n-hdrLen
-	default:
-		d.bad++
-		return false
+		b.k, b.m, b.size = int(buf[6]), int(buf[7]), n-hdrLen
 	}
 	if b.bufs == nil {
 		if n := len(d.slots); n > 0 {
