@@ -80,9 +80,12 @@ func newAdapt(k, min, max int, target float64) *adapt {
 	for m := 0; m <= max; m++ {
 		a.pmax[m] = maxLoss(k, m, target)
 	}
-	a.cur.Store(int32(max))
-	// Start as if the loss were what max is sized for: m comes down gradually.
-	a.est = a.pmax[max]
+	// Start halfway between min and max (rounded up), as if the loss were what that m is sized
+	// for: from there m rises within a few reports if the path needs more, or decays as before.
+	// Until the first report arrives, target() still sends max (the peer may be an old version).
+	mid := (min + max + 1) / 2
+	a.cur.Store(int32(mid))
+	a.est = a.pmax[mid]
 	return a
 }
 
