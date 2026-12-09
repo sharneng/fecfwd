@@ -8,9 +8,13 @@ package main
 // process-wide pool (-trace-buf); a writer goroutine writes full chunks (and partial ones every
 // traceFlushEvery) and gives them back. With no free chunk, records are dropped and counted, and
 // a gap event says how many and for how long once a chunk is free again. Below -trace-min-free
-// the streams stop recording, with suspend and resume events. A chunk the writer fails to write
-// (create or write error) is reported back to its stream, which records a lost event for its
-// interval and starts a new file (part), so a partly written file is never appended to.
+// the streams stop recording, with suspend and resume events.
+//
+// A file proves recording only up to its close or part-end event (tracefmt), the last record of
+// its last chunk: if any chunk of a file fails to be written (create or write error), the file is
+// abandoned as it stands, never appended to (a partial write would misalign every later record),
+// so it lacks that event and its coverage ends at its last record on disk. The stream is told to
+// start a new file. Nothing needs to reach the disk later to make the loss visible.
 
 import (
 	"encoding/binary"
@@ -41,6 +45,9 @@ const (
 	traceChunk      = 64 << 10
 	traceFlushEvery = 2 * time.Second
 	traceSpaceEvery = 5 * time.Second
+	// traceRotateAt is a file's age (µs) at which the next record, or the ticker, starts a new
+	// one: early enough that every time fits in the u32 µs of a record.
+	traceRotateAt = tf.MaxSpanUS - 30_000_000
 )
 
 // tracer is the process-wide trace state; nil when -trace is off.
@@ -65,6 +72,9 @@ type tracer struct {
 	closing bool
 
 	freeSpace func(dir string) (int64, error) // tests replace it
+	// writer only: the segment of each stream the writer last handled, to vouch for it in the
+	// next part's header (PrevComplete)
+	last map[*stream]*segment
 	// failWrite, if set (tests), is asked before each chunk write: an error fails it after
 	// writing the first n bytes.
 	failWrite func(h *tf.Header) (n int, err error)
@@ -75,16 +85,17 @@ type chunk struct {
 	seg   *segment
 	buf   []byte
 	n     int
-	final bool  // the stream's last chunk: close the file after it
-	lo    int64 // µs: earliest time its records speak for (hole events: their start)
-	hi    int64 // µs: just after the latest
+	final bool // the segment's last chunk: close the file after it
 }
 
 // segment is one file of a stream: its header and base time.
 type segment struct {
 	hdr    tf.Header
 	baseUS int64 // µs since tracer.t0
-	dead   bool  // writer only: a write failed, later chunks of this segment are lost
+	dead   bool  // writer only: a write failed, later chunks of this segment are not written
+	// failed mirrors dead for the stream, which then skips the part-end event (it would not
+	// reach the disk anyway).
+	failed atomic.Bool
 }
 
 // stream is one direction's records: tx (what this end sends, plus reports received) or rx.
@@ -102,9 +113,6 @@ type stream struct {
 	susp      bool
 	suspN     uint64
 	suspStart int64
-	lostN     uint64 // records the writer failed to write, not yet reported in a lost event
-	lostLo    int64
-	lostHi    int64
 	rotate    bool // start a new segment at the next record (the writer failed this one)
 	closed    bool
 }
@@ -140,7 +148,7 @@ func newTracer(dir, leg string, chunks int, minFree int64) *tracer {
 		dir: dir, leg: leg, host: host, bootID: strings.TrimSpace(string(boot)),
 		start: now, t0: now,
 		free: make(chan *chunk, chunks), work: make(chan *chunk, chunks+1), done: make(chan struct{}),
-		minFree: minFree, streams: map[*stream]struct{}{}, freeSpace: freeSpace,
+		minFree: minFree, streams: map[*stream]struct{}{}, freeSpace: freeSpace, last: map[*stream]*segment{},
 	}
 	for i := 0; i < chunks; i++ {
 		t.free <- &chunk{buf: make([]byte, traceChunk)}
@@ -202,17 +210,12 @@ func (s *stream) recLocked(r *tf.Record, now int64) {
 		return
 	}
 	t := s.tr
-	if s.seg == nil || s.rotate || now-s.seg.baseUS >= tf.MaxSpanUS {
-		// A new file: the first one, the hour is up (u32 µs times wrap at 71.6 min), or the
-		// writer failed the last one.
-		if s.ch != nil {
-			s.submit(true)
-		}
-		if s.seg != nil {
-			now = max(now, s.seg.baseUS)
-		}
-		s.rotate = false
+	if s.seg == nil {
 		s.newSegment(now)
+	} else if s.rotate || now-s.seg.baseUS >= traceRotateAt {
+		// The writer failed this file, or the hour is up (u32 µs times wrap at 71.6 min; the
+		// writer's ticker normally rotates first, see rotateIdle).
+		s.nextSegment(max(now, s.seg.baseUS))
 	}
 	if why := t.suspended.Load(); why != 0 {
 		if !s.susp {
@@ -260,33 +263,20 @@ func (s *stream) put(r *tf.Record, at int64) bool {
 		case s.gapN > 0:
 			g := tf.HoleRecord(tf.EvGap, s.gapN, s.gapStart, at, at)
 			s.gapN = 0
-			s.write(&g, at, s.gapStart)
-		case s.lostN > 0:
-			t := max(at, s.lostHi)
-			l := tf.HoleRecord(tf.EvLost, s.lostN, s.lostLo, s.lostHi, t)
-			s.lostN = 0
-			s.write(&l, t, s.lostLo)
+			s.write(&g, at)
 		default:
-			s.write(r, at, at)
+			s.write(r, at)
 			return true
 		}
 	}
 }
 
-// write puts r, recorded at µs at and speaking for times from µs lo on, into the current chunk
-// (which has room) and submits the chunk when full.
-func (s *stream) write(r *tf.Record, at, lo int64) {
-	rel := at - s.seg.baseUS
-	if rel < 0 {
-		rel = 0 // taken on another goroutine just before this file began
-	}
+// write puts r, recorded at µs at, into the current chunk (which has room) and submits the
+// chunk when full.
+func (s *stream) write(r *tf.Record, at int64) {
+	rel := min(max(at-s.seg.baseUS, 0), tf.MaxSpanUS) // before: taken on another goroutine just before this file began
 	r.Time = uint32(rel)
 	c := s.ch
-	if c.n == 0 {
-		c.lo, c.hi = lo, at+1
-	} else {
-		c.lo, c.hi = min(c.lo, lo), max(c.hi, at+1)
-	}
 	r.Put(c.buf[c.n:])
 	c.n += tf.RecordLen
 	if c.n+tf.RecordLen > len(c.buf) {
@@ -294,21 +284,63 @@ func (s *stream) write(r *tf.Record, at, lo int64) {
 	}
 }
 
-// lost is the writer's report of n records of segment seg it failed to write, spanning [lo, hi):
-// the next record is preceded by a lost event and, if seg is still current, starts a new file.
-func (s *stream) lost(seg *segment, n uint64, lo, hi int64) {
-	s.mu.Lock()
-	if s.lostN == 0 {
-		s.lostLo, s.lostHi = lo, hi
-	} else {
-		s.lostLo, s.lostHi = min(s.lostLo, lo), max(s.lostHi, hi)
+// nextSegment ends the current file with a part-end event at µs now (if a buffer is free; if
+// not, the file just ends at its last record) and starts the next one. Called with s.mu held.
+func (s *stream) nextSegment(now int64) {
+	if !s.seg.failed.Load() {
+		s.put(&tf.Record{Kind: tf.KEvent, Idx: tf.EvPartEnd}, min(now, s.seg.baseUS+tf.MaxSpanUS))
 	}
-	s.lostN += n
-	s.dropped += n
+	if s.ch != nil {
+		s.submit(true)
+	}
+	s.rotate = false
+	s.newSegment(now)
+}
+
+// writeFailed is the writer's report that segment seg is abandoned: if it's still current, the
+// next record starts a new file.
+func (s *stream) writeFailed(seg *segment, n int) {
+	s.mu.Lock()
+	s.dropped += uint64(n)
 	if s.seg == seg {
 		s.rotate = true
 	}
 	s.mu.Unlock()
+}
+
+// rotateIdle starts a new file for streams whose file is nearly an hour old, so a quiet stream's
+// file still ends with a part-end event close to the hour. The writer's ticker calls it.
+func (t *tracer) rotateIdle() {
+	now := t.now()
+	for _, s := range t.snapshot() {
+		s.mu.Lock()
+		if !s.closed && s.seg != nil && now-s.seg.baseUS >= traceRotateAt {
+			s.nextSegment(now)
+		}
+		s.mu.Unlock()
+	}
+}
+
+// pruneLast forgets streams that have closed (writer only). A closed stream starts no new part,
+// so there is nothing left to vouch for.
+func (t *tracer) pruneLast() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for s := range t.last {
+		if _, ok := t.streams[s]; !ok {
+			delete(t.last, s)
+		}
+	}
+}
+
+func (t *tracer) snapshot() []*stream {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ss := make([]*stream, 0, len(t.streams))
+	for s := range t.streams {
+		ss = append(ss, s)
+	}
+	return ss
 }
 
 func (s *stream) submit(final bool) {
@@ -349,13 +381,7 @@ func (s *stream) close() {
 
 // flushAll hands partly filled chunks to the writer, so a quiet stream still reaches the disk.
 func (t *tracer) flushAll() {
-	t.mu.Lock()
-	ss := make([]*stream, 0, len(t.streams))
-	for s := range t.streams {
-		ss = append(ss, s)
-	}
-	t.mu.Unlock()
-	for _, s := range ss {
+	for _, s := range t.snapshot() {
 		s.mu.Lock()
 		if s.ch != nil && s.ch.n > 0 && !s.closed {
 			s.submit(false)
@@ -371,12 +397,8 @@ func (t *tracer) stop() {
 	}
 	t.mu.Lock()
 	t.closing = true
-	ss := make([]*stream, 0, len(t.streams))
-	for s := range t.streams {
-		ss = append(ss, s)
-	}
 	t.mu.Unlock()
-	for _, s := range ss {
+	for _, s := range t.snapshot() {
 		s.close()
 	}
 	t.work <- nil
@@ -422,7 +444,9 @@ func (t *tracer) run() {
 	for {
 		select {
 		case <-tick.C:
+			t.rotateIdle()
 			t.flushAll()
+			t.pruneLast()
 			checkSpace()
 		case c := <-t.work:
 			if c == nil {
@@ -437,9 +461,8 @@ func (t *tracer) run() {
 }
 
 // writeChunk writes c to its segment's file, creating it first if need be. If that fails, the
-// segment is dead: its file (if any) is closed as it stands, never appended to again (a partial
-// write would misalign every later record), and this and its later chunks are reported to the
-// stream as lost, which moves on to a new segment.
+// segment is dead: its file (if any) is closed as it stands, never appended to again, so it ends
+// without a part-end or close event; the stream is told to move on to a new segment.
 func (t *tracer) writeChunk(files map[*stream]*openFile, c *chunk) {
 	of := files[c.st]
 	if of != nil && of.seg != c.seg {
@@ -452,8 +475,14 @@ func (t *tracer) writeChunk(files map[*stream]*openFile, c *chunk) {
 	case c.seg.dead:
 		err = errDeadSegment
 	case of == nil && (c.n > 0 || c.final):
+		// Chunks reach the writer in the order the stream submitted them, all of a segment's
+		// before any of the next's: if the previous part is the last one handled and none of its
+		// chunks failed, every record of it is on disk.
+		h := c.seg.hdr
+		prev := t.last[c.st]
+		h.PrevComplete = prev != nil && prev.hdr.Part == h.Part-1 && !prev.dead
 		var f *os.File
-		if f, err = t.create(&c.seg.hdr); err == nil {
+		if f, err = t.create(&h); err == nil {
 			of = &openFile{seg: c.seg, f: f}
 			files[c.st] = of
 		}
@@ -476,13 +505,12 @@ func (t *tracer) writeChunk(files map[*stream]*openFile, c *chunk) {
 		}
 		t.failing = true
 		c.seg.dead = true
+		c.seg.failed.Store(true)
 		if of != nil {
 			of.f.Close()
 			delete(files, c.st)
 		}
-		if c.n > 0 {
-			c.st.lost(c.seg, uint64(c.n/tf.RecordLen), c.lo, c.hi)
-		}
+		c.st.writeFailed(c.seg, c.n/tf.RecordLen)
 	case c.n > 0 && t.failing:
 		t.failing = false
 		log.Printf("trace: writing again")
@@ -491,6 +519,7 @@ func (t *tracer) writeChunk(files map[*stream]*openFile, c *chunk) {
 		of.f.Close()
 		delete(files, c.st)
 	}
+	t.last[c.st] = c.seg
 	c.st, c.seg = nil, nil
 	t.free <- c
 }

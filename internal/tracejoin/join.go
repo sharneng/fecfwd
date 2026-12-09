@@ -67,9 +67,10 @@ func Load(paths []string) ([]*Set, error) {
 
 func wall(f *tf.File, t uint32) int64 { return f.Header.BaseWallNS/1000 + int64(t) }
 
-// Coverage is when the set was demonstrably recording: each part from its base to its close
-// event, or to the next part's base, or (a crash or truncation) to its last record; minus the
-// holes of gap, lost and resume events (wherever they fall, also in earlier parts) and a
+// Coverage is when the set was demonstrably recording: each part from its base to its close or
+// part-end event, or to the next part's base if the writer vouched for it there (PrevComplete),
+// or else (a crash, a failed write, a truncated copy) to its last record;
+// minus the holes of gap and resume events (wherever they fall, also in earlier parts) and a
 // suspension never resumed.
 func (s *Set) Coverage() []Interval {
 	var cov, holes []Interval
@@ -86,7 +87,7 @@ func (s *Set) Coverage() []Interval {
 			}
 			if r.Kind == tf.KEvent {
 				switch r.Idx {
-				case tf.EvClose:
+				case tf.EvClose, tf.EvPartEnd:
 					to, closed = max(to, t), true
 				case tf.EvSuspend:
 					suspAt = t
@@ -98,8 +99,10 @@ func (s *Set) Coverage() []Interval {
 				to = max(to, t)
 			}
 		}
-		if !closed && i+1 < len(s.Parts) && s.Parts[i+1].Header.Part == f.Header.Part+1 {
-			to = max(to, s.Parts[i+1].Header.BaseWallNS/1000)
+		if !closed && i+1 < len(s.Parts) {
+			if n := s.Parts[i+1].Header; n.Part == f.Header.Part+1 && n.PrevComplete {
+				to = max(to, n.BaseWallNS/1000)
+			}
 		}
 		if suspAt >= 0 {
 			to = min(to, suspAt) // suspended to the end

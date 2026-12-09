@@ -34,6 +34,8 @@ func files(t *testing.T, dir string) []string {
 	return m
 }
 
+func globBin(t *testing.T, dir string) []string { t.Helper(); return files(t, dir) }
+
 func records(t *testing.T, dir string, stream string) []tf.Record {
 	t.Helper()
 	var out []tf.Record
@@ -284,7 +286,8 @@ func TestTraceRotationAndClose(t *testing.T) {
 		parts[f.Header.Part] = f
 	}
 	p0, p1 := parts[0], parts[1]
-	if p0 == nil || p1 == nil || len(p0.Records) != 1 || p1.Records[0].Seq != 2 || p1.Records[0].Time != 0 {
+	if p0 == nil || p1 == nil || len(p0.Records) != 2 || p0.Records[1].Idx != tf.EvPartEnd || !p1.Header.PrevComplete ||
+		p1.Records[0].Seq != 2 || p1.Records[0].Time != 0 {
 		t.Fatalf("parts: %+v %+v", p0, p1)
 	}
 	last := p1.Records[len(p1.Records)-1]
@@ -566,19 +569,19 @@ func TestTraceWriteFailure(t *testing.T) {
 	rx.rec(&tf.Record{Kind: tf.KReportTx}, 10e6)
 	tr.stop()
 
-	var lost int
-	for _, r := range records(t, tr.dir, "rx") {
-		if r.Kind == tf.KEvent && r.Idx == tf.EvLost {
-			lost++
-		}
-	}
-	if lost != 1 {
-		t.Fatalf("%d lost events, want 1", lost)
-	}
 	base := tr.t0.UnixMicro()
 	cov := rxCoverage(t, tr.dir)
-	if !covered(cov, base+1e6+500) || covered(cov, base+2e6+500) || !covered(cov, base+3e6+500) {
+	if covered(cov, base+2e6+500) || !covered(cov, base+3e6+500) {
 		t.Fatalf("coverage %v (base %d)", cov, base)
+	}
+	var ends int
+	for _, r := range records(t, tr.dir, "rx") {
+		if r.Kind == tf.KEvent && r.Idx == tf.EvPartEnd {
+			ends++
+		}
+	}
+	if ends != 0 {
+		t.Fatalf("the abandoned file has a part-end event")
 	}
 	sets, _ := tracejoin.Load(files(t, tr.dir))
 	pairs, probs, _ := tracejoin.MakePairs(sets, nil)
@@ -694,5 +697,94 @@ func TestTraceJoinIncompleteBlock(t *testing.T) {
 		if !p.Parity && p.Judged != want {
 			t.Errorf("block %d data %d: judged %v", p.Seq, p.Idx, p.Judged)
 		}
+	}
+}
+
+// Review of #15: a failure found only after the stream has moved on, even after it has closed.
+// Packet 1 is written in part A; packets 2 and 3 are queued in separate chunks of A; 2's chunk
+// fails after 7 bytes; packet 4 goes into part B and the stream closes; only then is 3's chunk
+// (abandoned with A) taken from the queue, and B written. Nothing about 3 reaches the disk, yet 3
+// must come out unknown: A, lacking a part-end event, proves recording only to packet 1.
+func TestTraceQueuedFailureAtClose(t *testing.T) {
+	tr := newTracer(t.TempDir(), "lab", 16, 0)
+	tr.freeSpace = func(string) (int64, error) { return 1 << 40, nil }
+	var fail atomic.Bool
+	tr.failWrite = func(h *tf.Header) (int, error) {
+		if h.Stream == "rx" && fail.Load() {
+			return 7, syscall.EIO
+		}
+		return 0, nil
+	}
+	files := map[*stream]*openFile{}
+	writeOne := func() { tr.writeChunk(files, <-tr.work) } // the test is the writer
+	tx := tr.newStream("client", "tx", "l", "r", 0)
+	rx := tr.newStream("server", "rx", "r", "c", 1)
+	recv := func(seq uint32, at int64) {
+		p := inner(false, seq, 0, 0, 0, 100)
+		var m txMeta
+		m.set(p, len(p), at-500)
+		tx.traceSent([]txMeta{m}, []byte{0}, at-500, at-500)
+		r := rxRecord(p, len(p), len(p))
+		rx.rec(&r, at)
+		rx.mu.Lock()
+		rx.submit(false) // a chunk per packet
+		rx.mu.Unlock()
+	}
+	recv(1, 1e6)
+	writeOne() // A: packet 1
+	recv(2, 2e6)
+	recv(3, 3e6)
+	fail.Store(true)
+	writeOne() // A: packet 2, torn
+	fail.Store(false)
+	recv(4, 4e6) // B
+	rx.rec(&tf.Record{Kind: tf.KReportTx}, 10e6)
+	rx.close()
+	tx.rec(&tf.Record{Kind: tf.KReportRx}, 10e6)
+	tx.close()
+	for len(tr.work) > 0 {
+		writeOne() // A: packet 3 (abandoned), then B, then tx
+	}
+	if rx.seg.hdr.Part != 1 {
+		t.Fatalf("rx ended in part %d, want 1", rx.seg.hdr.Part)
+	}
+	base := tr.t0.UnixMicro()
+	cov := rxCoverage(t, tr.dir)
+	for _, at := range []int64{2e6, 3e6} {
+		if covered(cov, base+at) {
+			t.Fatalf("µs %d covered: %v (base %d)", at, cov, base)
+		}
+	}
+	sets, _ := tracejoin.Load(globBin(t, tr.dir))
+	pairs, probs, _ := tracejoin.MakePairs(sets, nil)
+	if len(pairs) != 1 || len(probs) != 0 {
+		t.Fatalf("pairs %d problems %+v", len(pairs), probs)
+	}
+	r := tracejoin.Join(pairs[0], 0.5e6)
+	got := map[uint32]tracejoin.Outcome{}
+	for _, p := range r.Packets {
+		got[p.Seq] = p.Outcome
+	}
+	want := map[uint32]tracejoin.Outcome{1: tracejoin.Delivered, 2: tracejoin.Unknown, 3: tracejoin.Unknown, 4: tracejoin.Delivered}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("outcomes %v, want %v", got, want)
+		}
+	}
+}
+
+// A quiet stream's file is still ended near the hour by the writer's ticker, with a part-end event.
+func TestTraceRotateIdle(t *testing.T) {
+	tr := newTracer(t.TempDir(), "lab", 8, 0)
+	s := tr.newStream("server", "rx", "l", "r", 1)
+	s.rec(&tf.Record{Kind: tf.KRxData, Seq: 1}, tr.now()-traceRotateAt-1) // a file almost an hour old
+	tr.rotateIdle()
+	if s.seg.hdr.Part != 1 || len(tr.work) != 1 {
+		t.Fatalf("part %d, %d chunks queued", s.seg.hdr.Part, len(tr.work))
+	}
+	c := <-tr.work
+	r := tf.Get(c.buf[c.n-tf.RecordLen : c.n])
+	if !c.final || r.Kind != tf.KEvent || r.Idx != tf.EvPartEnd {
+		t.Fatalf("last record %+v, final %v", r, c.final)
 	}
 }

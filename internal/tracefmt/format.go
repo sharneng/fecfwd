@@ -63,13 +63,17 @@ const (
 	EvSuspend = 5 // tracing suspended from Time: A = reason (SuspendLowSpace)
 	EvResume  = 6 // tracing resumed at Time: A = records dropped while suspended; a hole from the suspension
 	EvConfig  = 7 // reserved: runtime -f change (phase 2)
-	EvLost    = 8 // records the writer failed to write (create or write error): A = records; a hole
+	EvPartEnd = 8 // this file ends here, the stream goes on in the next part (rotation)
 )
 
-// Hole events (gap, resume, lost) say when records are missing as an interval that may begin,
-// and for lost records end, before Time, even before the file's base (a stall or failed write
-// spanning an hourly rotation): it starts B µs before Time and ends H0:H1 (big endian) ms before
-// Time, rounded so the interval only ever grows. Time itself is when the event was recorded.
+// A file is evidence of recording up to its close or part-end event, or to the next part's base
+// if that part's header says PrevComplete, or else (a crash, a failed write, a truncated copy) up
+// to its last record.
+//
+// Hole events (gap, resume) say when records are missing as an interval that may begin before
+// Time, even before the file's base (a stall spanning an hourly rotation): it starts B µs before
+// Time and ends H0:H1 (big endian) ms before Time, rounded so the interval only ever grows. Time
+// itself is when the event was recorded.
 
 const (
 	SuspendLowSpace = 1
@@ -176,10 +180,10 @@ func HoleRecord(typ byte, n uint64, from, to, at int64) Record {
 		H0: byte(end >> 8), H1: byte(end)}
 }
 
-// Hole returns the interval [from, to) a gap, resume or lost event says nothing was recorded, in
+// Hole returns the interval [from, to) a gap or resume event says nothing was recorded, in
 // µs relative to the file's base (from may be negative); ok false for other records.
 func (r *Record) Hole() (from, to int64, ok bool) {
-	if r.Kind != KEvent || (r.Idx != EvGap && r.Idx != EvResume && r.Idx != EvLost) {
+	if r.Kind != KEvent || (r.Idx != EvGap && r.Idx != EvResume) {
 		return 0, 0, false
 	}
 	t := int64(r.Time)
@@ -213,6 +217,10 @@ type Header struct {
 	Remote  string `json:"remote"`            // the other end: the server (client), or the client addr:port as seen (server)
 	Session uint64 `json:"session,omitempty"` // server: session number, unique within the process
 	Part    int    `json:"part"`              // 0, 1, ...: files of one stream, in order
+	// PrevComplete: the writer wrote every record of part Part-1 before creating this file, so
+	// that part proves recording up to this file's base (gaps and suspensions aside) even if
+	// its part-end event was dropped.
+	PrevComplete bool `json:"prev_complete,omitempty"`
 	// The file's base: record times are µs after it. Both taken together.
 	BaseWallNS int64 `json:"base_wall_ns"` // Unix ns
 	BaseMonoUS int64 `json:"base_mono_us"` // µs on the process's monotonic trace clock
@@ -366,8 +374,8 @@ func EventName(e byte) string {
 		return "resume"
 	case EvConfig:
 		return "config"
-	case EvLost:
-		return "lost"
+	case EvPartEnd:
+		return "part-end"
 	}
 	return fmt.Sprintf("event-%d", e)
 }

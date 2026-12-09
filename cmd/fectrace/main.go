@@ -86,7 +86,7 @@ func ls(files []string) error {
 				}
 			}
 		}
-		fmt.Printf("%s\n  %s leg %s %s %s  local %s remote %s  fec %s\n  %s .. %s  %d part(s), %d records, %d gap/lost/suspend",
+		fmt.Printf("%s\n  %s leg %s %s %s  local %s remote %s  fec %s\n  %s .. %s  %d part(s), %d records, %d gap/suspend",
 			s.ID, h.Role, h.Leg, h.Dir, h.Stream, h.Local, h.Remote, h.FEC, ts(from), ts(to), len(s.Parts), n, gaps)
 		if partial {
 			fmt.Print(", partial last record")
