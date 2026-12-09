@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 )
 
@@ -58,15 +59,20 @@ const (
 	EvOpen    = 1 // stream opened: A = the encoder's initial sequence on TX streams
 	EvClose   = 2 // stream closed cleanly: A = records dropped over its life
 	EvRestart = 3 // a sender (re)started with a new sequence: A = that sequence
-	EvGap     = 4 // records dropped (writer behind): A = records, B = duration µs, Time = start
-	EvSuspend = 5 // tracing suspended: A = reason (SuspendLowSpace, SuspendWriteError)
-	EvResume  = 6 // tracing resumed: A = records dropped while suspended, B = duration µs, Time = suspend start
+	EvGap     = 4 // records dropped (no buffer free): A = records; a hole (see Hole) ending at Time
+	EvSuspend = 5 // tracing suspended from Time: A = reason (SuspendLowSpace)
+	EvResume  = 6 // tracing resumed at Time: A = records dropped while suspended; a hole from the suspension
 	EvConfig  = 7 // reserved: runtime -f change (phase 2)
+	EvLost    = 8 // records the writer failed to write (create or write error): A = records; a hole
 )
 
+// Hole events (gap, resume, lost) say when records are missing as an interval that may begin,
+// and for lost records end, before Time, even before the file's base (a stall or failed write
+// spanning an hourly rotation): it starts B µs before Time and ends H0:H1 (big endian) ms before
+// Time, rounded so the interval only ever grows. Time itself is when the event was recorded.
+
 const (
-	SuspendLowSpace   = 1
-	SuspendWriteError = 2
+	SuspendLowSpace = 1
 )
 
 // TX send outcomes (high nibble of byte 10).
@@ -159,6 +165,25 @@ func Get(b []byte) Record {
 		r.Code = b[11]
 	}
 	return r
+}
+
+// HoleRecord makes a hole event of type typ recorded at µs at, for n records missing over
+// [from, to) (µs on the same clock; from <= to <= at).
+func HoleRecord(typ byte, n uint64, from, to, at int64) Record {
+	back := min(max(at-from, 0), math.MaxUint32)
+	end := min(max(at-to, 0)/1000, math.MaxUint16) // floor: the end moves later, never earlier
+	return Record{Kind: KEvent, Idx: typ, Seq: uint32(min(n, math.MaxUint32)), B: uint32(back),
+		H0: byte(end >> 8), H1: byte(end)}
+}
+
+// Hole returns the interval [from, to) a gap, resume or lost event says nothing was recorded, in
+// µs relative to the file's base (from may be negative); ok false for other records.
+func (r *Record) Hole() (from, to int64, ok bool) {
+	if r.Kind != KEvent || (r.Idx != EvGap && r.Idx != EvResume && r.Idx != EvLost) {
+		return 0, 0, false
+	}
+	t := int64(r.Time)
+	return t - int64(r.B), t - 1000*(int64(r.H0)<<8|int64(r.H1)), true
 }
 
 // PutReport makes a report record from the 7-byte report packet rep.
@@ -341,6 +366,8 @@ func EventName(e byte) string {
 		return "resume"
 	case EvConfig:
 		return "config"
+	case EvLost:
+		return "lost"
 	}
 	return fmt.Sprintf("event-%d", e)
 }

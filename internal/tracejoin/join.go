@@ -68,8 +68,9 @@ func Load(paths []string) ([]*Set, error) {
 func wall(f *tf.File, t uint32) int64 { return f.Header.BaseWallNS/1000 + int64(t) }
 
 // Coverage is when the set was demonstrably recording: each part from its base to its close
-// event, or to the next part's base, or (a crash or truncation) to its last record; minus gaps and
-// suspensions.
+// event, or to the next part's base, or (a crash or truncation) to its last record; minus the
+// holes of gap, lost and resume events (wherever they fall, also in earlier parts) and a
+// suspension never resumed.
 func (s *Set) Coverage() []Interval {
 	var cov, holes []Interval
 	for i, f := range s.Parts {
@@ -77,18 +78,19 @@ func (s *Set) Coverage() []Interval {
 		to := from
 		closed := false
 		var suspAt int64 = -1
+		base := f.Header.BaseWallNS / 1000
 		for _, r := range f.Records {
 			t := wall(f, r.Time)
+			if hf, ht, ok := r.Hole(); ok {
+				holes = append(holes, Interval{base + hf, base + ht})
+			}
 			if r.Kind == tf.KEvent {
 				switch r.Idx {
 				case tf.EvClose:
 					to, closed = max(to, t), true
-				case tf.EvGap:
-					holes = append(holes, Interval{t, t + int64(r.B)})
 				case tf.EvSuspend:
 					suspAt = t
 				case tf.EvResume:
-					holes = append(holes, Interval{t, t + int64(r.B)})
 					suspAt = -1
 				}
 			}
@@ -344,7 +346,7 @@ type Packet struct {
 	TX      int64  // wall µs at the sender
 	RX      int64  // wall µs at the receiver, first arrival (0: none)
 	Outcome Outcome
-	// FEC, data packets of blocks judged whole (no unknown packet): Judged; Unrecovered if it
+	// FEC, data packets of blocks judged (complete TX records, none unknown): Judged; Unrecovered if it
 	// didn't arrive in time and its block got fewer than k packets in time.
 	Judged, Unrecovered bool
 }
@@ -361,7 +363,8 @@ type Result struct {
 	Bad      int      // RX records the decoder rejected, or unwrap failed
 	MinDelay int64    // µs, min over matched (clock offset + path delay)
 	DriftPPM float64  // slope of the delay floor
-	// Blocks judged whole (no unknown packet) and data lost after FEC in them.
+	// Blocks judged (every packet sent has a TX record, block size known, none unknown) and
+	// data lost after FEC in them.
 	Blocks, BlocksLost, DataJudged, DataUnrecovered int
 	Runs                                            map[int]int // loss run length -> count
 	MaxRun                                          int
@@ -417,7 +420,7 @@ func Join(p Pair, grace int64) *Result {
 			case tf.KAdapt:
 				res.Adapts++
 			case tf.KEvent:
-				if r.Idx == tf.EvGap || r.Idx == tf.EvResume {
+				if _, _, ok := r.Hole(); ok {
 					res.TXGaps++
 				}
 			}
@@ -451,7 +454,7 @@ func Join(p Pair, grace int64) *Result {
 			case tf.KReportTx:
 				res.Reports++
 			case tf.KEvent:
-				if r.Idx == tf.EvGap || r.Idx == tf.EvResume {
+				if _, _, ok := r.Hole(); ok {
 					res.RXGaps++
 				}
 			}
@@ -545,8 +548,15 @@ func Join(p Pair, grace int64) *Result {
 		res.MaxRun = max(res.MaxRun, run)
 	}
 
-	// FEC: a block judged whole is repaired if at least k of its packets arrived in time.
-	type agg struct{ data, par, got, dataGot, unknown int }
+	// FEC: a block is judged only if every packet it was sent as has a TX record (k and m from its
+	// block-close, or one data packet under fixed k:0; without either, its size is unknown) and
+	// none is unknown. It's repaired if at least k of its packets arrived in time.
+	type agg struct {
+		data, par, got, dataGot, unknown int
+		idx                              [4]uint64 // indices seen
+		distinct                         int
+	}
+	has := func(a *agg, i int) bool { return a.idx[i>>6]&(1<<(i&63)) != 0 }
 	per := map[uint32]*agg{}
 	for i := range res.Packets {
 		pk := &res.Packets[i]
@@ -554,6 +564,10 @@ func Join(p Pair, grace int64) *Result {
 		if a == nil {
 			a = &agg{}
 			per[pk.Seq] = a
+		}
+		if i := int(pk.Idx); !has(a, i) {
+			a.idx[i>>6] |= 1 << (i & 63)
+			a.distinct++
 		}
 		if pk.Parity {
 			a.par++
@@ -570,17 +584,35 @@ func Join(p Pair, grace int64) *Result {
 			a.unknown++
 		}
 	}
+	complete := func(seq uint32, a *agg) (k int, ok bool) {
+		if a.unknown > 0 {
+			return 0, false
+		}
+		if b, found := blocks[seq]; found {
+			n := b.k + b.m
+			if a.data != b.k || a.par != b.m || a.distinct != n {
+				return 0, false
+			}
+			for i := 0; i < n; i++ {
+				if i > 255 || !has(a, i) {
+					return 0, false
+				}
+			}
+			return b.k, true
+		}
+		if fixedK0 && a.data == 1 && a.par == 0 && has(a, 0) {
+			return 1, true
+		}
+		return 0, false
+	}
+	judged := map[uint32]bool{}
 	lostBlk := map[uint32]bool{}
 	for seq, a := range per {
-		if a.unknown > 0 {
+		k, ok := complete(seq, a)
+		if !ok {
 			continue
 		}
-		k := a.data
-		if b, ok := blocks[seq]; ok {
-			k = b.k
-		} else if fixedK0 {
-			k = 1
-		}
+		judged[seq] = true
 		res.Blocks++
 		res.DataJudged += a.data
 		if a.got < k && a.dataGot < a.data {
@@ -591,7 +623,7 @@ func Join(p Pair, grace int64) *Result {
 	}
 	for i := range res.Packets {
 		pk := &res.Packets[i]
-		if pk.Parity || per[pk.Seq].unknown > 0 {
+		if pk.Parity || !judged[pk.Seq] {
 			continue
 		}
 		pk.Judged = true

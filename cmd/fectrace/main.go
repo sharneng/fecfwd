@@ -81,12 +81,12 @@ func ls(files []string) error {
 			n += len(f.Records)
 			partial = partial || f.Partial
 			for _, r := range f.Records {
-				if r.Kind == tf.KEvent && (r.Idx == tf.EvGap || r.Idx == tf.EvSuspend) {
+				if _, _, ok := r.Hole(); ok || (r.Kind == tf.KEvent && r.Idx == tf.EvSuspend) {
 					gaps++
 				}
 			}
 		}
-		fmt.Printf("%s\n  %s leg %s %s %s  local %s remote %s  fec %s\n  %s .. %s  %d part(s), %d records, %d gap/suspend",
+		fmt.Printf("%s\n  %s leg %s %s %s  local %s remote %s  fec %s\n  %s .. %s  %d part(s), %d records, %d gap/lost/suspend",
 			s.ID, h.Role, h.Leg, h.Dir, h.Stream, h.Local, h.Remote, h.FEC, ts(from), ts(to), len(s.Parts), n, gaps)
 		if partial {
 			fmt.Print(", partial last record")
@@ -129,6 +129,10 @@ func dump(files []string) error {
 				fmt.Fprintf(w, "expected %d lost %d unrecovered %d (mod 2^16)\n",
 					uint16(b[0])<<8|uint16(b[1]), uint16(b[2])<<8|uint16(b[3]), uint16(b[4])<<8|uint16(b[5]))
 			case tf.KEvent:
+				if hf, ht, ok := r.Hole(); ok {
+					fmt.Fprintf(w, "%s records %d missing %s .. %s\n", tf.EventName(r.Idx), r.A(), ts(base+hf), ts(base+ht))
+					break
+				}
 				fmt.Fprintf(w, "%s a %d b %d\n", tf.EventName(r.Idx), r.A(), r.B)
 			default:
 				fmt.Fprintf(w, "%+v\n", r)

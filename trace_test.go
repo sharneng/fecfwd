@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -333,8 +334,13 @@ func TestTraceGap(t *testing.T) {
 			gap = &recs[i]
 		}
 	}
-	if gap == nil || gap.A() != 100 || gap.Time != uint32(4*per) || gap.B != 1000-100+100 {
+	if gap == nil || gap.A() != 100 || gap.Time != uint32(4*per+1000) {
 		t.Fatalf("gap %+v", gap)
+	}
+	// The file's base is the first record (time 0): the hole runs from the first drop to the
+	// record that found a buffer again.
+	if from, to, _ := gap.Hole(); from != int64(4*per) || to != int64(4*per+1000) {
+		t.Fatalf("gap hole %d..%d", from, to)
 	}
 	if n != 4*per+1 {
 		t.Fatalf("%d records kept, want %d", n, 4*per+1)
@@ -371,8 +377,9 @@ func TestTraceSuspendResume(t *testing.T) {
 		}
 	}
 	sus, res := recs[1], recs[2] // times are µs after the file base (the first record, at 100)
-	if sus.A() != tf.SuspendLowSpace || sus.Time != 100 || res.A() != 10 || res.Time != 100 || res.B != 4800 {
-		t.Fatalf("suspend %+v resume %+v", sus, res)
+	from, to, _ := res.Hole()
+	if sus.A() != tf.SuspendLowSpace || sus.Time != 100 || res.A() != 10 || res.Time != 4900 || from != 100 || to != 4900 {
+		t.Fatalf("suspend %+v resume %+v hole %d..%d", sus, res, from, to)
 	}
 	if c := recs[4]; c.A() != 10 {
 		t.Fatalf("close says %d dropped, want 10", c.A())
@@ -488,4 +495,204 @@ func BenchmarkTraceTx(b *testing.B) {
 	}
 	b.StopTimer()
 	tr.stop()
+}
+
+// waitIdle hands every partly filled chunk to the writer and waits until it has written them all.
+func waitIdle(t *testing.T, tr *tracer) {
+	t.Helper()
+	tr.flushAll()
+	for deadline := time.Now().Add(5 * time.Second); len(tr.free) < cap(tr.free); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("writer never caught up")
+		}
+	}
+}
+
+func rxCoverage(t *testing.T, dir string) []tracejoin.Interval {
+	t.Helper()
+	sets, err := tracejoin.Load(files(t, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sets {
+		if s.Kind() == "rx" {
+			return s.Coverage()
+		}
+	}
+	t.Fatal("no rx set")
+	return nil
+}
+
+func covered(iv []tracejoin.Interval, at int64) bool {
+	for _, x := range iv {
+		if x.From <= at && at < x.To {
+			return true
+		}
+	}
+	return false
+}
+
+// A chunk the writer fails (here mid-write, leaving a torn file) must show up as a hole, not as
+// packets that never arrived: packet 1 is written, packet 2's chunk fails, the disk recovers
+// before packet 3. The join then calls 2 unknown, 1 and 3 delivered.
+func TestTraceWriteFailure(t *testing.T) {
+	tr := startTracer(t, 8)
+	tx := tr.newStream("client", "tx", "l", "r", 0)
+	rx := tr.newStream("server", "rx", "r", "c", 1)
+	var fail atomic.Bool
+	tr.failWrite = func(h *tf.Header) (int, error) {
+		if h.Stream == "rx" && fail.Load() {
+			return 7, syscall.EIO // a torn record
+		}
+		return 0, nil
+	}
+	send := func(seq uint32, at int64) {
+		p := inner(false, seq, 0, 0, 0, 100)
+		var m txMeta
+		m.set(p, len(p), at)
+		tx.traceSent([]txMeta{m}, []byte{0}, at, at)
+		r := rxRecord(p, len(p), len(p))
+		rx.rec(&r, at+500)
+	}
+	send(1, 1e6)
+	waitIdle(t, tr)
+	fail.Store(true)
+	send(2, 2e6)
+	waitIdle(t, tr)
+	fail.Store(false)
+	send(3, 3e6)
+	waitIdle(t, tr)
+	tx.rec(&tf.Record{Kind: tf.KReportRx}, 10e6)
+	rx.rec(&tf.Record{Kind: tf.KReportTx}, 10e6)
+	tr.stop()
+
+	var lost int
+	for _, r := range records(t, tr.dir, "rx") {
+		if r.Kind == tf.KEvent && r.Idx == tf.EvLost {
+			lost++
+		}
+	}
+	if lost != 1 {
+		t.Fatalf("%d lost events, want 1", lost)
+	}
+	base := tr.t0.UnixMicro()
+	cov := rxCoverage(t, tr.dir)
+	if !covered(cov, base+1e6+500) || covered(cov, base+2e6+500) || !covered(cov, base+3e6+500) {
+		t.Fatalf("coverage %v (base %d)", cov, base)
+	}
+	sets, _ := tracejoin.Load(files(t, tr.dir))
+	pairs, probs, _ := tracejoin.MakePairs(sets, nil)
+	if len(pairs) != 1 || len(probs) != 0 {
+		t.Fatalf("pairs %d problems %+v", len(pairs), probs)
+	}
+	r := tracejoin.Join(pairs[0], 0.5e6)
+	got := map[uint32]tracejoin.Outcome{}
+	for _, p := range r.Packets {
+		got[p.Seq] = p.Outcome
+	}
+	if got[1] != tracejoin.Delivered || got[2] != tracejoin.Unknown || got[3] != tracejoin.Delivered {
+		t.Fatalf("outcomes %v", got)
+	}
+}
+
+// A stall that starts before the hourly rotation and ends after it keeps both endpoints: the end
+// of the old file is not counted as recorded, and the new file is from where recording resumed.
+func TestTraceGapAcrossRotation(t *testing.T) {
+	tr := newTracer(t.TempDir(), "lab", 4, 0)
+	tr.freeSpace = func(string) (int64, error) { return 1 << 40, nil }
+	s := tr.newStream("server", "rx", "l", "r", 1)
+	s.rec(&tf.Record{Kind: tf.KRxData, Seq: 1}, 0)
+	s.mu.Lock()
+	s.submit(false) // to the (not yet running) writer
+	s.mu.Unlock()
+	var held []*chunk
+	for len(tr.free) > 0 {
+		held = append(held, <-tr.free) // the writer is stalled: no buffer free
+	}
+	const hour = tf.MaxSpanUS
+	s.rec(&tf.Record{Kind: tf.KRxData, Seq: 2}, hour-100) // dropped: the gap starts
+	s.rec(&tf.Record{Kind: tf.KRxData, Seq: 3}, hour+100) // a new file, still dropped
+	for _, c := range held {
+		tr.free <- c
+	}
+	s.rec(&tf.Record{Kind: tf.KRxData, Seq: 4}, hour+200) // recorded, after the gap event
+	s.rec(&tf.Record{Kind: tf.KRxData, Seq: 5}, hour+300)
+	go tr.run()
+	tr.stop()
+	base := tr.t0.UnixMicro()
+	cov := rxCoverage(t, tr.dir)
+	for _, c := range []struct {
+		at   int64
+		want bool
+	}{{hour - 200, true}, {hour - 101, true}, {hour - 50, false}, {hour + 150, false}, {hour + 250, true}} {
+		if covered(cov, base+c.at) != c.want {
+			t.Errorf("µs %d: covered %v, want %v (coverage %v, base %d)", c.at, !c.want, c.want, cov, base)
+		}
+	}
+}
+
+// FEC is judged only on blocks whose every packet has a TX record: k=2, m=1, data 0's TX record
+// lost in a gap, data 1 delivered, the parity lost. Data 0's fate is unknowable, so the block is
+// not judged (it was: one block, one data packet, nothing unrecovered). A block with no
+// block-close (its size unknown) isn't judged either, nor is one with m records short.
+func TestTraceJoinIncompleteBlock(t *testing.T) {
+	dir := t.TempDir()
+	h := func(role, stream string) tf.Header {
+		return tf.Header{Version: tf.Version, Role: role, Leg: "lab", Dir: "up", Stream: stream, Host: role,
+			PID: 1, Start: "s", FEC: "2:1", BaseWallNS: 1e15}
+	}
+	gap := tf.HoleRecord(tf.EvGap, 1, 900, 1100, 1100)
+	gap.Time = 1100
+	tx := []tf.Record{
+		{Kind: tf.KEvent, Idx: tf.EvOpen, Time: 0},
+		// block 10: data 0 in the gap
+		gap,
+		{Kind: tf.KTxData, Seq: 10, Idx: 1, Len: 100, Time: 1200},
+		{Kind: tf.KBlockClose, Seq: 10, Idx: 2, H0: 1, Time: 1200},
+		{Kind: tf.KTxParity, Seq: 10, Idx: 2, Len: 100, Time: 1300},
+		// block 11: complete, data 0 lost, rebuilt from parity
+		{Kind: tf.KTxData, Seq: 11, Idx: 0, Len: 100, Time: 2000},
+		{Kind: tf.KTxData, Seq: 11, Idx: 1, Len: 100, Time: 2100},
+		{Kind: tf.KBlockClose, Seq: 11, Idx: 2, H0: 1, Time: 2100},
+		{Kind: tf.KTxParity, Seq: 11, Idx: 2, Len: 100, Time: 2200},
+		// block 12: no block-close
+		{Kind: tf.KTxData, Seq: 12, Idx: 0, Len: 100, Time: 3000},
+		{Kind: tf.KTxData, Seq: 12, Idx: 1, Len: 100, Time: 3100},
+		// block 13: complete, two lost: data 1 unrecovered
+		{Kind: tf.KTxData, Seq: 13, Idx: 0, Len: 100, Time: 4000},
+		{Kind: tf.KTxData, Seq: 13, Idx: 1, Len: 100, Time: 4100},
+		{Kind: tf.KBlockClose, Seq: 13, Idx: 2, H0: 1, Time: 4100},
+		{Kind: tf.KTxParity, Seq: 13, Idx: 2, Len: 100, Time: 4200},
+		{Kind: tf.KReportRx, Time: 5_000_000},
+	}
+	rx := []tf.Record{
+		{Kind: tf.KRxData, Seq: 10, Idx: 1, Len: 100, Time: 1250},
+		{Kind: tf.KRxData, Seq: 11, Idx: 1, Len: 100, Time: 2150},
+		{Kind: tf.KRxParity, Seq: 11, Idx: 2, Len: 100, Time: 2250},
+		{Kind: tf.KRxData, Seq: 12, Idx: 0, Len: 100, Time: 3050},
+		{Kind: tf.KRxData, Seq: 12, Idx: 1, Len: 100, Time: 3150},
+		{Kind: tf.KRxData, Seq: 13, Idx: 0, Len: 100, Time: 4050},
+		{Kind: tf.KReportTx, Time: 5_000_000},
+	}
+	writeSet(t, dir, h("client", "tx"), tx)
+	writeSet(t, dir, h("server", "rx"), rx)
+	sets, err := tracejoin.Load(files(t, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs, probs, _ := tracejoin.MakePairs(sets, nil)
+	if len(pairs) != 1 || len(probs) != 0 {
+		t.Fatalf("pairs %d problems %+v", len(pairs), probs)
+	}
+	r := tracejoin.Join(pairs[0], 1000)
+	if r.Blocks != 2 || r.DataJudged != 4 || r.BlocksLost != 1 || r.DataUnrecovered != 1 {
+		t.Fatalf("blocks %d judged data %d, lost blocks %d unrecovered %d; want 2, 4, 1, 1",
+			r.Blocks, r.DataJudged, r.BlocksLost, r.DataUnrecovered)
+	}
+	for _, p := range r.Packets {
+		want := p.Seq == 11 || p.Seq == 13
+		if !p.Parity && p.Judged != want {
+			t.Errorf("block %d data %d: judged %v", p.Seq, p.Idx, p.Judged)
+		}
+	}
 }
