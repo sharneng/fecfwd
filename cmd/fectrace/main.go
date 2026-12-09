@@ -1,0 +1,264 @@
+// fectrace reads fecfwd's per-packet traces (fecfwd -trace DIR, issue #14).
+//
+//	fectrace ls FILE...                 the streams in the files, with their spans and gaps
+//	fectrace dump FILE                  one file's header and records, as text
+//	fectrace join [flags] FILE...       pair the two ends of each direction and classify every packet
+//	fectrace stats [flags] FILE...      join, plus a table per time window
+//
+// join and stats take -pair TX=RX (repeatable; set IDs as printed by ls, or unique substrings),
+// -grace (how long the receiver must still have been recording after a packet's expected arrival
+// for its absence to count as lost) and -csv FILE (one row per packet sent).
+package main
+
+import (
+	"bufio"
+	"flag"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	tf "github.com/sharneng/fecfwd/internal/tracefmt"
+	"github.com/sharneng/fecfwd/internal/tracejoin"
+)
+
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ",") }
+func (m *multi) Set(s string) error { *m = append(*m, s); return nil }
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats [flags] FILE...")
+	os.Exit(2)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	var pairs multi
+	fs.Var(&pairs, "pair", "TX=RX: pair these sets (IDs from ls, or unique substrings); repeatable")
+	grace := fs.Duration("grace", 2*time.Second, "receiver must have been recording this long after a packet's expected arrival to call it lost")
+	csv := fs.String("csv", "", "write one row per packet sent to this file")
+	window := fs.Duration("window", 10*time.Minute, "stats: window length")
+	fs.Parse(args)
+	files := fs.Args()
+	if len(files) == 0 {
+		usage()
+	}
+	var err error
+	switch cmd {
+	case "ls":
+		err = ls(files)
+	case "dump":
+		err = dump(files)
+	case "join", "stats":
+		err = join(files, pairs, *grace, *csv, cmd == "stats", *window)
+	default:
+		usage()
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fectrace:", err)
+		os.Exit(1)
+	}
+}
+
+func ts(us int64) string { return time.UnixMicro(us).UTC().Format("2006-01-02 15:04:05.000000") }
+
+func ls(files []string) error {
+	sets, err := tracejoin.Load(files)
+	if err != nil {
+		return err
+	}
+	for _, s := range sets {
+		h := s.Header
+		from, to := s.Span()
+		n, gaps, partial := 0, 0, false
+		for _, f := range s.Parts {
+			n += len(f.Records)
+			partial = partial || f.Partial
+			for _, r := range f.Records {
+				if _, _, ok := r.Hole(); ok || (r.Kind == tf.KEvent && r.Idx == tf.EvSuspend) {
+					gaps++
+				}
+			}
+		}
+		fmt.Printf("%s\n  %s leg %s %s %s  local %s remote %s  fec %s\n  %s .. %s  %d part(s), %d records, %d gap/suspend",
+			s.ID, h.Role, h.Leg, h.Dir, h.Stream, h.Local, h.Remote, h.FEC, ts(from), ts(to), len(s.Parts), n, gaps)
+		if partial {
+			fmt.Print(", partial last record")
+		}
+		fmt.Println()
+	}
+	return nil
+}
+
+func dump(files []string) error {
+	w := bufio.NewWriter(os.Stdout)
+	defer w.Flush()
+	for _, p := range files {
+		f, err := tf.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		h := f.Header
+		fmt.Fprintf(w, "# %s\n# %+v\n", p, h)
+		base := h.BaseWallNS / 1000
+		for _, r := range f.Records {
+			fmt.Fprintf(w, "%s %-11s ", ts(base+int64(r.Time)), tf.KindName(r.Kind))
+			switch r.Kind {
+			case tf.KTxData, tf.KTxParity:
+				out := "sent"
+				if r.Outcome == tf.OutFailed {
+					out = fmt.Sprintf("failed(%d)", r.Code)
+				}
+				fmt.Fprintf(w, "seq %d idx %d hdr %02x%02x len %d pad %d %s\n", r.Seq, r.Idx, r.H0, r.H1, r.Len, r.Pad, out)
+			case tf.KRxData, tf.KRxParity, tf.KRxOther:
+				fmt.Fprintf(w, "seq %d idx %d hdr %02x%02x len %d pad %d %s\n", r.Seq, r.Idx, r.H0, r.H1, r.Len, r.Pad, tf.RxName(r.Code))
+			case tf.KBatch:
+				fmt.Fprintf(w, "packets %d failed %d took %dµs\n", r.A(), r.Idx, r.B)
+			case tf.KBlockClose:
+				fmt.Fprintf(w, "seq %d k %d m %d\n", r.Seq, r.Idx, r.H0)
+			case tf.KAdapt:
+				fmt.Fprintf(w, "m %d -> %d\n", r.H0, r.H1)
+			case tf.KReportRx, tf.KReportTx:
+				b := r.Report()
+				fmt.Fprintf(w, "expected %d lost %d unrecovered %d (mod 2^16)\n",
+					uint16(b[0])<<8|uint16(b[1]), uint16(b[2])<<8|uint16(b[3]), uint16(b[4])<<8|uint16(b[5]))
+			case tf.KEvent:
+				if hf, ht, ok := r.Hole(); ok {
+					fmt.Fprintf(w, "%s records %d missing %s .. %s\n", tf.EventName(r.Idx), r.A(), ts(base+hf), ts(base+ht))
+					break
+				}
+				fmt.Fprintf(w, "%s a %d b %d\n", tf.EventName(r.Idx), r.A(), r.B)
+			default:
+				fmt.Fprintf(w, "%+v\n", r)
+			}
+		}
+		if f.Partial {
+			fmt.Fprintln(w, "# partial last record")
+		}
+	}
+	return nil
+}
+
+func pct(a, b int) string {
+	if b == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.3f%%", 100*float64(a)/float64(b))
+}
+
+func join(files []string, explicit []string, grace time.Duration, csvPath string, stats bool, window time.Duration) error {
+	sets, err := tracejoin.Load(files)
+	if err != nil {
+		return err
+	}
+	pairs, probs, err := tracejoin.MakePairs(sets, explicit)
+	if err != nil {
+		return err
+	}
+	for _, p := range probs {
+		fmt.Printf("PAIRING PROBLEM rx %s: %s\n", p.RX.ID, p.Reason)
+		for _, c := range p.Candidates {
+			fmt.Printf("  candidate tx %s\n", c)
+		}
+	}
+	var cw *bufio.Writer
+	if csvPath != "" {
+		f, err := os.Create(csvPath)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		cw = bufio.NewWriter(f)
+		defer cw.Flush()
+		fmt.Fprintln(cw, "leg,direction,tx_us,seq,idx,parity,len,outcome,rx_us,delay_var_us,fec_judged,unrecovered")
+	}
+	for _, p := range pairs {
+		r := tracejoin.Join(p, grace.Microseconds())
+		h := p.TX.Header
+		how := "auto"
+		if p.Explicit {
+			how = "explicit"
+		}
+		fmt.Printf("\n== %s %s: tx %s\n   rx %s\n   paired %s, %.2f%% of RX IDs verified\n", h.Leg, h.Dir, p.TX.ID, p.RX.ID, how, 100*p.Coverage)
+		sent := len(r.Packets)
+		judged := r.Count[tracejoin.Delivered] + r.Count[tracejoin.Late] + r.Count[tracejoin.Lost]
+		fmt.Printf("   packets sent %d: delivered %d, late %d, lost %d, send-failed %d, unknown %d\n",
+			sent, r.Count[0], r.Count[1], r.Count[2], r.Count[3], r.Count[4])
+		fmt.Printf("   line loss %s of %d judged (data %s); dups %d, rx unmatched %d, rx bad %d\n",
+			pct(r.Count[tracejoin.Lost], judged), judged,
+			pct(r.Data[tracejoin.Lost], r.Data[0]+r.Data[1]+r.Data[2]), r.Dups, r.Unmatch, r.Bad)
+		fmt.Printf("   after FEC: %d of %d data unrecovered (%s) in %d of %d judged blocks\n",
+			r.DataUnrecovered, r.DataJudged, pct(r.DataUnrecovered, r.DataJudged), r.BlocksLost, r.Blocks)
+		var lens []int
+		for l := range r.Runs {
+			lens = append(lens, l)
+		}
+		sort.Ints(lens)
+		buckets := []struct {
+			name   string
+			lo, hi int
+		}{{"1", 1, 1}, {"2", 2, 2}, {"3", 3, 3}, {"4-7", 4, 7}, {"8-15", 8, 15}, {"16-63", 16, 63}, {"64+", 64, 1 << 30}}
+		fmt.Print("   loss runs:")
+		for _, b := range buckets {
+			n := 0
+			for _, l := range lens {
+				if l >= b.lo && l <= b.hi {
+					n += r.Runs[l]
+				}
+			}
+			fmt.Printf(" %s:%d", b.name, n)
+		}
+		fmt.Printf(" (longest %d)\n", r.MaxRun)
+		v := r.DelayVariation()
+		q := func(f float64) string {
+			if len(v) == 0 {
+				return "-"
+			}
+			return fmt.Sprintf("%.1fms", float64(v[min(int(f*float64(len(v))), len(v)-1)])/1000)
+		}
+		fmt.Printf("   delay floor %.1fms (clock offset + path), drift %.1f ppm; variation p50 %s p99 %s p99.9 %s max %s (grace %s)\n",
+			float64(r.MinDelay)/1000, r.DriftPPM, q(0.5), q(0.99), q(0.999), q(1), grace)
+		fmt.Printf("   reports sent %d, received by sender %d, m changes %d; gaps tx %d rx %d\n",
+			r.Reports, r.ReportsRx, r.Adapts, r.TXGaps, r.RXGaps)
+		if stats {
+			fmt.Printf("   %-26s %9s %9s %9s %9s %10s %10s %6s\n", "window (UTC)", "sent", "lost", "unknown", "late", "loss", "unrecov", "run")
+			for _, w := range r.Windows(window.Microseconds()) {
+				s := 0
+				for _, c := range w.Count {
+					s += c
+				}
+				jd := w.Count[0] + w.Count[1] + w.Count[2]
+				fmt.Printf("   %-26s %9d %9d %9d %9d %10s %10s %6d\n", ts(w.From), s, w.Count[2], w.Count[4], w.Count[1],
+					pct(w.Count[2], jd), pct(w.DataUnrecov, w.DataJudged), w.MaxRun)
+			}
+		}
+		if cw != nil {
+			ref := int64(0)
+			if len(r.Packets) > 0 {
+				ref = r.Packets[0].TX
+			}
+			for _, pk := range r.Packets {
+				dv := ""
+				if pk.RX != 0 {
+					dv = fmt.Sprint(pk.RX - pk.TX - r.MinDelay - int64(r.DriftPPM*float64(pk.TX-ref)/1e6))
+				}
+				rx := ""
+				if pk.RX != 0 {
+					rx = fmt.Sprint(pk.RX)
+				}
+				fmt.Fprintf(cw, "%s,%s,%d,%d,%d,%t,%d,%s,%s,%s,%t,%t\n", h.Leg, h.Dir, pk.TX, pk.Seq, pk.Idx, pk.Parity, pk.Len,
+					pk.Outcome, rx, dv, pk.Judged, pk.Unrecovered)
+			}
+		}
+	}
+	if len(probs) > 0 {
+		return fmt.Errorf("%d pairing problem(s)", len(probs))
+	}
+	return nil
+}
