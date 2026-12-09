@@ -203,8 +203,26 @@ func (s *stream) rec(r *tf.Record, now int64) {
 		return
 	}
 	s.mu.Lock()
-	s.recLocked(r, now)
+	if rel, ok := s.fastRel(now); ok {
+		s.writeRel(r, rel)
+	} else {
+		s.recLocked(r, now)
+	}
 	s.mu.Unlock()
+}
+
+// fastRel says whether a record at µs now can go straight into the current chunk (nothing to
+// rotate, end or start first: no gap, suspension, close or full chunk), and its time relative
+// to the file. Called with s.mu held. recLocked handles every other case.
+func (s *stream) fastRel(now int64) (uint32, bool) {
+	if s.ch == nil || s.rotate || s.susp || s.gapN != 0 || s.closed || s.tr.suspended.Load() != 0 {
+		return 0, false
+	}
+	d := now - s.seg.baseUS
+	if d < 0 || d >= traceRotateAt {
+		return 0, false
+	}
+	return uint32(d), true
 }
 
 func (s *stream) recLocked(r *tf.Record, now int64) {
@@ -276,8 +294,12 @@ func (s *stream) put(r *tf.Record, at int64) bool {
 // write puts r, recorded at µs at, into the current chunk (which has room) and submits the
 // chunk when full.
 func (s *stream) write(r *tf.Record, at int64) {
-	rel := min(max(at-s.seg.baseUS, 0), tf.MaxSpanUS) // before: taken on another goroutine just before this file began
-	r.Time = uint32(rel)
+	s.writeRel(r, uint32(min(max(at-s.seg.baseUS, 0), tf.MaxSpanUS))) // before: taken on another goroutine just before this file began
+}
+
+// writeRel is write with the time already relative to the file's base.
+func (s *stream) writeRel(r *tf.Record, rel uint32) {
+	r.Time = rel
 	c := s.ch
 	r.Put(c.buf[c.n:])
 	c.n += tf.RecordLen
@@ -580,12 +602,11 @@ type txMeta struct {
 	h0, h1 byte
 	inner  uint16
 	pad    byte
-	at     int64
 }
 
 // set is called by writer.add for a packet queued on a traced wire writer: inner is the
-// plain packet, wire its wire form.
-func (m *txMeta) set(inner []byte, wireLen int, at int64) {
+// plain packet, wireLen the length of its wire form. Its time is the send call's start.
+func (m *txMeta) set(inner []byte, wireLen int) {
 	m.kind = tf.KTxData
 	if inner[0] == tParity {
 		m.kind = tf.KTxParity
@@ -597,7 +618,6 @@ func (m *txMeta) set(inner []byte, wireLen int, at int64) {
 	if ob != nil {
 		m.pad = byte(wireLen - len(inner) - obfsPre - 1)
 	}
-	m.at = at
 }
 
 // errClass maps a send error to a trace errno class.
@@ -619,10 +639,13 @@ func errClass(err error) byte {
 	return tf.ErrOther
 }
 
-// traceSent records a send call's packets (metas[i] for msgs off+i) and the batch.
+// traceSent records a send call's packets (metas[i] for msgs off+i), all at the call's start
+// (packets are queued just before it: one clock read per call, not per packet), and the batch.
 func (s *stream) traceSent(metas []txMeta, failed []byte, start, end int64) {
 	s.mu.Lock()
 	nf := 0
+	fast := false // the current chunk takes records as they are: no rotation, gap or suspension pending
+	var rel uint32
 	for i := range metas {
 		m := &metas[i]
 		r := tf.Record{Kind: m.kind, Seq: m.seq, Idx: m.idx, H0: m.h0, H1: m.h1, Len: m.inner, Pad: m.pad}
@@ -630,7 +653,17 @@ func (s *stream) traceSent(metas []txMeta, failed []byte, start, end int64) {
 			r.Outcome, r.Code = tf.OutFailed, c
 			nf++
 		}
-		s.recLocked(&r, m.at)
+		if fast && s.ch != nil {
+			s.writeRel(&r, rel)
+			continue
+		}
+		s.recLocked(&r, start)
+		// recLocked has rotated, ended any gap or suspension and taken a chunk if it could;
+		// until that chunk is full, the rest of the call goes straight in at the same time.
+		fast = s.ch != nil && !s.closed && !s.susp && s.gapN == 0
+		if fast {
+			rel = uint32(min(max(start-s.seg.baseUS, 0), tf.MaxSpanUS))
+		}
 	}
 	s.recLocked(&tf.Record{Kind: tf.KBatch, Seq: uint32(len(metas)), Idx: byte(min(nf, 255)), B: uint32(end - start)}, start)
 	s.mu.Unlock()

@@ -41,7 +41,7 @@ const (
 
 // Record kinds.
 const (
-	KTxData     = 0x01 // a data packet handed to the socket (written after the send call returns)
+	KTxData     = 0x01 // a data packet handed to the socket (written after the send call returns; Time = the call's start)
 	KTxParity   = 0x02 // a parity packet, likewise
 	KBatch      = 0x03 // one send call: A = packets, Idx = failed (capped at 255), B = duration µs
 	KBlockClose = 0x04 // a block closed: Seq, Idx = data packets k, H0 = parity m (0 included)

@@ -149,7 +149,7 @@ func (w *writer) add(b []byte, to net.Addr) {
 		b = w.ob.wrap(w.obuf[w.n], b)
 	}
 	if w.tr != nil {
-		w.meta[w.n].set(inner, len(b), trc.now())
+		w.meta[w.n].set(inner, len(b))
 	}
 	m.Buffers[0], m.Addr = b, to
 	w.n++

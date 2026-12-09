@@ -73,14 +73,13 @@ func simulate(tr *tracer, tx, rx *stream, blocks, k, m int, start int64, drop fu
 	dropped := map[uint64]bool{}
 	seq := uint32(0xfffffff0) // wraps: sequence order is modular
 	at := start
-	metas := make([]txMeta, 0, k+m)
+	ok := []byte{0}
 	for b := 0; b < blocks; b++ {
-		metas = metas[:0]
 		for i := 0; i < k+m; i++ {
 			p := inner(i >= k, seq, byte(i), byte(k), byte(m), 100)
 			var mt txMeta
-			mt.set(p, len(p), at)
-			metas = append(metas, mt)
+			mt.set(p, len(p))
+			tx.traceSent([]txMeta{mt}, ok, at, at+5) // one send call per packet, at its time
 			if drop() {
 				dropped[uint64(seq)<<8|uint64(i)] = true
 			} else {
@@ -90,7 +89,6 @@ func simulate(tr *tracer, tx, rx *stream, blocks, k, m int, start int64, drop fu
 			at += 100
 		}
 		tx.rec(&tf.Record{Kind: tf.KBlockClose, Seq: seq, Idx: byte(k), H0: byte(m)}, at)
-		tx.traceSent(metas, make([]byte, len(metas)), at, at+5)
 		seq++
 	}
 	return dropped
@@ -432,7 +430,7 @@ func TestTraceSendFailed(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		p := inner(false, 5, byte(i), 0, 0, 10)
 		var m txMeta
-		m.set(p, len(p), int64(10+i))
+		m.set(p, len(p))
 		metas = append(metas, m)
 	}
 	tx.traceSent(metas, []byte{0, tf.ErrUnreachable, 0}, 20, 30)
@@ -492,9 +490,10 @@ func BenchmarkTraceTx(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i += 64 {
 		for j := range metas {
-			metas[j].set(p, len(p)+10, tr.now())
+			metas[j].set(p, len(p)+10)
 		}
-		tx.traceSent(metas, failed, tr.now(), tr.now())
+		now := tr.now()
+		tx.traceSent(metas, failed, now, now)
 	}
 	b.StopTimer()
 	tr.stop()
@@ -552,7 +551,7 @@ func TestTraceWriteFailure(t *testing.T) {
 	send := func(seq uint32, at int64) {
 		p := inner(false, seq, 0, 0, 0, 100)
 		var m txMeta
-		m.set(p, len(p), at)
+		m.set(p, len(p))
 		tx.traceSent([]txMeta{m}, []byte{0}, at, at)
 		r := rxRecord(p, len(p), len(p))
 		rx.rec(&r, at+500)
@@ -722,7 +721,7 @@ func TestTraceQueuedFailureAtClose(t *testing.T) {
 	recv := func(seq uint32, at int64) {
 		p := inner(false, seq, 0, 0, 0, 100)
 		var m txMeta
-		m.set(p, len(p), at-500)
+		m.set(p, len(p))
 		tx.traceSent([]txMeta{m}, []byte{0}, at-500, at-500)
 		r := rxRecord(p, len(p), len(p))
 		rx.rec(&r, at)
@@ -835,4 +834,29 @@ func TestTraceJoinTruncatedPrevPart(t *testing.T) {
 			}
 		}
 	}
+}
+
+func BenchmarkTraceRx(b *testing.B) {
+	tr := newTracer(b.TempDir(), "bench", 32, 0)
+	tr.freeSpace = func(string) (int64, error) { return 1 << 40, nil }
+	go tr.run()
+	rx := tr.newStream("server", "rx", "l", "r", 0)
+	p := inner(false, 1, 0, 0, 0, 1300)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r := rxRecord(p, len(p), len(p))
+		rx.rec(&r, int64(i))
+	}
+	b.StopTimer()
+	tr.stop()
+}
+
+func BenchmarkTraceClock(b *testing.B) {
+	tr := newTracer(b.TempDir(), "bench", 32, 0)
+	var s int64
+	for i := 0; i < b.N; i++ {
+		s += tr.now()
+	}
+	_ = s
 }
