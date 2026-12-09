@@ -29,6 +29,8 @@ import (
 	"unsafe"
 
 	"github.com/klauspost/reedsolomon"
+
+	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
 const (
@@ -139,6 +141,7 @@ type encoder struct {
 	now    func() time.Time // the clock (tests replace it)
 	cs     codecs
 	p      *pool
+	tr     *stream // -trace: block-close records (nil: off)
 }
 
 func newEncoder(k, m int, seq uint32, p *pool, a *adapt) *encoder {
@@ -229,6 +232,10 @@ func (e *encoder) flush(emit func([]byte)) {
 			emit(pb[:hdrLen+size])
 			e.p.put(pb)
 		}
+	}
+	if e.tr != nil && (e.a != nil || e.m > 0) {
+		// With fixed -f k:0 every block is one data packet: no record needed.
+		e.tr.rec(&tf.Record{Kind: tf.KBlockClose, Seq: e.seq, Idx: byte(k), H0: byte(m)}, trc.now())
 	}
 	for i := 0; i < k; i++ {
 		e.p.put(e.data[i])

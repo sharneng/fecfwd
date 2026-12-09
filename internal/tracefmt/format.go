@@ -1,0 +1,365 @@
+// Package tracefmt is the on-disk format of fecfwd's per-packet traces (-trace DIR, issue #14):
+// a JSON file header followed by fixed 16-byte little-endian records.
+//
+// File layout:
+//
+//	[0:8]   magic "FECTRC01"
+//	[8:12]  header length h, little endian
+//	[12:12+h] header, JSON (Header)
+//	then    16-byte records until the end of the file
+//
+// Record layout (packet records; other kinds reuse the bytes, see Record):
+//
+//	[0]     kind
+//	[1:5]   block sequence
+//	[5]     index in the block
+//	[6:8]   inner header bytes [6:8] as sent or received (data: payload length; parity: k, m)
+//	[8:10]  inner length (unwrap failed: the wire length)
+//	[10]    low 4 bits: obfuscation padding; high 4 bits: TX send outcome
+//	[11]    RX validation result; TX errno class
+//	[12:16] time: monotonic µs since the file's base (a file never spans more than an hour)
+package tracefmt
+
+import (
+	"bufio"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+)
+
+const (
+	Magic     = "FECTRC01"
+	Version   = 1
+	RecordLen = 16
+	// MaxSpanUS is how long one file may cover: times are u32 µs (wrap at 71.6 min).
+	MaxSpanUS = 3600_000_000
+)
+
+// Record kinds.
+const (
+	KTxData     = 0x01 // a data packet handed to the socket (written after the send call returns)
+	KTxParity   = 0x02 // a parity packet, likewise
+	KBatch      = 0x03 // one send call: A = packets, Idx = failed (capped at 255), B = duration µs
+	KBlockClose = 0x04 // a block closed: Seq, Idx = data packets k, H0 = parity m (0 included)
+	KAdapt      = 0x05 // the controller's m changed: H0 = old m, H1 = new m
+	KReportRx   = 0x06 // a loss report received: Report = its 6 counter bytes
+	KRxData     = 0x11 // a received packet whose inner type is data
+	KRxParity   = 0x12 // ... parity
+	KRxOther    = 0x13 // ... anything else (unwrap failed, unknown type): H0 = the type byte
+	KReportTx   = 0x14 // a loss report sent: Report = its 6 counter bytes
+	KEvent      = 0x20 // an event: Idx = event type, A, B as per type
+)
+
+// Event types (Record.Idx of a KEvent).
+const (
+	EvOpen    = 1 // stream opened: A = the encoder's initial sequence on TX streams
+	EvClose   = 2 // stream closed cleanly: A = records dropped over its life
+	EvRestart = 3 // a sender (re)started with a new sequence: A = that sequence
+	EvGap     = 4 // records dropped (writer behind): A = records, B = duration µs, Time = start
+	EvSuspend = 5 // tracing suspended: A = reason (SuspendLowSpace, SuspendWriteError)
+	EvResume  = 6 // tracing resumed: A = records dropped while suspended, B = duration µs, Time = suspend start
+	EvConfig  = 7 // reserved: runtime -f change (phase 2)
+)
+
+const (
+	SuspendLowSpace   = 1
+	SuspendWriteError = 2
+)
+
+// TX send outcomes (high nibble of byte 10).
+const (
+	OutSent   = 0
+	OutFailed = 1
+)
+
+// TX errno classes (byte 11 of TX packet records).
+const (
+	ErrNone        = 0
+	ErrConnRefused = 1
+	ErrUnreachable = 2 // network or host unreachable, no route
+	ErrNoBufs      = 3 // ENOBUFS, EAGAIN
+	ErrPerm        = 4 // EPERM, EACCES (firewall)
+	ErrOther       = 15
+)
+
+// RX validation results (byte 11 of RX packet records).
+const (
+	RxOK           = 0 // accepted by the decoder
+	RxDup          = 1
+	RxStale        = 2
+	RxBad          = 3 // rejected by the decoder's validation (length, k/m, size)
+	RxUnwrapFailed = 4 // -k unwrap failed: not ours, or corrupt; Len = wire length
+	RxOversize     = 5 // longer than any valid wire packet: Len = wire length
+)
+
+// Record is one decoded record. Which fields mean what depends on Kind.
+type Record struct {
+	Kind    byte
+	Seq     uint32 // packets, block-close: block sequence. Batch, event: A
+	Idx     byte   // packets: index. Block-close: k. Batch: failed. Event: type
+	H0, H1  byte   // packets: inner header [6], [7]. Block-close: H0 = m. Adapt: old, new m
+	Len     uint16 // packets: inner length (or wire length, see RxUnwrapFailed, RxOversize)
+	Pad     byte   // packets: obfuscation padding (0..15)
+	Outcome byte   // TX packets: OutSent / OutFailed
+	Code    byte   // TX: errno class; RX: validation result
+	B       uint32 // batch, event: B (bytes 8:12)
+	Time    uint32 // µs since the file's base
+}
+
+// A is the generic first value of batch and event records.
+func (r *Record) A() uint32 { return r.Seq }
+
+// Report returns the 6 counter bytes of a report record (bytes 1:7).
+func (r *Record) Report() [6]byte {
+	var b [RecordLen]byte
+	r.Put(b[:])
+	var o [6]byte
+	copy(o[:], b[1:7])
+	return o
+}
+
+// Put encodes r into b (at least RecordLen bytes).
+func (r *Record) Put(b []byte) {
+	_ = b[RecordLen-1]
+	b[0] = r.Kind
+	binary.LittleEndian.PutUint32(b[1:5], r.Seq)
+	b[5] = r.Idx
+	b[6], b[7] = r.H0, r.H1
+	switch r.Kind {
+	case KBatch, KEvent:
+		binary.LittleEndian.PutUint32(b[8:12], r.B)
+	default:
+		binary.LittleEndian.PutUint16(b[8:10], r.Len)
+		b[10] = r.Pad&0x0f | r.Outcome<<4
+		b[11] = r.Code
+	}
+	binary.LittleEndian.PutUint32(b[12:16], r.Time)
+}
+
+// Get decodes a record from b.
+func Get(b []byte) Record {
+	_ = b[RecordLen-1]
+	r := Record{
+		Kind: b[0],
+		Seq:  binary.LittleEndian.Uint32(b[1:5]),
+		Idx:  b[5],
+		H0:   b[6], H1: b[7],
+		Time: binary.LittleEndian.Uint32(b[12:16]),
+	}
+	switch r.Kind {
+	case KBatch, KEvent:
+		r.B = binary.LittleEndian.Uint32(b[8:12])
+	default:
+		r.Len = binary.LittleEndian.Uint16(b[8:10])
+		r.Pad = b[10] & 0x0f
+		r.Outcome = b[10] >> 4
+		r.Code = b[11]
+	}
+	return r
+}
+
+// PutReport makes a report record from the 7-byte report packet rep.
+func PutReport(kind byte, rep []byte, t uint32) Record {
+	var b [RecordLen]byte
+	b[0] = kind
+	copy(b[1:7], rep[1:7])
+	binary.LittleEndian.PutUint32(b[12:16], t)
+	return Get(b[:])
+}
+
+// Header is the JSON header at the start of every file.
+type Header struct {
+	Version int    `json:"version"`
+	Role    string `json:"role"`      // "client" or "server"
+	Leg     string `json:"leg"`       // stable leg ID (-trace-leg)
+	Dir     string `json:"direction"` // "down" (server to client) or "up"
+	Stream  string `json:"stream"`    // "tx" or "rx"
+	Host    string `json:"host"`
+	BootID  string `json:"boot_id,omitempty"`
+	PID     int    `json:"pid"`
+	Start   string `json:"process_start"`     // RFC 3339, ns
+	FEC     string `json:"fec"`               // -f
+	Target  string `json:"target"`            // -target, %
+	Obfs    bool   `json:"obfs"`              // -k in use
+	Local   string `json:"local"`             // this end's socket address
+	Remote  string `json:"remote"`            // the other end: the server (client), or the client addr:port as seen (server)
+	Session uint64 `json:"session,omitempty"` // server: session number, unique within the process
+	Part    int    `json:"part"`              // 0, 1, ...: files of one stream, in order
+	// The file's base: record times are µs after it. Both taken together.
+	BaseWallNS int64 `json:"base_wall_ns"` // Unix ns
+	BaseMonoUS int64 `json:"base_mono_us"` // µs on the process's monotonic trace clock
+}
+
+// StreamID identifies the stream a file belongs to (all its parts share it).
+func (h *Header) StreamID() string {
+	id := fmt.Sprintf("%s/%s/%d", h.Host, h.Start, h.PID)
+	if h.Session != 0 {
+		id += fmt.Sprintf("/s%d", h.Session)
+	}
+	return id + "/" + h.Stream
+}
+
+// EncodeHeader returns the file prefix: magic, length, JSON.
+func EncodeHeader(h *Header) []byte {
+	j, err := json.Marshal(h)
+	if err != nil {
+		panic(err)
+	}
+	b := make([]byte, 0, 12+len(j))
+	b = append(b, Magic...)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(j)))
+	return append(b, j...)
+}
+
+// File is one decoded trace file.
+type File struct {
+	Path    string
+	Header  Header
+	Records []Record
+	Partial bool // ended in the middle of a record (crash)
+}
+
+// ErrNotTrace means the file doesn't start with the magic.
+var ErrNotTrace = errors.New("not a fecfwd trace file")
+
+// Reader reads a trace file record by record.
+type Reader struct {
+	Header Header
+	r      *bufio.Reader
+	buf    [RecordLen]byte
+}
+
+// NewReader reads the header from r.
+func NewReader(r io.Reader) (*Reader, error) {
+	br := bufio.NewReaderSize(r, 1<<20)
+	var pre [12]byte
+	if _, err := io.ReadFull(br, pre[:]); err != nil {
+		return nil, ErrNotTrace
+	}
+	if string(pre[:8]) != Magic {
+		return nil, ErrNotTrace
+	}
+	n := binary.LittleEndian.Uint32(pre[8:12])
+	if n > 1<<20 {
+		return nil, fmt.Errorf("trace header of %d bytes", n)
+	}
+	j := make([]byte, n)
+	if _, err := io.ReadFull(br, j); err != nil {
+		return nil, fmt.Errorf("trace header: %w", err)
+	}
+	rd := &Reader{r: br}
+	if err := json.Unmarshal(j, &rd.Header); err != nil {
+		return nil, fmt.Errorf("trace header: %w", err)
+	}
+	return rd, nil
+}
+
+// Next returns the next record; io.EOF at the end, io.ErrUnexpectedEOF for a partial last record.
+func (rd *Reader) Next() (Record, error) {
+	n, err := io.ReadFull(rd.r, rd.buf[:])
+	if err != nil {
+		if err == io.ErrUnexpectedEOF && n > 0 {
+			return Record{}, io.ErrUnexpectedEOF
+		}
+		return Record{}, io.EOF
+	}
+	return Get(rd.buf[:]), nil
+}
+
+// ReadFile reads a whole trace file.
+func ReadFile(path string) (*File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	rd, err := NewReader(f)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	tf := &File{Path: path, Header: rd.Header}
+	for {
+		r, err := rd.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			tf.Partial = true
+			break
+		}
+		tf.Records = append(tf.Records, r)
+	}
+	return tf, nil
+}
+
+// KindName names a record kind.
+func KindName(k byte) string {
+	switch k {
+	case KTxData:
+		return "tx-data"
+	case KTxParity:
+		return "tx-parity"
+	case KBatch:
+		return "batch"
+	case KBlockClose:
+		return "block-close"
+	case KAdapt:
+		return "adapt"
+	case KReportRx:
+		return "report-rx"
+	case KRxData:
+		return "rx-data"
+	case KRxParity:
+		return "rx-parity"
+	case KRxOther:
+		return "rx-other"
+	case KReportTx:
+		return "report-tx"
+	case KEvent:
+		return "event"
+	}
+	return fmt.Sprintf("kind-%#x", k)
+}
+
+// EventName names an event type.
+func EventName(e byte) string {
+	switch e {
+	case EvOpen:
+		return "open"
+	case EvClose:
+		return "close"
+	case EvRestart:
+		return "restart"
+	case EvGap:
+		return "gap"
+	case EvSuspend:
+		return "suspend"
+	case EvResume:
+		return "resume"
+	case EvConfig:
+		return "config"
+	}
+	return fmt.Sprintf("event-%d", e)
+}
+
+// RxName names an RX validation result.
+func RxName(c byte) string {
+	switch c {
+	case RxOK:
+		return "ok"
+	case RxDup:
+		return "dup"
+	case RxStale:
+		return "stale"
+	case RxBad:
+		return "bad"
+	case RxUnwrapFailed:
+		return "unwrap-failed"
+	case RxOversize:
+		return "oversize"
+	}
+	return fmt.Sprintf("rx-%d", c)
+}

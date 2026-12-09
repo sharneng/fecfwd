@@ -1,0 +1,613 @@
+package main
+
+// Per-packet trace (-trace DIR), issue #14: every wire packet sent and received, with its ID
+// (block sequence, index), header bytes, sizes and times, plus send calls, block closes, FEC
+// changes, reports and events. Format: internal/tracefmt. Analysis: cmd/fectrace.
+//
+// The packet path never waits on the disk. Records go into fixed-size chunks taken from one
+// process-wide pool (-trace-buf); a writer goroutine writes full chunks (and partial ones every
+// traceFlushEvery) and gives them back. With no free chunk, records are dropped and counted, and
+// a gap event says how many and for how long once a chunk is free again. Below -trace-min-free
+// the streams stop recording, with suspend and resume events.
+
+import (
+	"encoding/binary"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	tf "github.com/sharneng/fecfwd/internal/tracefmt"
+)
+
+var (
+	fTrace        = flag.String("trace", "", "write per-packet trace files into this directory (issue #14; empty: off)")
+	fTraceLeg     = flag.String("trace-leg", "", "with -trace: stable leg ID in file names and headers (default: host name)")
+	fTraceBuf     = flag.Int("trace-buf", 2<<20, "with -trace: memory for trace buffers, bytes, process-wide")
+	fTraceMinFree = flag.Int64("trace-min-free", 1<<30, "with -trace: stop tracing below this much free space, bytes")
+)
+
+const (
+	traceChunk      = 64 << 10
+	traceFlushEvery = 2 * time.Second
+	traceSpaceEvery = 5 * time.Second
+)
+
+// tracer is the process-wide trace state; nil when -trace is off.
+type tracer struct {
+	dir     string
+	leg     string
+	host    string
+	bootID  string
+	start   time.Time
+	t0      time.Time // the monotonic origin of all trace times
+	free    chan *chunk
+	work    chan *chunk // full or flushed chunks, and nil to stop
+	done    chan struct{}
+	minFree int64
+	// suspended: 0 recording, else the reason (tf.SuspendLowSpace, tf.SuspendWriteError).
+	suspended atomic.Int32
+
+	mu      sync.Mutex
+	streams map[*stream]struct{}
+	session atomic.Uint64
+	closing bool
+
+	freeSpace func(dir string) (int64, error) // tests replace it
+}
+
+type chunk struct {
+	st    *stream
+	seg   *segment
+	buf   []byte
+	n     int
+	final bool // the stream's last chunk: close the file after it
+}
+
+// segment is one file of a stream: its header and base time.
+type segment struct {
+	hdr    tf.Header
+	baseUS int64 // µs since tracer.t0
+}
+
+// stream is one direction's records: tx (what this end sends, plus reports received) or rx.
+type stream struct {
+	tr   *tracer
+	mu   sync.Mutex
+	hdr  tf.Header // template for each segment's header
+	seg  *segment
+	part int
+	ch   *chunk
+
+	dropped   uint64 // over the stream's life
+	gapN      uint64 // records dropped in the current gap (no free chunk)
+	gapStart  int64  // µs, valid while gapN > 0
+	susp      bool
+	suspN     uint64
+	suspStart int64
+	closed    bool
+}
+
+var trc *tracer
+
+// traceStart sets up tracing if -trace is given.
+func traceStart() {
+	if *fTrace == "" {
+		return
+	}
+	if err := os.MkdirAll(*fTrace, 0o755); err != nil {
+		log.Fatalf("-trace: %v", err)
+	}
+	n := *fTraceBuf / traceChunk
+	if n < 4 {
+		n = 4
+	}
+	t := newTracer(*fTrace, *fTraceLeg, n, *fTraceMinFree)
+	trc = t
+	go t.run()
+	log.Printf("trace: writing to %s (%d buffers of %d KiB)", t.dir, n, traceChunk>>10)
+}
+
+func newTracer(dir, leg string, chunks int, minFree int64) *tracer {
+	host, _ := os.Hostname()
+	if leg == "" {
+		leg = host
+	}
+	boot, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	now := time.Now()
+	t := &tracer{
+		dir: dir, leg: leg, host: host, bootID: strings.TrimSpace(string(boot)),
+		start: now, t0: now,
+		free: make(chan *chunk, chunks), work: make(chan *chunk, chunks+1), done: make(chan struct{}),
+		minFree: minFree, streams: map[*stream]struct{}{}, freeSpace: freeSpace,
+	}
+	for i := 0; i < chunks; i++ {
+		t.free <- &chunk{buf: make([]byte, traceChunk)}
+	}
+	return t
+}
+
+// now returns µs on the trace clock (monotonic).
+func (t *tracer) now() int64 { return int64(time.Since(t.t0) / time.Microsecond) }
+
+// newStream opens a stream: role "client"/"server", kind "tx"/"rx".
+func (t *tracer) newStream(role, kind, local, remote string, session uint64) *stream {
+	if t == nil {
+		return nil
+	}
+	dir := "up"
+	if (role == "server") == (kind == "tx") {
+		dir = "down"
+	}
+	s := &stream{tr: t, hdr: tf.Header{
+		Version: tf.Version, Role: role, Leg: t.leg, Dir: dir, Stream: kind,
+		Host: t.host, BootID: t.bootID, PID: os.Getpid(), Start: t.start.UTC().Format(time.RFC3339Nano),
+		FEC: *fFEC, Target: fmt.Sprint(*fTarget), Obfs: ob != nil,
+		Local: local, Remote: remote, Session: session,
+	}}
+	t.mu.Lock()
+	if t.closing {
+		t.mu.Unlock()
+		return nil
+	}
+	t.streams[s] = struct{}{}
+	t.mu.Unlock()
+	return s
+}
+
+// newSegment starts the stream's next file at µs now. Called with s.mu held.
+func (s *stream) newSegment(now int64) {
+	h := s.hdr
+	h.Part = s.part
+	s.part++
+	h.BaseMonoUS = now
+	h.BaseWallNS = s.tr.t0.Add(time.Duration(now) * time.Microsecond).UnixNano()
+	s.seg = &segment{hdr: h, baseUS: now}
+}
+
+// rec adds one record at µs now. The packet path calls it: it never blocks (but on s.mu, which
+// the stream's other goroutine holds only as briefly).
+func (s *stream) rec(r *tf.Record, now int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.recLocked(r, now)
+	s.mu.Unlock()
+}
+
+func (s *stream) recLocked(r *tf.Record, now int64) {
+	if s.closed {
+		return
+	}
+	t := s.tr
+	if s.seg == nil || now-s.seg.baseUS >= tf.MaxSpanUS {
+		// A new file: the first one, or the hour is up (u32 µs times wrap at 71.6 min).
+		if s.ch != nil {
+			s.submit(true)
+		}
+		s.newSegment(now)
+	}
+	if why := t.suspended.Load(); why != 0 {
+		if !s.susp {
+			s.susp, s.suspN, s.suspStart = true, 0, now
+			s.put(&tf.Record{Kind: tf.KEvent, Idx: tf.EvSuspend, Seq: uint32(why)}, now)
+			if s.ch != nil {
+				s.submit(false)
+			}
+		}
+		s.suspN++
+		s.dropped++
+		return
+	}
+	if s.susp {
+		s.susp = false
+		if !s.put(&tf.Record{Kind: tf.KEvent, Idx: tf.EvResume, Seq: uint32(s.suspN), B: uint32(now - s.suspStart)}, s.suspStart) {
+			s.dropped++
+			return
+		}
+	}
+	if !s.put(r, now) {
+		s.dropped++
+	}
+}
+
+// put writes r (time at µs at) into the current chunk, taking one if needed; false: no buffer
+// free, r is dropped and counted in the current gap.
+func (s *stream) put(r *tf.Record, at int64) bool {
+	if s.ch == nil {
+		select {
+		case c := <-s.tr.free:
+			c.st, c.seg, c.n, c.final = s, s.seg, 0, false
+			s.ch = c
+		default:
+			if s.gapN == 0 {
+				s.gapStart = at
+			}
+			s.gapN++
+			return false
+		}
+		if s.gapN > 0 {
+			g := tf.Record{Kind: tf.KEvent, Idx: tf.EvGap, Seq: uint32(s.gapN), B: uint32(max(at-s.gapStart, 0))}
+			s.write(&g, s.gapStart)
+			s.gapN = 0
+		}
+	}
+	s.write(r, at)
+	return true
+}
+
+// write puts r into the current chunk (which has room) and submits the chunk when full.
+func (s *stream) write(r *tf.Record, at int64) {
+	rel := at - s.seg.baseUS
+	if rel < 0 {
+		rel = 0 // a gap or suspension that began before this file
+	}
+	r.Time = uint32(rel)
+	r.Put(s.ch.buf[s.ch.n:])
+	s.ch.n += tf.RecordLen
+	if s.ch.n+tf.RecordLen > len(s.ch.buf) {
+		s.submit(false)
+	}
+}
+
+func (s *stream) submit(final bool) {
+	c := s.ch
+	s.ch = nil
+	c.final = final
+	s.tr.work <- c // never blocks: work holds every chunk there is, plus the stop
+}
+
+// event records an event now.
+func (s *stream) event(typ byte, a, b uint32) {
+	if s == nil {
+		return
+	}
+	s.rec(&tf.Record{Kind: tf.KEvent, Idx: typ, Seq: a, B: b}, s.tr.now())
+}
+
+// close ends the stream with a close event (and a gap event for anything dropped at the end).
+func (s *stream) close() {
+	if s == nil {
+		return
+	}
+	t := s.tr
+	s.mu.Lock()
+	if !s.closed {
+		now := t.now()
+		s.recLocked(&tf.Record{Kind: tf.KEvent, Idx: tf.EvClose, Seq: uint32(s.dropped)}, now)
+		if s.ch != nil {
+			s.submit(true)
+		}
+		s.closed = true
+	}
+	s.mu.Unlock()
+	t.mu.Lock()
+	delete(t.streams, s)
+	t.mu.Unlock()
+}
+
+// flushAll hands partly filled chunks to the writer, so a quiet stream still reaches the disk.
+func (t *tracer) flushAll() {
+	t.mu.Lock()
+	ss := make([]*stream, 0, len(t.streams))
+	for s := range t.streams {
+		ss = append(ss, s)
+	}
+	t.mu.Unlock()
+	for _, s := range ss {
+		s.mu.Lock()
+		if s.ch != nil && s.ch.n > 0 && !s.closed {
+			s.submit(false)
+		}
+		s.mu.Unlock()
+	}
+}
+
+// stop closes every stream and waits until the writer has written everything.
+func (t *tracer) stop() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.closing = true
+	ss := make([]*stream, 0, len(t.streams))
+	for s := range t.streams {
+		ss = append(ss, s)
+	}
+	t.mu.Unlock()
+	for _, s := range ss {
+		s.close()
+	}
+	t.work <- nil
+	<-t.done
+}
+
+type openFile struct {
+	seg *segment
+	f   *os.File
+}
+
+// run is the writer goroutine.
+func (t *tracer) run() {
+	files := map[*stream]*openFile{}
+	tick := time.NewTicker(traceFlushEvery)
+	defer tick.Stop()
+	lastSpace := time.Time{}
+	checkSpace := func() {
+		if time.Since(lastSpace) < traceSpaceEvery {
+			return
+		}
+		lastSpace = time.Now()
+		free, err := t.freeSpace(t.dir)
+		if err != nil {
+			return
+		}
+		why := t.suspended.Load()
+		switch {
+		case free < t.minFree && why == 0:
+			t.suspended.Store(tf.SuspendLowSpace)
+			log.Printf("trace: suspended, %d MB free in %s (floor %d MB)", free>>20, t.dir, t.minFree>>20)
+		case free >= t.minFree && why != 0:
+			t.suspended.Store(0)
+			log.Printf("trace: resumed, %d MB free", free>>20)
+		}
+	}
+	closeAll := func() {
+		for s, of := range files {
+			of.f.Close()
+			delete(files, s)
+		}
+	}
+	for {
+		select {
+		case <-tick.C:
+			t.flushAll()
+			checkSpace()
+		case c := <-t.work:
+			if c == nil {
+				closeAll()
+				close(t.done)
+				return
+			}
+			t.writeChunk(files, c)
+			checkSpace()
+		}
+	}
+}
+
+func (t *tracer) writeChunk(files map[*stream]*openFile, c *chunk) {
+	of := files[c.st]
+	if of != nil && of.seg != c.seg {
+		of.f.Close()
+		delete(files, c.st)
+		of = nil
+	}
+	if of == nil {
+		f, err := t.create(&c.seg.hdr)
+		if err != nil {
+			t.writeFailed(err)
+		} else {
+			of = &openFile{seg: c.seg, f: f}
+			files[c.st] = of
+		}
+	}
+	if of != nil && c.n > 0 {
+		if _, err := of.f.Write(c.buf[:c.n]); err != nil {
+			t.writeFailed(err)
+		}
+	}
+	if of != nil && c.final {
+		of.f.Close()
+		delete(files, c.st)
+	}
+	c.st, c.seg = nil, nil
+	t.free <- c
+}
+
+func (t *tracer) writeFailed(err error) {
+	if t.suspended.Swap(tf.SuspendWriteError) == 0 {
+		log.Printf("trace: suspended: %v", err)
+	}
+}
+
+// create opens a new file for h: trace-<leg>-<peer>-<down|up>-<tx|rx>-<UTC>[.n].bin.
+func (t *tracer) create(h *tf.Header) (*os.File, error) {
+	peer := h.Remote
+	ts := time.Unix(0, h.BaseWallNS).UTC().Format("20060102T150405")
+	base := fmt.Sprintf("trace-%s-%s-%s-%s-%s", clean(h.Leg), clean(peer), h.Dir, h.Stream, ts)
+	b := tf.EncodeHeader(h)
+	for i := 0; i < 1000; i++ {
+		name := base + ".bin"
+		if i > 0 {
+			name = fmt.Sprintf("%s.%d.bin", base, i)
+		}
+		f, err := os.OpenFile(filepath.Join(t.dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if _, err := f.Write(b); err != nil {
+			f.Close()
+			return nil, err
+		}
+		return f, nil
+	}
+	return nil, fmt.Errorf("trace: no free file name for %s", base)
+}
+
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_':
+			return r
+		}
+		return '_'
+	}, s)
+}
+
+// ------------------------------------------------------------ helpers for the packet path
+
+// txMeta is what a wire writer keeps per queued packet until the send call returns.
+type txMeta struct {
+	kind   byte
+	seq    uint32
+	idx    byte
+	h0, h1 byte
+	inner  uint16
+	pad    byte
+	at     int64
+}
+
+// set is called by writer.add for a packet queued on a traced wire writer: inner is the
+// plain packet, wire its wire form.
+func (m *txMeta) set(inner []byte, wireLen int, at int64) {
+	m.kind = tf.KTxData
+	if inner[0] == tParity {
+		m.kind = tf.KTxParity
+	}
+	m.seq = binary.BigEndian.Uint32(inner[1:5])
+	m.idx, m.h0, m.h1 = inner[5], inner[6], inner[7]
+	m.inner = uint16(len(inner))
+	m.pad = 0
+	if ob != nil {
+		m.pad = byte(wireLen - len(inner) - obfsPre - 1)
+	}
+	m.at = at
+}
+
+// errClass maps a send error to a trace errno class.
+func errClass(err error) byte {
+	var en syscall.Errno
+	if !errors.As(err, &en) {
+		return tf.ErrOther
+	}
+	switch en {
+	case syscall.ECONNREFUSED:
+		return tf.ErrConnRefused
+	case syscall.ENETUNREACH, syscall.EHOSTUNREACH:
+		return tf.ErrUnreachable
+	case syscall.ENOBUFS, syscall.EAGAIN:
+		return tf.ErrNoBufs
+	case syscall.EPERM, syscall.EACCES:
+		return tf.ErrPerm
+	}
+	return tf.ErrOther
+}
+
+// traceSent records a send call's packets (metas[i] for msgs off+i) and the batch.
+func (s *stream) traceSent(metas []txMeta, failed []byte, start, end int64) {
+	s.mu.Lock()
+	nf := 0
+	for i := range metas {
+		m := &metas[i]
+		r := tf.Record{Kind: m.kind, Seq: m.seq, Idx: m.idx, H0: m.h0, H1: m.h1, Len: m.inner, Pad: m.pad}
+		if c := failed[i]; c != 0 {
+			r.Outcome, r.Code = tf.OutFailed, c
+			nf++
+		}
+		s.recLocked(&r, m.at)
+	}
+	s.recLocked(&tf.Record{Kind: tf.KBatch, Seq: uint32(len(metas)), Idx: byte(min(nf, 255)), B: uint32(end - start)}, start)
+	s.mu.Unlock()
+}
+
+// rxRecord describes a received wire packet: buf holds the inner packet if inner >= 0 (unwrap
+// succeeded), wireLen is the datagram's length. The caller sets Code (validation result) and
+// records it; it's taken before the decoder sees the packet.
+func rxRecord(buf []byte, inner, wireLen int) tf.Record {
+	var r tf.Record
+	if inner < 0 {
+		r.Kind, r.Len = tf.KRxOther, uint16(min(wireLen, 65535))
+	} else {
+		r.Len = uint16(inner)
+		if ob != nil {
+			r.Pad = byte(wireLen - inner - obfsPre - 1)
+		}
+		switch {
+		case inner >= hdrLen && buf[0] == tData:
+			r.Kind = tf.KRxData
+		case inner >= hdrLen && buf[0] == tParity:
+			r.Kind = tf.KRxParity
+		default:
+			r.Kind = tf.KRxOther
+			if inner > 0 {
+				r.H0 = buf[0]
+			}
+		}
+		if r.Kind != tf.KRxOther {
+			r.Seq = binary.BigEndian.Uint32(buf[1:5])
+			r.Idx, r.H0, r.H1 = buf[5], buf[6], buf[7]
+		}
+	}
+	return r
+}
+
+// traceRx records a received wire packet that didn't reach the decoder (code says why).
+func (s *stream) traceRx(buf []byte, inner, wireLen int, code byte, at int64) {
+	if s == nil {
+		return
+	}
+	r := rxRecord(buf, inner, wireLen)
+	r.Code = code
+	s.rec(&r, at)
+}
+
+// traceReport records a report packet rep (7 bytes) sent (tf.KReportTx) or received.
+func (s *stream) traceReport(kind byte, rep []byte, at int64) {
+	if s == nil {
+		return
+	}
+	r := tf.PutReport(kind, rep, 0)
+	s.rec(&r, at)
+}
+
+// rxCode classifies a decoder.packet call by the counters it moved.
+func rxCode(bad, dups, stale uint64, d *decoder) byte {
+	switch {
+	case d.bad != bad:
+		return tf.RxBad
+	case d.dups != dups:
+		return tf.RxDup
+	case d.stale != stale:
+		return tf.RxStale
+	}
+	return tf.RxOK
+}
+
+// traceNow is the trace clock for the packet path: 0 when tracing is off.
+func traceNow() int64 {
+	if trc == nil {
+		return 0
+	}
+	return trc.now()
+}
+
+func addrString(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	return a.String()
+}
+
+// unwireCode says why unwire rejected a datagram of n bytes.
+func unwireCode(n int) byte {
+	lim := maxInner
+	if ob != nil {
+		lim += obfsOvh
+	}
+	if n > lim {
+		return tf.RxOversize
+	}
+	return tf.RxUnwrapFailed
+}

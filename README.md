@@ -14,7 +14,7 @@ fecfwd -s -l 0.0.0.0:FEC_PORT -r 127.0.0.1:51820 -f 20:10
 fecfwd -c -l 127.0.0.1:LOCAL_PORT -r HUB_IP:FEC_PORT -f 20:1
 ```
 
-`-f k:m` is what *this end* adds to what it sends: m parity packets for every k data packets (k >= 2). Put the heavy ratio on the end that sends into the lossy direction. Other flags: `-timeout` (close a part-filled block, default 4 ms), `-maxpkt` (largest UDP payload forwarded, default 1500 bytes; fecfwd adds 8 bytes of header, 10 on parity, plus up to 18 with `-k`; give both ends the same value), `-stats 10s` (log counters), `-rcvbuf`, `-drop 0.15` (test only: drop that share of received packets) and `-pprof 127.0.0.1:6060` (debug, only in builds with `-tags pprof`: serves Go's pprof). `-stats` lines count `oversize` datagrams dropped (payloads over `-maxpkt`, and wire packets longer than the largest valid one), and also carry the decoder's counters (`delivered`, `rebuilt`, `dups`, `stale`, `bad`; on a server summed over all sessions, including closed ones, plus the live `sessions` count) and the runtime's memory figures. `rebuilt / (delivered + rebuilt)` is the share of packets FEC repaired. After `|`, `wire` gives the loss of the direction this end receives, accounted per block once it is 64 blocks old: `expected` shards (data + parity), `lost`, `late` (arrived after their block was accounted as lost: subtract them), `unrecovered` (data lost and not rebuilt), and `reports` received from the peer.
+`-f k:m` is what *this end* adds to what it sends: m parity packets for every k data packets (k >= 2). Put the heavy ratio on the end that sends into the lossy direction. Other flags: `-timeout` (close a part-filled block, default 4 ms), `-maxpkt` (largest UDP payload forwarded, default 1500 bytes; fecfwd adds 8 bytes of header, 10 on parity, plus up to 18 with `-k`; give both ends the same value), `-stats 10s` (log counters), `-rcvbuf`, `-drop 0.15` (test only: drop that share of received packets; `-stats` then shows `testdrop`, the count) and `-pprof 127.0.0.1:6060` (debug, only in builds with `-tags pprof`: serves Go's pprof). `-stats` lines count `oversize` datagrams dropped (payloads over `-maxpkt`, and wire packets longer than the largest valid one), and also carry the decoder's counters (`delivered`, `rebuilt`, `dups`, `stale`, `bad`; on a server summed over all sessions, including closed ones, plus the live `sessions` count) and the runtime's memory figures. `rebuilt / (delivered + rebuilt)` is the share of packets FEC repaired. After `|`, `wire` gives the loss of the direction this end receives, accounted per block once it is 64 blocks old: `expected` shards (data + parity), `lost`, `late` (arrived after their block was accounted as lost: subtract them), `unrecovered` (data lost and not rebuilt), and `reports` received from the peer.
 
 ### Adaptive FEC: `-f k:min:max`
 
@@ -66,6 +66,26 @@ Without assembly (MIPS, or `-tags noasm`), reedsolomon builds a global 32 MB two
 ## Obfuscation (`-k KEY`)
 
 Not encryption (the payload is already WireGuard ciphertext); it hides the fixed bytes and sizes. Each wire packet gets a random 2-byte salt; the first 24 bytes (fecfwd's header and WireGuard's own 16-byte header) are XORed with SHA-256(key | salt), precomputed for all 65,536 salts at start-up (under a second on an A53); 0–15 random bytes of padding follow, with their count masked in the last byte. A packet that doesn't unmask to a valid type is dropped before any session is created. Both ends need the same key; without `-k` the wire format is plain. Cost on the MT5000: 5–10 % more CPU, ceiling ~236 instead of ~250 Mbit/s.
+
+## Packet traces (`-trace DIR`)
+
+For measuring a path's loss and replaying it against other FEC settings (issue #14). Each end writes one record per packet sent and received, plus block closes, `m` changes, loss reports and events, as 16-byte records (no payload): 32 B per packet (16 at each end), so ~0.5 GB/day per direction at a steady 2 Mbit/s of 1300-byte packets. Files are `DIR/trace-LEG-PEER-DIRECTION-tx|rx-UTC.bin`, one per stream per hour; compress closed ones (`zstd` shrinks them 2–3×) and copy them off whenever convenient.
+
+- `-trace-leg NAME` (default: the host name) labels the leg on both ends' files so they can be paired; give both ends the same name.
+- Recording never blocks forwarding: records go into a process-wide buffer (`-trace-buf`, default 2 MiB) written out by one goroutine every 2 s. If the buffer is full, records are dropped and a `gap` event says how many and for how long. Below `-trace-min-free` (default 1 GiB) free in DIR, or after a write error, tracing suspends and later resumes (`suspend`/`resume` events). SIGTERM and SIGINT flush and close the files.
+- Cost: ~23 ns per packet on an M-series Mac, no allocations; off (no `-trace`), nothing.
+
+`fectrace` (`go install github.com/sharneng/fecfwd/cmd/fectrace@latest`) reads them:
+
+```sh
+fectrace ls trace/*.bin                      # the streams found, their spans and gaps
+fectrace dump FILE                           # one file as text
+fectrace join trace/*.bin                    # pair each direction's TX and RX and classify every packet
+fectrace stats -window 10m trace/*.bin       # join, plus a table per window
+fectrace join -csv packets.csv trace/*.bin   # one row per packet sent, for simulation
+```
+
+`join` pairs a TX stream with the RX stream of the same leg and direction automatically, and only when exactly one candidate has ≥ 99 % of its received IDs among the packets sent; otherwise it reports the ambiguity, and `-pair TX=RX` (set IDs from `ls`, or unique substrings) names the pair, still verified. Each packet sent is `delivered`, `late` (after the decoder gave up on its block), `lost`, `send-failed` (the send call failed: not line loss) or `unknown` (the receiver wasn't recording when it would have arrived, plus `-grace`, default 2 s; e.g. a killed or truncated trace). Line loss is lost / (delivered + late + lost); the FEC figure counts data packets whose block got fewer than k packets. Clocks needn't agree: the delay floor and drift are fitted from the data, and delay variation is relative to them.
 
 ## Known limits
 

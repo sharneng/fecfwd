@@ -22,14 +22,18 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/signal"
 	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/ipv4"
+
+	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
 const batch = 64
@@ -107,6 +111,18 @@ type writer struct {
 	n    int
 	ob   *obfs // set on the wire side: packets are copied in wire form into obuf
 	obuf [][]byte
+	// -trace, on the wire writer of an encode loop: per queued packet, its record until sent
+	tr     *stream
+	meta   []txMeta
+	failed []byte
+}
+
+// trace makes the writer record what it sends into tx (nil: off).
+func (w *writer) trace(tx *stream) {
+	if tx == nil {
+		return
+	}
+	w.tr, w.meta, w.failed = tx, make([]txMeta, len(w.msgs)), make([]byte, len(w.msgs))
 }
 
 func newWriter(s sock, o *obfs) *writer {
@@ -128,8 +144,12 @@ func (w *writer) add(b []byte, to net.Addr) {
 		w.flush()
 	}
 	m := &w.msgs[w.n]
+	inner := b
 	if w.ob != nil {
 		b = w.ob.wrap(w.obuf[w.n], b)
+	}
+	if w.tr != nil {
+		w.meta[w.n].set(inner, len(b), trc.now())
 	}
 	m.Buffers[0], m.Addr = b, to
 	w.n++
@@ -152,14 +172,28 @@ func unwire(buf []byte, n int) int {
 }
 
 func (w *writer) flush() {
+	var start int64
+	if w.tr != nil {
+		if w.n == 0 {
+			return
+		}
+		start = trc.now()
+		clear(w.failed[:w.n])
+	}
 	for off := 0; off < w.n; {
 		k, err := w.s.pc.WriteBatch(w.msgs[off:w.n], 0)
 		if err != nil {
 			// e.g. ECONNREFUSED from a closed local port, or no route: drop this one, go on
+			if w.tr != nil && off+max(k, 0) < w.n {
+				w.failed[off+max(k, 0)] = errClass(err)
+			}
 			off += max(k, 1)
 			continue
 		}
 		off += k
+	}
+	if w.tr != nil {
+		w.tr.traceSent(w.meta[:w.n], w.failed[:w.n], start, trc.now())
 	}
 	ctr.out.Add(uint64(w.n))
 	w.n = 0
@@ -169,11 +203,16 @@ func (w *writer) flush() {
 
 // encodeLoop reads plain packets from src, encodes, and writes them to dst towards *to.
 // onSrc, if set, is told every packet's source (the client learns WireGuard's address).
-func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc func(net.Addr)) {
+// tx, if set, records what is sent (-trace).
+func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc func(net.Addr), tx *stream) {
 	p := &pool{}
-	e := newEncoder(k, m, rand.Uint32(), p, a)
+	seq := rand.Uint32()
+	e := newEncoder(k, m, seq, p, a)
+	e.tr = tx
+	tx.event(tf.EvOpen, seq, 0)
 	r := newReader(src, hdrLen)
 	w := newWriter(dst, ob)
+	w.trace(tx)
 	var addr net.Addr
 	emit := func(b []byte) { w.add(b, addr) }
 	deadline := false
@@ -230,7 +269,15 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 	}
 }
 
-func lossy() bool { return *fDrop > 0 && rand.Float64() < *fDrop }
+var testDrops atomic.Uint64 // packets -drop dropped (shown in the stats line when -drop is set)
+
+func lossy() bool {
+	if *fDrop > 0 && rand.Float64() < *fDrop {
+		testDrops.Add(1)
+		return true
+	}
+	return false
+}
 
 // ------------------------------------------------------------ client
 
@@ -247,6 +294,9 @@ func client(k, mmin, mmax int) {
 	check(err)
 	local, remote := newSock(lc), newSock(rc)
 	server := unmapped(ra)
+	txs := trc.newStream("client", "tx", addrString(rc.LocalAddr()), ra.String(), 0)
+	rxs := trc.newStream("client", "rx", addrString(rc.LocalAddr()), ra.String(), 0)
+	rxs.event(tf.EvOpen, 0, 0)
 
 	var wg atomic.Pointer[net.UDPAddr]
 	learn := func(a net.Addr) {
@@ -259,7 +309,10 @@ func client(k, mmin, mmax int) {
 		}
 	}
 	a := adaptFor(k, mmin, mmax)
-	go encodeLoop(local, remote, func() net.Addr { return ra }, k, mmax, a, learn)
+	if a != nil {
+		a.tr = txs
+	}
+	go encodeLoop(local, remote, func() net.Addr { return ra }, k, mmax, a, learn, txs)
 
 	// decode: server -> local WireGuard
 	p := &pool{}
@@ -290,6 +343,7 @@ func client(k, mmin, mmax int) {
 			continue
 		}
 		now := time.Now()
+		tnow := traceNow()
 		got := false
 		mu.Lock()
 		for i := 0; i < n; i++ {
@@ -300,10 +354,12 @@ func client(k, mmin, mmax int) {
 			}
 			ln := unwire(r.bufs[i], msg.N)
 			if ln < 0 {
+				rxs.traceRx(r.bufs[i], -1, msg.N, unwireCode(msg.N), tnow)
 				continue
 			}
 			if isReport(r.bufs[i], ln) {
 				ctr.reports.Add(1)
+				txs.traceReport(tf.KReportRx, r.bufs[i], tnow)
 				if a != nil {
 					a.report(r.bufs[i], now)
 				}
@@ -311,12 +367,22 @@ func client(k, mmin, mmax int) {
 			}
 			ctr.in.Add(1)
 			got = true
+			var rec tf.Record
+			bad, dups, stale := d.bad, d.dups, d.stale
+			if rxs != nil {
+				rec = rxRecord(r.bufs[i], ln, msg.N)
+			}
 			if d.packet(r.bufs[i], ln, out) {
 				r.take(i)
+			}
+			if rxs != nil {
+				rec.Code = rxCode(bad, dups, stale, d)
+				rxs.rec(&rec, tnow)
 			}
 		}
 		if got && now.Sub(lastRep) >= reportEvery {
 			rw.add(rb[:d.encodeReport(rb)], ra)
+			rxs.traceReport(tf.KReportTx, rb, tnow)
 			lastRep = now
 		}
 		mu.Unlock()
@@ -336,15 +402,26 @@ type session struct {
 	a       *adapt // nil: fixed FEC
 	peer    *net.UDPAddr
 	lastRep time.Time
-	got     bool         // packets decoded since the last report
-	active  atomic.Int64 // unix seconds of the last packet either way (unixNow)
+	got     bool          // packets decoded since the last report
+	active  atomic.Int64  // unix seconds of the last packet either way (unixNow)
 	done    chan struct{} // closed when the encode loop has ended (the socket was closed)
+	tx, rx  *stream       // -trace: what this session sends, and receives (nil: off)
 }
 
 // newSession starts a session for the client at peer on its own socket c towards WireGuard:
 // its encode loop sends what WireGuard sends to c FEC-encoded to peer through pub.
 func newSession(c *net.UDPConn, pub sock, p *pool, peer *net.UDPAddr, k, mmin, mmax int) *session {
 	s := &session{local: newSock(c), d: newDecoder(p), a: adaptFor(k, mmin, mmax), peer: peer, done: make(chan struct{})}
+	if trc != nil {
+		id := trc.session.Add(1)
+		la := addrString(pub.c.LocalAddr())
+		s.tx = trc.newStream("server", "tx", la, peer.String(), id)
+		s.rx = trc.newStream("server", "rx", la, peer.String(), id)
+		s.rx.event(tf.EvOpen, 0, 0)
+		if s.a != nil {
+			s.a.tr = s.tx
+		}
+	}
 	s.w = newWriter(s.local, nil)
 	sw := s.w
 	s.out = func(b []byte) { sw.add(b, nil) }
@@ -353,7 +430,7 @@ func newSession(c *net.UDPConn, pub sock, p *pool, peer *net.UDPAddr, k, mmin, m
 		// WireGuard sending to the client keeps the session too (a stream the client only
 		// receives). A client that re-dialled gets a new session, and WireGuard, roaming to
 		// its socket, stops sending to the old one, which then expires.
-		encodeLoop(s.local, pub, func() net.Addr { return peer }, k, mmax, s.a, func(net.Addr) { s.touch() })
+		encodeLoop(s.local, pub, func() net.Addr { return peer }, k, mmax, s.a, func(net.Addr) { s.touch() }, s.tx)
 		close(s.done)
 	}()
 	return s
@@ -409,6 +486,7 @@ func server(k, mmin, mmax int) {
 			continue
 		}
 		tnow := time.Now()
+		ttr := traceNow()
 		mu.Lock()
 		for i := 0; i < n; i++ {
 			msg := &r.msgs[i]
@@ -416,15 +494,19 @@ func server(k, mmin, mmax int) {
 			if !ok || lossy() {
 				continue
 			}
+			ap := unmapped(ua)
 			ln := unwire(r.bufs[i], msg.N)
 			if ln < 0 {
+				if s := sessions[ap]; s != nil {
+					s.rx.traceRx(r.bufs[i], -1, msg.N, unwireCode(msg.N), ttr)
+				}
 				continue // not ours: no session for it
 			}
-			ap := unmapped(ua)
 			s := sessions[ap]
 			if isReport(r.bufs[i], ln) {
 				ctr.reports.Add(1)
 				if s != nil {
+					s.tx.traceReport(tf.KReportRx, r.bufs[i], ttr)
 					s.touch() // the client is there, receiving what WireGuard sends it
 					if s.a != nil {
 						s.a.report(r.bufs[i], tnow)
@@ -448,8 +530,17 @@ func server(k, mmin, mmax int) {
 				s.got = true
 				reporting = append(reporting, s)
 			}
+			var rec tf.Record
+			bad, dups, stale := s.d.bad, s.d.dups, s.d.stale
+			if s.rx != nil {
+				rec = rxRecord(r.bufs[i], ln, msg.N)
+			}
 			if s.d.packet(r.bufs[i], ln, s.out) {
 				r.take(i)
+			}
+			if s.rx != nil {
+				rec.Code = rxCode(bad, dups, stale, s.d)
+				s.rx.rec(&rec, ttr)
 			}
 			if s.w.n > 0 && (len(touched) == 0 || touched[len(touched)-1] != s) {
 				touched = append(touched, s)
@@ -458,6 +549,7 @@ func server(k, mmin, mmax int) {
 		for _, s := range reporting {
 			if tnow.Sub(s.lastRep) >= reportEvery {
 				rw.add(rb[:s.d.encodeReport(rb)], s.peer)
+				s.rx.traceReport(tf.KReportTx, rb, ttr)
 				rw.flush() // rb is reused: one report per send (without -k, add keeps a reference)
 				s.lastRep = tnow
 			}
@@ -492,6 +584,8 @@ func reapIdle(mu *sync.Mutex, sessions map[netip.AddrPort]*session, closed *dcou
 	for ap, s := range sessions {
 		if s.active.Load() < cut {
 			s.local.c.Close()
+			s.tx.close()
+			s.rx.close()
 			closed.add(s.d.counts()) // keep the server's totals monotonic
 			delete(sessions, ap)
 			log.Printf("session %v closed (idle)", ap)
@@ -513,6 +607,9 @@ func stats(dec func() (dcount, int)) {
 		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load())
 		if n >= 0 {
 			s += fmt.Sprintf(" sessions %d", n)
+		}
+		if *fDrop > 0 {
+			s += fmt.Sprintf(" testdrop %d", testDrops.Load())
 		}
 		if adaptive {
 			// since the last line, per data packet sent: average m, share at min and at max
@@ -622,6 +719,17 @@ func main() {
 	}
 	if startDebug != nil {
 		startDebug()
+	}
+	traceStart()
+	if trc != nil {
+		// Close the trace files cleanly (close events, buffers written) on SIGTERM or SIGINT.
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+		go func() {
+			<-sig
+			trc.stop()
+			os.Exit(0)
+		}()
 	}
 	if *fClient {
 		client(k, mmin, mmax)

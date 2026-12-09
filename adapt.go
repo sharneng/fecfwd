@@ -18,6 +18,8 @@ import (
 	"math"
 	"sync/atomic"
 	"time"
+
+	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
 const (
@@ -61,12 +63,13 @@ type adapt struct {
 
 	cur  atomic.Int32 // chosen m
 	last atomic.Int64 // unix nanoseconds of the last report: the peer is there
+	tr   *stream      // -trace: adapt records when m changes (nil: off)
 
 	// decode goroutine only
 	have       bool
 	e0, l0, u0 uint16
 	at0        time.Time // when e0, l0, u0 were taken: the next sample covers the time since
-	est        float64 // loss estimate
+	est        float64   // loss estimate
 	floor      int
 	floorAt    time.Time
 	uAcc, dAcc float64 // unrecovered and data packets in the current window
@@ -202,4 +205,7 @@ func (a *adapt) report(b []byte, now time.Time) {
 	}
 	m := max(a.pick(a.est), a.floor)
 	a.cur.Store(int32(m))
+	if a.tr != nil && m != cur {
+		a.tr.rec(&tf.Record{Kind: tf.KAdapt, H0: byte(cur), H1: byte(m)}, trc.now())
+	}
 }

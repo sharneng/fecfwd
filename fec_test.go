@@ -330,7 +330,7 @@ func TestEncodeLoopEndsOnClose(t *testing.T) {
 	defer dst.Close()
 	done := make(chan struct{})
 	go func() {
-		encodeLoop(newSock(src), newSock(dst), func() net.Addr { return dst.LocalAddr() }, 20, 10, nil, nil)
+		encodeLoop(newSock(src), newSock(dst), func() net.Addr { return dst.LocalAddr() }, 20, 10, nil, nil, nil)
 		close(done)
 	}()
 	time.Sleep(50 * time.Millisecond)

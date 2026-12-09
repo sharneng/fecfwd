@@ -81,7 +81,7 @@ func oversizeSockets(t *testing.T, limit int, key string) {
 	wg, src, wireOut, peer, junk := udp(t), udp(t), udp(t), udp(t), udp(t)
 	done := make(chan struct{})
 	go func() {
-		encodeLoop(newSock(src), newSock(wireOut), func() net.Addr { return peer.LocalAddr() }, 2, 1, nil, nil)
+		encodeLoop(newSock(src), newSock(wireOut), func() net.Addr { return peer.LocalAddr() }, 2, 1, nil, nil, nil)
 		close(done)
 	}()
 	// Stop the encoder before ob and the sizes are reset (defers run on t.Fatal too).
