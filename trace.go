@@ -73,7 +73,7 @@ type tracer struct {
 
 	freeSpace func(dir string) (int64, error) // tests replace it
 	// writer only: the segment of each stream the writer last handled, to vouch for it in the
-	// next part's header (PrevComplete)
+	// next part's header (PrevRecords)
 	last map[*stream]*segment
 	// failWrite, if set (tests), is asked before each chunk write: an error fails it after
 	// writing the first n bytes.
@@ -93,6 +93,8 @@ type segment struct {
 	hdr    tf.Header
 	baseUS int64 // µs since tracer.t0
 	dead   bool  // writer only: a write failed, later chunks of this segment are not written
+	// writer only: records written to the file, for the next part's header (PrevRecords)
+	written uint64
 	// failed mirrors dead for the stream, which then skips the part-end event (it would not
 	// reach the disk anyway).
 	failed atomic.Bool
@@ -477,10 +479,11 @@ func (t *tracer) writeChunk(files map[*stream]*openFile, c *chunk) {
 	case of == nil && (c.n > 0 || c.final):
 		// Chunks reach the writer in the order the stream submitted them, all of a segment's
 		// before any of the next's: if the previous part is the last one handled and none of its
-		// chunks failed, every record of it is on disk.
+		// chunks failed, every record of it is on disk, and the joiner checks the count.
 		h := c.seg.hdr
-		prev := t.last[c.st]
-		h.PrevComplete = prev != nil && prev.hdr.Part == h.Part-1 && !prev.dead
+		if prev := t.last[c.st]; prev != nil && prev.hdr.Part == h.Part-1 && !prev.dead {
+			h.PrevRecords = prev.written
+		}
 		var f *os.File
 		if f, err = t.create(&h); err == nil {
 			of = &openFile{seg: c.seg, f: f}
@@ -497,6 +500,9 @@ func (t *tracer) writeChunk(files map[*stream]*openFile, c *chunk) {
 		if _, werr := of.f.Write(b); err == nil {
 			err = werr
 		}
+	}
+	if err == nil {
+		c.seg.written += uint64(c.n / tf.RecordLen)
 	}
 	switch {
 	case err != nil:

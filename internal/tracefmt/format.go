@@ -67,8 +67,8 @@ const (
 )
 
 // A file is evidence of recording up to its close or part-end event, or to the next part's base
-// if that part's header says PrevComplete, or else (a crash, a failed write, a truncated copy) up
-// to its last record.
+// if that part's header vouches for it (PrevRecords, and the file still holds exactly that many
+// whole records), or else (a crash, a failed write, a truncated copy) up to its last record.
 //
 // Hole events (gap, resume) say when records are missing as an interval that may begin before
 // Time, even before the file's base (a stall spanning an hourly rotation): it starts B µs before
@@ -217,10 +217,11 @@ type Header struct {
 	Remote  string `json:"remote"`            // the other end: the server (client), or the client addr:port as seen (server)
 	Session uint64 `json:"session,omitempty"` // server: session number, unique within the process
 	Part    int    `json:"part"`              // 0, 1, ...: files of one stream, in order
-	// PrevComplete: the writer wrote every record of part Part-1 before creating this file, so
-	// that part proves recording up to this file's base (gaps and suspensions aside) even if
-	// its part-end event was dropped.
-	PrevComplete bool `json:"prev_complete,omitempty"`
+	// PrevRecords, if not 0: the writer wrote every record of part Part-1, this many, before
+	// creating this file. A copy of that part holding exactly this many whole records proves
+	// recording up to this file's base (gaps and suspensions aside) even if its part-end event
+	// was dropped; a truncated copy does not.
+	PrevRecords uint64 `json:"prev_records,omitempty"`
 	// The file's base: record times are µs after it. Both taken together.
 	BaseWallNS int64 `json:"base_wall_ns"` // Unix ns
 	BaseMonoUS int64 `json:"base_mono_us"` // µs on the process's monotonic trace clock

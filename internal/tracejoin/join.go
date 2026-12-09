@@ -68,8 +68,8 @@ func Load(paths []string) ([]*Set, error) {
 func wall(f *tf.File, t uint32) int64 { return f.Header.BaseWallNS/1000 + int64(t) }
 
 // Coverage is when the set was demonstrably recording: each part from its base to its close or
-// part-end event, or to the next part's base if the writer vouched for it there (PrevComplete),
-// or else (a crash, a failed write, a truncated copy) to its last record;
+// part-end event, or to the next part's base if the writer vouched for it there (PrevRecords) and
+// this copy holds exactly that many whole records, or else (a crash, a failed write, a truncated copy) to its last record;
 // minus the holes of gap and resume events (wherever they fall, also in earlier parts) and a
 // suspension never resumed.
 func (s *Set) Coverage() []Interval {
@@ -100,7 +100,8 @@ func (s *Set) Coverage() []Interval {
 			}
 		}
 		if !closed && i+1 < len(s.Parts) {
-			if n := s.Parts[i+1].Header; n.Part == f.Header.Part+1 && n.PrevComplete {
+			if n := s.Parts[i+1].Header; n.Part == f.Header.Part+1 && n.PrevRecords > 0 &&
+				!f.Partial && uint64(len(f.Records)) == n.PrevRecords {
 				to = max(to, n.BaseWallNS/1000)
 			}
 		}

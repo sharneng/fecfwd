@@ -286,7 +286,7 @@ func TestTraceRotationAndClose(t *testing.T) {
 		parts[f.Header.Part] = f
 	}
 	p0, p1 := parts[0], parts[1]
-	if p0 == nil || p1 == nil || len(p0.Records) != 2 || p0.Records[1].Idx != tf.EvPartEnd || !p1.Header.PrevComplete ||
+	if p0 == nil || p1 == nil || len(p0.Records) != 2 || p0.Records[1].Idx != tf.EvPartEnd || p1.Header.PrevRecords != 2 ||
 		p1.Records[0].Seq != 2 || p1.Records[0].Time != 0 {
 		t.Fatalf("parts: %+v %+v", p0, p1)
 	}
@@ -786,5 +786,53 @@ func TestTraceRotateIdle(t *testing.T) {
 	r := tf.Get(c.buf[c.n-tf.RecordLen : c.n])
 	if !c.final || r.Kind != tf.KEvent || r.Idx != tf.EvPartEnd {
 		t.Fatalf("last record %+v, final %v", r, c.final)
+	}
+}
+
+// A part's successor vouches for it by record count (PrevRecords), so a truncated copy of the
+// part gets no coverage past its last record, whether cut mid-record or at a record boundary.
+// Raw files: part 0 holds 3 RX records and lost its part-end event, part 1 says 3.
+func TestTraceJoinTruncatedPrevPart(t *testing.T) {
+	const base = int64(1_700_000_000_000_000) // µs
+	h := tf.Header{Version: tf.Version, Role: "server", Leg: "lab", Dir: "up", Stream: "rx", PID: 1,
+		Start: "2026-12-10T00:00:00Z", Session: 1, BaseWallNS: base * 1000}
+	enc := func(h tf.Header, recs []tf.Record) []byte {
+		b := tf.EncodeHeader(&h)
+		var r [tf.RecordLen]byte
+		for i := range recs {
+			recs[i].Put(r[:])
+			b = append(b, r[:]...)
+		}
+		return b
+	}
+	p0 := enc(h, []tf.Record{{Kind: tf.KRxData, Seq: 1, Time: 10}, {Kind: tf.KRxData, Seq: 2, Time: 1000},
+		{Kind: tf.KRxData, Seq: 3, Time: 2000}})
+	h1 := h
+	h1.Part, h1.BaseWallNS, h1.PrevRecords = 1, (base+3000)*1000, 3
+	p1 := enc(h1, []tf.Record{{Kind: tf.KRxData, Seq: 4, Time: 100}, {Kind: tf.KEvent, Idx: tf.EvClose, Time: 200}})
+	hdr := len(p0) - 3*tf.RecordLen
+	for _, c := range []struct {
+		name string
+		cut  int // bytes of part 0 kept
+		want []bool
+	}{
+		{"intact", len(p0), []bool{true, true, true, true, true}},
+		{"aligned", hdr + tf.RecordLen, []bool{true, false, false, false, true}},
+		{"mid-record", hdr + tf.RecordLen + 7, []bool{true, false, false, false, true}},
+		{"aligned-2", hdr + 2*tf.RecordLen, []bool{true, true, false, false, true}},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "p0.bin"), p0[:c.cut], 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "p1.bin"), p1, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cov := rxCoverage(t, dir)
+		for i, at := range []int64{5, 500, 1500, 2500, 3150} {
+			if covered(cov, base+at) != c.want[i] {
+				t.Errorf("%s: µs %d covered %v, want %v (coverage %v)", c.name, at, !c.want[i], c.want[i], cov)
+			}
+		}
 	}
 }
