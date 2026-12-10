@@ -4,10 +4,14 @@
 //	fectrace dump FILE                  one file's header and records, as text
 //	fectrace join [flags] FILE...       pair the two ends of each direction and classify every packet
 //	fectrace stats [flags] FILE...      join, plus a table per time window
+//	fectrace floor [flags] FILE...      join, then replay it with a parity floor for short blocks
 //
 // join and stats take -pair TX=RX (repeatable; set IDs as printed by ls, or unique substrings),
 // -grace (how long the receiver must still have been recording after a packet's expected arrival
-// for its absence to count as lost) and -csv FILE (one row per packet sent).
+// for its absence to count as lost) and -csv FILE (one row per packet sent). floor takes -n, the
+// floors to try (issue #16: m = max(m, min(N, mmax)) for blocks shorter than k that have parity),
+// -min, adaptive minimum targets to try with each (k:min:max; 0: as recorded), and -timeout, the
+// sender's, which -min needs to re-form zero-target blocks.
 package main
 
 import (
@@ -16,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,7 +34,7 @@ func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(s string) error { *m = append(*m, s); return nil }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats [flags] FILE...")
+	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats|floor [flags] FILE...")
 	os.Exit(2)
 }
 
@@ -44,6 +49,9 @@ func main() {
 	grace := fs.Duration("grace", 2*time.Second, "receiver must have been recording this long after a packet's expected arrival to call it lost")
 	csv := fs.String("csv", "", "write one row per packet sent to this file")
 	window := fs.Duration("window", 10*time.Minute, "stats: window length")
+	floors := fs.String("n", "0,1,2,3", "floor: parity floors to replay, comma-separated")
+	timeout := fs.Duration("timeout", 4*time.Millisecond, "floor: the sender's -timeout, for re-forming blocks under -min")
+	mins := fs.String("min", "0", "floor: adaptive minimum targets to replay with each floor, comma-separated (0: as recorded)")
 	fs.Parse(args)
 	files := fs.Args()
 	if len(files) == 0 {
@@ -56,7 +64,21 @@ func main() {
 	case "dump":
 		err = dump(files)
 	case "join", "stats":
-		err = join(files, pairs, *grace, *csv, cmd == "stats", *window)
+		err = join(files, pairs, *grace, *csv, cmd == "stats", *window, nil)
+	case "floor":
+		list := func(name, v string) []int {
+			var out []int
+			for _, f := range strings.Split(v, ",") {
+				n, e := strconv.Atoi(strings.TrimSpace(f))
+				if e != nil || n < 0 || n > 255 {
+					fmt.Fprintf(os.Stderr, "fectrace: -%s %q\n", name, v)
+					os.Exit(2)
+				}
+				out = append(out, n)
+			}
+			return out
+		}
+		err = join(files, pairs, *grace, *csv, false, *window, &replay{mins: list("min", *mins), ns: list("n", *floors), timeout: timeout.Microseconds()})
 	default:
 		usage()
 	}
@@ -152,7 +174,20 @@ func pct(a, b int) string {
 	return fmt.Sprintf("%.3f%%", 100*float64(a)/float64(b))
 }
 
-func join(files []string, explicit []string, grace time.Duration, csvPath string, stats bool, window time.Duration) error {
+func pctf(a float64, b int) string {
+	if b == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.3f%%", 100*a/float64(b))
+}
+
+// replay lists the settings fectrace floor tries: every minimum target with every floor.
+type replay struct {
+	mins, ns []int
+	timeout  int64 // µs
+}
+
+func join(files []string, explicit []string, grace time.Duration, csvPath string, stats bool, window time.Duration, floors *replay) error {
 	sets, err := tracejoin.Load(files)
 	if err != nil {
 		return err
@@ -178,6 +213,9 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 		defer cw.Flush()
 		fmt.Fprintln(cw, "leg,direction,tx_us,seq,idx,parity,len,outcome,rx_us,delay_var_us,fec_judged,unrecovered")
 	}
+	totals := map[string][]tracejoin.FloorResult{}
+	sessions := map[string]int{}
+	var legs []string
 	for _, p := range pairs {
 		r := tracejoin.Join(p, grace.Microseconds())
 		h := p.TX.Header
@@ -238,6 +276,21 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 					pct(w.Count[2], jd), pct(w.DataUnrecov, w.DataJudged), w.MaxRun)
 			}
 		}
+		if floors != nil {
+			fs, err := floor(r, h.FEC, floors)
+			if err != nil {
+				return err
+			}
+			lk := h.Leg + " " + h.Dir
+			if totals[lk] == nil {
+				legs = append(legs, lk)
+				totals[lk] = make([]tracejoin.FloorResult, len(fs))
+			}
+			for i := range fs {
+				totals[lk][i] = totals[lk][i].Add(fs[i])
+			}
+			sessions[lk]++
+		}
 		if cw != nil {
 			ref := int64(0)
 			if len(r.Packets) > 0 {
@@ -257,8 +310,75 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 			}
 		}
 	}
+	for _, lk := range legs {
+		fmt.Printf("\n== %s: parity floor replay, total of %d session(s)\n", lk, sessions[lk])
+		floorHeader()
+		for _, f := range totals[lk] {
+			floorRow(f)
+		}
+	}
 	if len(probs) > 0 {
 		return fmt.Errorf("%d pairing problem(s)", len(probs))
 	}
 	return nil
+}
+
+// floor prints the replay of r for each setting in rp, under each model, and returns the rows.
+func floor(r *tracejoin.Result, fec string, rp *replay) ([]tracejoin.FloorResult, error) {
+	bk, mmax, err := tracejoin.ParseFEC(fec)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Printf("   parity floor replay, -f %s. Added packets are MODELED, not observed: both-lost and either-lost\n", fec)
+	fmt.Printf("   judge them by their two neighbours; chain continues a loss chain measured per minute over\n")
+	fmt.Printf("   back-to-back recorded packets (expected values; fallback: blocks with too few transitions to estimate it,\n")
+	fmt.Printf("   whose added packets count as lost). Under -min, zero-target blocks are re-formed as the encoder would.\n")
+	if fit := tracejoin.Floor(r, tracejoin.Setting{BK: bk, Max: mmax}, tracejoin.Chain).Fit; true {
+		fmt.Printf("   chain fit over the session: P(lost after lost) %.3f (%d transitions), P(lost after delivered) %.4f (%d)\n",
+			fit.AfterLost, fit.LostN, fit.AfterOK, fit.OKN)
+	}
+	floorHeader()
+	var out []tracejoin.FloorResult
+	adaptive := strings.Count(fec, ":") == 2
+	for _, lo := range rp.mins {
+		if lo > 0 && !adaptive {
+			fmt.Printf("   -min %d: skipped, -f %s isn't adaptive\n", lo, fec)
+			continue
+		}
+		for _, n := range rp.ns {
+			s := tracejoin.Setting{BK: bk, Max: mmax, Min: lo, N: n, Timeout: rp.timeout}
+			for _, m := range []tracejoin.Model{tracejoin.BothLost, tracejoin.Chain, tracejoin.EitherLost} {
+				f := tracejoin.Floor(r, s, m)
+				if lo == 0 && n == 0 && (f.Unrecovered != float64(r.DataUnrecovered) || f.BlocksLost != float64(r.BlocksLost)) {
+					return nil, fmt.Errorf("replay with min 0, N 0 disagrees with the join: %+v", f)
+				}
+				floorRow(f)
+				out = append(out, f)
+				if lo == 0 && n == 0 {
+					break // nothing is added: every model agrees
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func floorHeader() {
+	fmt.Printf("   %3s %3s %-11s %9s %9s %9s %12s %12s %14s %11s %7s %8s\n", "min", "N", "model", "blocks", "short", "raised",
+		"parity/data", "added/data", "unrecovered", "failed blk", "saved", "fallback")
+}
+
+func floorRow(f tracejoin.FloorResult) {
+	share := func(a int64) string {
+		if f.DataBytes == 0 {
+			return "-"
+		}
+		return fmt.Sprintf("%.3f%%", 100*float64(a)/float64(f.DataBytes))
+	}
+	fb := "-"
+	if f.Model == tracejoin.Chain {
+		fb = fmt.Sprint(f.Fallback)
+	}
+	fmt.Printf("   %3d %3d %-11s %9d %9d %9d %12s %12s %7.0f %6s %11.0f %7.0f %8s\n", f.Min, f.N, f.Model, f.Blocks, f.Short, f.Raised,
+		share(f.ParityBytes), share(f.AddedBytes), f.Unrecovered, pctf(f.Unrecovered, f.DataJudged), f.BlocksLost, f.Saved, fb)
 }
