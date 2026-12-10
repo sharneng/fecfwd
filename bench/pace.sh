@@ -6,7 +6,8 @@
 # counts, queueing delay and the server's CPU. A third run, "kernel", leaves fecfwd out: the
 # generator paces its own socket and sends straight to recv. It shows what fq achieves on this
 # host; judge fecfwd against it. (In Docker Desktop/OrbStack on a Mac, fq's watchdog fires ~2 ms
-# late, and even the kernel run delivers well under the cap: run this on a real Linux host.)
+# late, and even the kernel run delivers well under the cap: run this on a Linux host. It passes
+# on the vsjc hub, x86_64, kernel 5.15.)
 #
 # From the repo root (Docker; the container needs --privileged for namespaces and tc):
 #   GOOS=linux CGO_ENABLED=0 go build -o bench/fecfwd . && \
