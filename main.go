@@ -18,11 +18,13 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime"
 	"runtime/metrics"
 	"strconv"
 	"strings"
@@ -52,6 +54,8 @@ var (
 	fKey     = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format)")
 	fKeyFile = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
 	fMaxPkt  = flag.Int("maxpkt", defaultMaxPayload, "largest UDP payload forwarded, bytes; larger ones are dropped (both ends: the same)")
+	fPace    = flag.String("pace", "", "cap the FEC socket's send rate, bit/s, e.g. 500M (Linux, needs the fq qdisc; empty: off)")
+	fMinPar  = flag.Int("minpar", -1, "parity floor for a short block that gets parity: at least this many parity packets, capped by max (-1: 2 with -f k:min:max, else 0)")
 )
 
 var ob *obfs // nil: no obfuscation
@@ -60,6 +64,12 @@ var startDebug func() // set by pprof.go in builds with -tags pprof
 
 type counters struct {
 	in, out, enc, flushed, reports, oversize atomic.Uint64
+	// Send failures, all sockets (issue #16). sendErrs: errors a send call returned, by trace
+	// errno class. partial: sendmmsg calls that sent a prefix and returned the short count; Linux
+	// discards their cause, so they have no class. abandoned: packets given up on. errq: messages
+	// drained from wire sockets' error queues (ICMP errors, with IP_RECVERR).
+	sendErrs                 [16]atomic.Uint64
+	partial, abandoned, errq atomic.Uint64
 }
 
 var ctr counters
@@ -67,14 +77,50 @@ var ctr counters
 // ------------------------------------------------------------ batched socket I/O
 
 type sock struct {
-	c  *net.UDPConn
-	pc *ipv4.PacketConn
+	c    *net.UDPConn
+	pc   *ipv4.PacketConn
+	errq bool // IP_RECVERR is on (wire sockets on Linux): see setRecvErr
 }
 
 func newSock(c *net.UDPConn) sock {
 	c.SetReadBuffer(*fRcvBuf)
 	c.SetWriteBuffer(*fRcvBuf)
-	return sock{c, ipv4.NewPacketConn(c)}
+	return sock{c: c, pc: ipv4.NewPacketConn(c)}
+}
+
+// newWireSock is newSock for the socket that carries FEC packets: it reports qdisc drops as
+// ENOBUFS (IP_RECVERR), and takes -pace.
+func newWireSock(c *net.UDPConn) sock {
+	s := newSock(c)
+	s.errq = setRecvErr(c)
+	if paceBytes > 0 {
+		check(setPacing(c, paceBytes))
+	}
+	return s
+}
+
+// drain empties the socket's error queue (with IP_RECVERR it holds ICMP errors, charged to the
+// receive buffer until read).
+func (s sock) drain() {
+	if s.errq {
+		ctr.errq.Add(uint64(drainErrQueue(s.c)))
+	}
+}
+
+// readErr handles a read error: true if it was a socket error that the error queue explains
+// (with IP_RECVERR an ICMP error is also reported by the next call), so read again at once.
+func (s sock) readErr(err error) bool {
+	var en syscall.Errno
+	if !s.errq || !errors.As(err, &en) {
+		return false
+	}
+	switch en {
+	case syscall.ECONNREFUSED, syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.EHOSTDOWN,
+		syscall.ENETDOWN, syscall.EMSGSIZE, syscall.EPROTO, syscall.ETIMEDOUT, syscall.EACCES, syscall.EPERM:
+		s.drain()
+		return true
+	}
+	return false
 }
 
 type reader struct {
@@ -105,8 +151,15 @@ func (r *reader) read(p *pool) (int, error) {
 // take marks message i's buffer as kept by the caller.
 func (r *reader) take(i int) { r.bufs[i] = nil }
 
+// batchWriter sends a batch: on Linux sendmmsg, elsewhere one message per call.
+type batchWriter interface {
+	WriteBatch(ms []ipv4.Message, flags int) (int, error)
+}
+
 type writer struct {
 	s    sock
+	bw   batchWriter // s.pc (tests replace it)
+	mmsg bool        // bw sends whole batches: a short count without error is a partial batch
 	msgs []ipv4.Message
 	n    int
 	ob   *obfs // set on the wire side: packets are copied in wire form into obuf
@@ -126,7 +179,7 @@ func (w *writer) trace(tx *stream) {
 }
 
 func newWriter(s sock, o *obfs) *writer {
-	w := &writer{s: s, msgs: make([]ipv4.Message, 4*batch), ob: o}
+	w := &writer{s: s, bw: s.pc, mmsg: runtime.GOOS == "linux", msgs: make([]ipv4.Message, 4*batch), ob: o}
 	for i := range w.msgs {
 		w.msgs[i].Buffers = make([][]byte, 1)
 	}
@@ -178,19 +231,48 @@ func (w *writer) flush() {
 			return
 		}
 		start = trc.now()
+	}
+	if w.failed != nil {
 		clear(w.failed[:w.n])
 	}
+	retried := -1 // the message already sent again after a socket error
 	for off := 0; off < w.n; {
-		k, err := w.s.pc.WriteBatch(w.msgs[off:w.n], 0)
-		if err != nil {
-			// e.g. ECONNREFUSED from a closed local port, or no route: drop this one, go on
-			if w.tr != nil && off+max(k, 0) < w.n {
-				w.failed[off+max(k, 0)] = errClass(err)
+		k, err := w.bw.WriteBatch(w.msgs[off:w.n], 0)
+		k = max(k, 0)
+		if err == nil && k > 0 {
+			if k < w.n-off && w.mmsg {
+				// sendmmsg failed after a prefix and discarded the error: no class. Send the rest.
+				ctr.partial.Add(1)
 			}
-			off += max(k, 1)
+			off += k
 			continue
 		}
+		// An error returned by the call, for the message at off (Linux: nothing was sent).
 		off += k
+		if off >= w.n {
+			break
+		}
+		var c byte = tf.ErrOther
+		if err != nil {
+			c = errClass(err)
+		}
+		ctr.sendErrs[c].Add(1)
+		if w.s.errq {
+			w.s.drain()
+			if (c == tf.ErrConnRefused || c == tf.ErrUnreachable) && retried != off {
+				// With IP_RECVERR an ICMP error about any earlier packet, to any peer, fails the
+				// next send call once. Send this message again; a second failure is its own.
+				retried = off
+				continue
+			}
+		}
+		// e.g. ENOBUFS (the qdisc dropped it), ECONNREFUSED from a closed local port, no route:
+		// drop this one, go on
+		ctr.abandoned.Add(1)
+		if w.failed != nil {
+			w.failed[off] = c
+		}
+		off++
 	}
 	if w.tr != nil {
 		w.tr.traceSent(w.meta[:w.n], w.failed[:w.n], start, trc.now())
@@ -209,6 +291,7 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 	seq := rand.Uint32()
 	e := newEncoder(k, m, seq, p, a)
 	e.tr = tx
+	e.minpar = *fMinPar
 	tx.event(tf.EvOpen, seq, 0)
 	r := newReader(src, hdrLen)
 	w := newWriter(dst, ob)
@@ -292,7 +375,8 @@ func client(k, mmin, mmax int) {
 	// address (PPPoE re-dial) is used at once.
 	rc, err := net.ListenUDP("udp4", nil)
 	check(err)
-	local, remote := newSock(lc), newSock(rc)
+	local, remote := newSock(lc), newWireSock(rc)
+	paceCheck(ra.IP)
 	server := unmapped(ra)
 	txs := trc.newStream("client", "tx", addrString(rc.LocalAddr()), ra.String(), 0)
 	rxs := trc.newStream("client", "rx", addrString(rc.LocalAddr()), ra.String(), 0)
@@ -333,6 +417,9 @@ func client(k, mmin, mmax int) {
 	for {
 		n, err := r.read(p)
 		if err != nil {
+			if r.s.readErr(err) {
+				continue
+			}
 			log.Printf("read: %v", err)
 			time.Sleep(10 * time.Millisecond)
 			continue
@@ -455,7 +542,8 @@ func server(k, mmin, mmax int) {
 	check(err)
 	pc, err := net.ListenUDP("udp4", la)
 	check(err)
-	pub := newSock(pc)
+	pub := newWireSock(pc)
+	paceCheck(net.IPv4zero)
 
 	p := &pool{} // decode side buffers, all sessions
 	r := newReader(pub, 0)
@@ -481,6 +569,9 @@ func server(k, mmin, mmax int) {
 	for {
 		n, err := r.read(p)
 		if err != nil {
+			if r.s.readErr(err) {
+				continue
+			}
 			log.Printf("read: %v", err)
 			time.Sleep(10 * time.Millisecond)
 			continue
@@ -611,6 +702,7 @@ func stats(dec func() (dcount, int)) {
 		if *fDrop > 0 {
 			s += fmt.Sprintf(" testdrop %d", testDrops.Load())
 		}
+		s += sendLine()
 		if adaptive {
 			// since the last line, per data packet sent: average m, share at min and at max
 			pk, ms, mn, mx := actr.pkts.Load(), actr.msum.Load(), actr.atMin.Load(), actr.atMax.Load()
@@ -622,6 +714,83 @@ func stats(dec func() (dcount, int)) {
 			pk0, ms0, mn0, mx0 = pk, ms, mn, mx
 		}
 		log.Print(s + memLine())
+	}
+}
+
+// sendLine reports failed sends (issue #16): errors returned by send calls, by class (only the
+// classes seen), partial sendmmsg batches (no class: Linux discards their cause), packets given
+// up on, and ICMP errors drained from the wire socket's error queue. Drops the kernel doesn't
+// report to the call (fq drops without IP_RECVERR, the NIC, the path) aren't here: the qdisc's
+// counters (tc -s qdisc) and the kernel's UDP SndbufErrors stay the ground truth for fq drops.
+func sendLine() string {
+	var total uint64
+	var classes string
+	for c := range ctr.sendErrs {
+		if n := ctr.sendErrs[c].Load(); n > 0 {
+			total += n
+			classes += fmt.Sprintf(" %s %d", errClassName(byte(c)), n)
+		}
+	}
+	s := fmt.Sprintf(" | send-errors %d", total)
+	if classes != "" {
+		s += " (" + classes[1:] + ")"
+	}
+	return s + fmt.Sprintf(" partial-batches %d send-abandoned %d errqueue %d", ctr.partial.Load(), ctr.abandoned.Load(), ctr.errq.Load())
+}
+
+func errClassName(c byte) string {
+	switch c {
+	case tf.ErrConnRefused:
+		return "refused"
+	case tf.ErrUnreachable:
+		return "unreach"
+	case tf.ErrNoBufs:
+		return "nobufs"
+	case tf.ErrPerm:
+		return "perm"
+	}
+	return "other"
+}
+
+var paceBytes uint64 // -pace, in bytes/s (0: off)
+
+// parseRate reads a rate in bit/s with an optional k, M or G suffix (powers of 1000).
+func parseRate(s string) (bitsPerSec float64, err error) {
+	mul := 1.0
+	switch {
+	case strings.HasSuffix(s, "k"), strings.HasSuffix(s, "K"):
+		mul = 1e3
+	case strings.HasSuffix(s, "M"):
+		mul = 1e6
+	case strings.HasSuffix(s, "G"):
+		mul = 1e9
+	}
+	if mul != 1 {
+		s = s[:len(s)-1]
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v <= 0 || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("want a positive rate in bit/s, e.g. 500M")
+	}
+	return v * mul, nil
+}
+
+// paceCheck logs, once at start-up, what -pace will do: the rate, and whether the egress
+// device of the route to dst (unspecified: the default route) has fq, which enforces it.
+// Best effort: policy routing and stacked devices aren't followed.
+func paceCheck(dst net.IP) {
+	if paceBytes == 0 {
+		return
+	}
+	msg := fmt.Sprintf("pace: FEC socket capped at %.0f Mbit/s (%d bytes/s, packets with headers)", float64(paceBytes)*8/1e6, paceBytes)
+	q, err := egressQdisc(dst)
+	switch {
+	case err != nil:
+		log.Printf("%s; egress qdisc unknown (%v): the cap needs fq there", msg, err)
+	case len(q.flowLimits) == 0:
+		log.Printf("%s; WARNING: %s has no fq qdisc (%s), so the cap has no effect", msg, q.dev, strings.Join(q.kinds, ", "))
+	default:
+		log.Printf("%s; %s has fq, flow_limit %v: a burst above it is dropped, raise it with -pace (tc qdisc ... fq flow_limit N)", msg, q.dev, q.flowLimits)
 	}
 }
 
@@ -701,6 +870,28 @@ func main() {
 		log.Fatalf("-maxpkt %d: want 1..%d", *fMaxPkt, 65507-hdrLen-2-obfsOvh)
 	}
 	setMaxPayload(*fMaxPkt)
+	if *fPace != "" {
+		bps, err := parseRate(*fPace)
+		if err != nil {
+			log.Fatalf("-pace %s: %v", *fPace, err)
+		}
+		if !sockOptsSupported {
+			log.Fatalf("-pace needs Linux")
+		}
+		paceBytes = uint64(bps / 8)
+		if paceBytes < 1 || paceBytes > 1<<31-1 {
+			log.Fatalf("-pace %s: want 8 bit/s to 17G", *fPace)
+		}
+	}
+	if *fMinPar < -1 || *fMinPar > maxShards {
+		log.Fatalf("-minpar %d: want 0..%d, or -1 for the default", *fMinPar, maxShards)
+	}
+	if *fMinPar == -1 {
+		*fMinPar = 0
+		if adaptive {
+			*fMinPar = 2
+		}
+	}
 	if *fListen == "" || *fRemote == "" || *fClient == *fServer {
 		fmt.Fprintln(os.Stderr, "usage: fecfwd -c|-s -l host:port -r host:port [-f k:m | k:min:max]")
 		flag.PrintDefaults()

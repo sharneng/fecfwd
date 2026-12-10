@@ -2,3 +2,4 @@
 /fecfwd-*
 /bench/out/
 /bench/fecfwd*
+/bench/pacecheck-bin

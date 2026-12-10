@@ -14,7 +14,8 @@ package main
 //
 // Data packets go out at once, before their block is complete; nothing waits for FEC.
 // A block closes after k data packets or after the timeout, whichever comes first; then
-// its parity packets go out. A short block gets proportionally fewer parity packets.
+// its parity packets go out. A short block gets proportionally fewer parity packets, but at
+// least -minpar (see parityCount).
 //
 // The Reed-Solomon shard of a data packet is bytes [6:6+size] of its wire buffer: the
 // 2-byte length followed by the payload, zero-padded to the block's largest shard. So a
@@ -130,6 +131,7 @@ func noTable16(e reedsolomon.Encoder) bool {
 type encoder struct {
 	k, m   int    // block size; parity per k data packets (fixed, when a is nil)
 	bk     int    // size of the open block: k, or 1 when it gets no parity
+	minpar int    // -minpar: parity floor for a short block that gets parity (capped by max)
 	noPar  bool   // adaptive: the open block was opened at target 0, so it gets no parity
 	a      *adapt // -f k:min:max: chooses m per block; nil: fixed
 	seq    uint32
@@ -195,15 +197,16 @@ func (e *encoder) flush(emit func([]byte)) {
 	}
 	var m int
 	if e.a == nil {
-		m = (e.m*k + e.k - 1) / e.k
+		m = parityCount(e.m, k, e.k, e.minpar, e.m)
 	} else {
-		// m is chosen now, from the latest report; a short block gets proportionally fewer.
+		// m is chosen now, from the latest report; a short block gets proportionally fewer,
+		// but at least the floor.
 		t := 0
 		if !e.noPar {
 			t = e.a.target(e.opened)
 		}
 		e.a.count(t, k)
-		m = (t*k + e.bk - 1) / e.bk
+		m = parityCount(t, k, e.bk, e.minpar, e.a.max)
 	}
 	if m > 0 {
 		size := e.size
@@ -243,6 +246,25 @@ func (e *encoder) flush(emit func([]byte)) {
 	}
 	e.seq++
 	e.n, e.size = 0, 0
+}
+
+// parityCount is the parity count for a block of k data packets (block size bk) at target t parity
+// packets per bk: proportional, ⌈t·k/bk⌉, and for a short block (k < bk) at least the floor n,
+// capped by mmax (issue #16). t = 0 still means none, and a full block is unchanged.
+//
+// The floor is capped by max, not by t: t is a mean over all traffic and understates the risk to
+// a block of one or two packets, which loses everything with its few parity packets. The cost is
+// that every short block pays n even when the measured loss is low, and that at t < n a block of
+// bk-1 gets n parity packets while one of bk gets t.
+func parityCount(t, k, bk, n, mmax int) int {
+	if t <= 0 {
+		return 0
+	}
+	m := (t*k + bk - 1) / bk
+	if k < bk {
+		m = max(m, min(n, mmax))
+	}
+	return m
 }
 
 // ---------------------------------------------------------------- decoder
