@@ -2,8 +2,14 @@ package tracejoin
 
 import "testing"
 
-// blk appends one judged block to ps: outcomes of its data packets, then of its parity.
+// blk appends one judged block to ps: outcomes of its data packets, then of its parity. Its
+// packets are all sent at the time len(ps) µs.
 func blk(ps []Packet, seq uint32, data, par string) []Packet {
+	return blkAt(ps, seq, data, par, int64(len(ps)), 0)
+}
+
+// blkAt is blk with the data sent at tx and the parity at tx + gap.
+func blkAt(ps []Packet, seq uint32, data, par string, tx, gap int64) []Packet {
 	out := func(c byte) Outcome {
 		switch c {
 		case '.':
@@ -15,12 +21,11 @@ func blk(ps []Packet, seq uint32, data, par string) []Packet {
 		}
 		return Lost
 	}
-	t := int64(len(ps))
 	for i := 0; i < len(data); i++ {
-		ps = append(ps, Packet{Seq: seq, Idx: byte(i), Len: 100, TX: t, Outcome: out(data[i]), Judged: true})
+		ps = append(ps, Packet{Seq: seq, Idx: byte(i), Len: 100, TX: tx, Outcome: out(data[i]), Judged: true})
 	}
 	for i := 0; i < len(par); i++ {
-		ps = append(ps, Packet{Seq: seq, Idx: byte(len(data) + i), Parity: true, Len: 120, TX: t, Outcome: out(par[i])})
+		ps = append(ps, Packet{Seq: seq, Idx: byte(len(data) + i), Parity: true, Len: 120, TX: tx + gap, Outcome: out(par[i])})
 	}
 	return ps
 }
@@ -97,25 +102,57 @@ func TestFloorChain(t *testing.T) {
 			t.Errorf("%+v: %v", c, got)
 		}
 	}
-	// Two lost singletons (data and parity), each followed by a delivered block, all back to back:
-	// half the losses follow a loss, so each gets through with 0.5: one block lost, one saved.
+	// A quarter of the blocks are lost singletons (data and parity), the rest delivered, all
+	// back to back: half the transitions out of a loss are losses, so each added packet gets
+	// through with 0.5.
 	var ps []Packet
-	for b := uint32(0); b < 600; b++ {
-		if b == 300 {
+	for b := uint32(0); b < 1200; b++ {
+		if b%4 == 1 {
 			ps = blk(ps, b, "x", "x")
 		} else {
 			ps = blk(ps, b, ".", ".")
 		}
 	}
-	ps = blk(ps, 600, "x", "x")
-	ps = blk(ps, 601, ".", ".")
 	r := &Result{Packets: ps}
 	got := Floor(r, Setting{BK: 20, Max: 20, N: 2}, Chain)
-	if !near(got.Fit.AfterLost, 0.5) || !near(got.BlocksLost, 1) || !near(got.Saved, 1) || !near(got.Unrecovered, 1) {
+	if !near(got.Fit.AfterLost, 0.5) || !near(got.BlocksLost, 150) || !near(got.Saved, 150) || !near(got.Unrecovered, 150) || got.Fallback != 0 {
 		t.Errorf("chain: %+v", got)
 	}
-	if n0 := Floor(r, Setting{BK: 20, Max: 20}, Chain); n0.BlocksLost != 2 || n0.Saved != 0 {
+	if n0 := Floor(r, Setting{BK: 20, Max: 20}, Chain); n0.BlocksLost != 300 || n0.Saved != 0 {
 		t.Errorf("chain N 0: %+v", n0)
+	}
+}
+
+// A state the trace has no transitions out of has no estimate: not zero loss (review of #19).
+// A failed singleton whose data and parity went out 4 ms apart leaves no lost-state transition.
+func TestFloorChainMissingState(t *testing.T) {
+	near := func(a, b float64) bool { return a-b < 1e-12 && b-a < 1e-12 }
+	// Minute 0: 1,000 delivered back-to-back blocks, then the failed singleton.
+	var ps []Packet
+	for b := uint32(0); b < 1000; b++ {
+		ps = blk(ps, b, ".", ".")
+	}
+	ps = blkAt(ps, 1000, "x", "x", 50_000, 4000)
+	ps = blkAt(ps, 1001, ".", ".", 60_000, 0)
+	// Nowhere else: no estimate for the lost state, so the added packet counts as lost.
+	f := Floor(&Result{Packets: ps}, Setting{BK: 20, Max: 20, N: 2}, Chain)
+	if f.Fit.LostN != 0 || f.Fallback != 1 || f.BlocksLost != 1 || f.Saved != 0 {
+		t.Errorf("session without lost-state transitions: %+v", f)
+	}
+	// Minute 1 has lost-state transitions (a quarter of its blocks lost, back to back): minute 0
+	// borrows the session's estimate, 0.5.
+	for b := uint32(2000); b < 3200; b++ {
+		tx := int64(60_000_000 + b)
+		if b%4 == 1 {
+			ps = blkAt(ps, b, "x", "x", tx, 0)
+		} else {
+			ps = blkAt(ps, b, ".", ".", tx, 0)
+		}
+	}
+	f = Floor(&Result{Packets: ps}, Setting{BK: 20, Max: 20, N: 2}, Chain)
+	// 301 failed singletons: minute 1's 300 at 0.5 each, and minute 0's at the session's 0.5.
+	if f.Fallback != 0 || !near(f.Saved, 150.5) || !near(f.BlocksLost, 150.5) {
+		t.Errorf("window without lost-state transitions: %+v", f)
 	}
 }
 
@@ -146,6 +183,43 @@ func TestFloorMinTarget(t *testing.T) {
 		if f.Raised != c.raised || f.AddedBytes != c.added || f.BlocksLost != c.lost || f.Saved != c.saved {
 			t.Errorf("min %d N %d: raised %d added %d lost %v saved %v, want %d %d %v %v", c.min, c.n,
 				f.Raised, f.AddedBytes, f.BlocksLost, f.Saved, c.raised, c.added, c.lost, c.saved)
+		}
+	}
+}
+
+// Under -min, runs of zero-target blocks (one data packet each) are re-formed the encoder's
+// way: up to bk packets, closed by the timeout (review of #19).
+func TestFloorMinReforms(t *testing.T) {
+	singles := func(gap int64, lost map[int]bool) []Packet {
+		var ps []Packet
+		for i := 0; i < 20; i++ {
+			o := "."
+			if lost[i] {
+				o = "x"
+			}
+			ps = blkAt(ps, uint32(i), o, "", int64(i)*gap, 0)
+		}
+		return blkAt(ps, 20, "....................", "..", 20*gap+5000, 0) // what follows: full, at target 2 already
+	}
+	for _, c := range []struct {
+		name          string
+		gap           int64
+		lost          map[int]bool
+		n             int
+		blocks, added int64 // replayed blocks (with the trailing one), parity bytes added
+		failed, saved float64
+	}{
+		{"back to back: one block of 20, 2 parity", 1, nil, 0, 2, 2 * 102, 0, 0},
+		{"same with the floor: full, still 2", 1, nil, 2, 2, 2 * 102, 0, 0},
+		{"1 ms apart: 5 blocks of 4, 1 parity each", 1000, nil, 0, 6, 5 * 102, 0, 0},
+		{"same with floor 2: 2 each", 1000, nil, 2, 6, 10 * 102, 0, 0},
+		{"two lost of 20, 2 parity: recovered", 1, map[int]bool{3: true, 9: true}, 0, 2, 2 * 102, 0, 2},
+		{"three lost of 20, 2 parity: one failed block of 3", 1, map[int]bool{3: true, 9: true, 12: true}, 0, 2, 2 * 102, 1, 2},
+	} {
+		f := Floor(&Result{Packets: singles(c.gap, c.lost)}, Setting{BK: 20, Max: 20, Min: 2, N: c.n}, BothLost)
+		if int64(f.Blocks) != c.blocks || f.AddedBytes != c.added || f.BlocksLost != c.failed || f.Saved != c.saved {
+			t.Errorf("%s: blocks %d added %d failed %v saved %v, want %d %d %v %v", c.name, f.Blocks, f.AddedBytes,
+				f.BlocksLost, f.Saved, c.blocks, c.added, c.failed, c.saved)
 		}
 	}
 }

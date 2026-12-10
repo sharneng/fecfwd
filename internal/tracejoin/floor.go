@@ -33,16 +33,22 @@ func (m Model) String() string { return [...]string{"both-lost", "either-lost", 
 const (
 	chainGap    = 1000       // µs: back to back (one sendmmsg call, or the next)
 	chainWindow = 60_000_000 // µs
-	chainMin    = 1000       // pairs a window needs, else the pair-wide fit is used
+	// Transitions out of a state an estimate needs: a window's, else the session's. With
+	// neither, the chain has no estimate for that state (see FloorResult.Fallback).
+	chainMinState = 100
 )
 
-// ChainFit is P(lost | previous lost) and P(lost | previous delivered).
-type ChainFit struct{ AfterLost, AfterOK float64 }
+// ChainFit is P(lost | previous lost) and P(lost | previous delivered), with the number of
+// transitions out of each state each was measured over.
+type ChainFit struct {
+	AfterLost, AfterOK float64
+	LostN, OKN         int
+}
 
 type chainCount struct{ ll, lN, dl, dN int }
 
 func (c chainCount) fit() ChainFit {
-	f := ChainFit{}
+	f := ChainFit{LostN: c.lN, OKN: c.dN}
 	if c.lN > 0 {
 		f.AfterLost = float64(c.ll) / float64(c.lN)
 	}
@@ -50,6 +56,39 @@ func (c chainCount) fit() ChainFit {
 		f.AfterOK = float64(c.dl) / float64(c.dN)
 	}
 	return f
+}
+
+// chainAt is the fit for a block whose last packet was at t: each state from its window if
+// the window has enough transitions out of it, else from the session; ok is false if a state
+// the replay needs (the start state, and the other one too when more than one packet is
+// added) has enough in neither.
+func chainAt(win map[int64]chainCount, all chainCount, t int64, prevLost bool, add int) (ChainFit, bool) {
+	w, s := win[t-t%chainWindow].fit(), all.fit()
+	f := ChainFit{}
+	okL, okD := true, true
+	switch {
+	case w.LostN >= chainMinState:
+		f.AfterLost = w.AfterLost
+	case s.LostN >= chainMinState:
+		f.AfterLost = s.AfterLost
+	default:
+		okL = false
+	}
+	switch {
+	case w.OKN >= chainMinState:
+		f.AfterOK = w.AfterOK
+	case s.OKN >= chainMinState:
+		f.AfterOK = s.AfterOK
+	default:
+		okD = false
+	}
+	if add > 1 {
+		return f, okL && okD
+	}
+	if prevLost {
+		return f, okL
+	}
+	return f, okD
 }
 
 // fitChain measures the chain per window of r's packets, keyed by window start, and pair-wide.
@@ -119,8 +158,12 @@ func (f ChainFit) pDeliver(add, need int, prevLost bool) float64 {
 }
 
 // Setting is what the replay applies: the sender's block size and most parity per block (from
-// its -f), the adaptive minimum target Min (k:Min:max; 0: as recorded) and the parity floor N.
-type Setting struct{ BK, Max, Min, N int }
+// its -f), the adaptive minimum target Min (k:Min:max; 0: as recorded), the parity floor N, and
+// the sender's -timeout in µs (0: the default, 4 ms), which Min needs to re-form blocks.
+type Setting struct {
+	BK, Max, Min, N int
+	Timeout         int64
+}
 
 // FloorResult is one replay of a joined trace.
 type FloorResult struct {
@@ -135,8 +178,11 @@ type FloorResult struct {
 	DataJudged              int
 	Unrecovered, BlocksLost float64
 	Saved                   float64
-	// Chain: P(lost after lost) and P(lost after delivered) over the whole pair.
-	Fit ChainFit
+	// Chain: P(lost after lost) and P(lost after delivered) over the whole pair; blocks for
+	// which the trace had too few transitions to estimate the chain: their added packets are
+	// taken as lost (the fallback), and the result is a bound for them, not an estimate.
+	Fit      ChainFit
+	Fallback int
 }
 
 // Add sums two replays of the same setting and model (e.g. two sessions of one leg).
@@ -152,6 +198,7 @@ func (f FloorResult) Add(o FloorResult) FloorResult {
 	f.Unrecovered += o.Unrecovered
 	f.BlocksLost += o.BlocksLost
 	f.Saved += o.Saved
+	f.Fallback += o.Fallback
 	return f
 }
 
@@ -176,27 +223,40 @@ func ParseFEC(s string) (bk, mmax int, err error) {
 // Join's own counts.
 //
 // A block's recorded m is ⌈t·k/bk⌉ for the target t the controller had (m > 0 exactly when
-// t > 0). Raising the minimum target to Min gives ⌈max(t, Min)·k/bk⌉ = max(m, ⌈Min·k/bk⌉); the
-// floor then applies to short blocks whose target is above 0. The controller's own reaction
-// to the setting (its target follows measured loss, which the extra parity doesn't change, but
-// also unrecovered loss, which it does) isn't replayed.
+// t > 0). The floor raises short blocks whose target is above 0 to min(N, mmax).
+//
+// A minimum target Min changes the blocks themselves. At target 0 the encoder sends each data
+// packet as a block of its own, with no parity; at a positive target it collects data packets
+// into blocks of up to bk, closed by the timeout. So runs of consecutive zero-target blocks are
+// re-formed the encoder's way (a block opens at its first packet's send time and closes at bk
+// packets or after the timeout) before parity is added. Every block then gets at least
+// ⌈Min·k/bk⌉ parity (⌈max(t, Min)·k/bk⌉ = max(m, ⌈Min·k/bk⌉)), and the floor applies to every
+// short block. The controller's own reaction to the setting (its target follows measured loss,
+// which the extra parity doesn't change, but also unrecovered loss, which it does) isn't
+// replayed. Blocks and failed blocks count the replayed blocks; Saved is the recorded failed
+// blocks minus the replayed ones.
 func Floor(r *Result, s Setting, model Model) FloorResult {
 	bk, mmax, n := s.BK, s.Max, s.N
-	type agg struct {
+	timeout := s.Timeout
+	if timeout <= 0 {
+		timeout = 4000
+	}
+	type blk struct {
 		data, par, got, dataGot int
-		dataBytes, parLen, dlen int // dlen: largest data packet
-		last                    int // index in r.Packets of the block's last packet
+		dataBytes, parLen, dlen int   // dlen: largest data packet
+		first                   int64 // send time of the first packet
+		last                    int   // index in r.Packets of the block's last packet
 		judged                  bool
 	}
-	per := map[uint32]*agg{}
-	var order []uint32
+	per := map[uint32]*blk{}
+	var order []*blk
 	for i := range r.Packets {
 		pk := &r.Packets[i]
 		a := per[pk.Seq]
 		if a == nil {
-			a = &agg{}
+			a = &blk{first: pk.TX}
 			per[pk.Seq] = a
-			order = append(order, pk.Seq)
+			order = append(order, a)
 		}
 		a.last = i
 		if pk.Parity {
@@ -215,24 +275,51 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 			}
 		}
 	}
-	bad := func(o Outcome) bool { return o != Delivered }
 	res := FloorResult{Setting: s, Model: model}
+	recLost := 0
+	var blocks []*blk // judged blocks as the replayed sender would form them
+	var open *blk     // re-formed block being filled from zero-target blocks
+	for _, a := range order {
+		if !a.judged {
+			open = nil // a run of zero-target blocks needs every one of its packets judged
+			continue
+		}
+		res.DataBytes += int64(a.dataBytes)
+		res.ParityBytes += int64(a.par * a.parLen)
+		if a.got < a.data && a.dataGot < a.data {
+			recLost++
+		}
+		if s.Min == 0 || a.par > 0 || a.data != 1 {
+			open = nil
+			blocks = append(blocks, a)
+			continue
+		}
+		// A zero-target block: one data packet.
+		if open != nil && open.data < bk && r.Packets[a.last].TX-open.first < timeout {
+			open.data++
+			open.got += a.got
+			open.dataGot += a.dataGot
+			open.dataBytes += a.dataBytes
+			open.dlen = max(open.dlen, a.dlen)
+			open.last = a.last
+			continue
+		}
+		c := *a
+		open = &c
+		blocks = append(blocks, open)
+	}
+
+	bad := func(o Outcome) bool { return o != Delivered }
 	var win map[int64]chainCount
 	var all chainCount
 	if model == Chain {
 		win, all = fitChain(r)
 		res.Fit = all.fit()
 	}
-	for _, seq := range order {
-		a := per[seq]
-		if !a.judged {
-			continue
-		}
+	for _, a := range blocks {
 		k, m := a.data, a.par
 		res.Blocks++
 		res.DataJudged += a.data
-		res.DataBytes += int64(a.dataBytes)
-		res.ParityBytes += int64(m * a.parLen)
 		if a.parLen == 0 {
 			a.parLen = a.dlen + 2 // a shard is the largest payload and its 2-byte length
 		}
@@ -245,9 +332,8 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 			mt = max(mt, min(n, mmax))
 		}
 		add := mt - m
-		wasLost := a.got < k && a.dataGot < a.data
 		pFail := 0.0 // the replayed block's probability of unrecovered data
-		if wasLost {
+		if a.got < k && a.dataGot < a.data {
 			pFail = 1
 		}
 		if add > 0 {
@@ -255,14 +341,14 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 			res.AddedBytes += int64(add * a.parLen)
 			last := &r.Packets[a.last]
 			prev := bad(last.Outcome)
-			if wasLost {
+			if pFail > 0 {
 				switch model {
 				case Chain:
-					c := win[last.TX-last.TX%chainWindow]
-					if c.lN+c.dN < chainMin {
-						c = all
+					if f, ok := chainAt(win, all, last.TX, prev, add); ok {
+						pFail = 1 - f.pDeliver(add, k-a.got, prev)
+					} else {
+						res.Fallback++ // no estimate: the added packets count as lost
 					}
-					pFail = 1 - c.fit().pDeliver(add, k-a.got, prev)
 				default:
 					lost := prev
 					if a.last+1 < len(r.Packets) {
@@ -282,9 +368,7 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 		}
 		res.BlocksLost += pFail
 		res.Unrecovered += pFail * float64(a.data-a.dataGot)
-		if wasLost {
-			res.Saved += 1 - pFail
-		}
 	}
+	res.Saved = float64(recLost) - res.BlocksLost
 	return res
 }

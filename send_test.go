@@ -1,12 +1,15 @@
 package main
 
 import (
+	"encoding/binary"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/net/ipv4"
 
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
+	"github.com/sharneng/fecfwd/internal/tracejoin"
 )
 
 // The parity floor (issue #16): the table of expected outputs, bk = 20, N = 2, mmax = 20.
@@ -258,3 +261,52 @@ type syscallErr struct{ errno syscall.Errno }
 
 func (e *syscallErr) Error() string { return "write: " + e.errno.Error() }
 func (e *syscallErr) Unwrap() error { return e.errno }
+
+// fectrace floor -min against the real encoder (review of #19): 20 back-to-back data packets
+// sent at target 0 are 20 blocks of one; replayed with a minimum target of 2 they must cost
+// what the encoder sends for the same packets at a constant target of 2: one block of 20.
+func TestFloorMinMatchesEncoder(t *testing.T) {
+	now := time.Unix(1e9, 0)
+	run := func(target, minpar int) [][]byte {
+		a := newAdapt(20, 0, 20, 0.001)
+		a.last.Store(now.UnixNano()) // a report just arrived: target() is cur
+		a.cur.Store(int32(target))
+		p := &pool{}
+		e := newEncoder(20, 20, 7, p, a)
+		e.now = func() time.Time { return now }
+		e.minpar = minpar
+		var out [][]byte
+		emit := func(b []byte) { out = append(out, append([]byte(nil), b...)) }
+		for i := 0; i < 20; i++ {
+			buf := p.get()
+			e.add(buf, 100+i, emit) // sizes differ: parity is the largest shard
+		}
+		e.flush(emit)
+		return out
+	}
+	recorded := run(0, 0)
+	var ps []tracejoin.Packet
+	for i, b := range recorded {
+		if b[0] == tParity {
+			t.Fatalf("target 0 sent parity")
+		}
+		ps = append(ps, tracejoin.Packet{Seq: binary.BigEndian.Uint32(b[1:5]), Idx: b[5], Len: uint16(len(b)), TX: int64(i), Judged: true})
+	}
+	if len(ps) != 20 || ps[0].Seq == ps[1].Seq {
+		t.Fatalf("target 0: %d packets, not one block each", len(ps))
+	}
+	for _, n := range []int{0, 2} {
+		var want int64
+		parity := 0
+		for _, b := range run(2, n) {
+			if b[0] == tParity {
+				want += int64(len(b))
+				parity++
+			}
+		}
+		f := tracejoin.Floor(&tracejoin.Result{Packets: ps}, tracejoin.Setting{BK: 20, Max: 20, Min: 2, N: n}, tracejoin.BothLost)
+		if f.Blocks != 1 || f.AddedBytes != want || parity != 2 {
+			t.Errorf("N %d: replay %d block(s), %d parity bytes; encoder %d parity packets, %d bytes", n, f.Blocks, f.AddedBytes, parity, want)
+		}
+	}
+}
