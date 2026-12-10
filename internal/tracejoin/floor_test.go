@@ -75,7 +75,7 @@ func TestFloorReplay(t *testing.T) {
 				}
 			}
 		}
-		f := Floor(&Result{Packets: ps}, 20, tc.mmax, tc.n, tc.model)
+		f := Floor(&Result{Packets: ps}, Setting{BK: 20, Max: tc.mmax, N: tc.n}, tc.model)
 		if f.BlocksLost != tc.lost || f.Unrecovered != tc.unrec || f.Saved != tc.saved || f.Raised != tc.raised || f.AddedBytes != tc.added {
 			t.Errorf("%s: lost %v unrecovered %v saved %v raised %d added %d, want %v %v %v %d %d", tc.name,
 				f.BlocksLost, f.Unrecovered, f.Saved, f.Raised, f.AddedBytes, tc.lost, tc.unrec, tc.saved, tc.raised, tc.added)
@@ -110,12 +110,43 @@ func TestFloorChain(t *testing.T) {
 	ps = blk(ps, 600, "x", "x")
 	ps = blk(ps, 601, ".", ".")
 	r := &Result{Packets: ps}
-	got := Floor(r, 20, 20, 2, Chain)
+	got := Floor(r, Setting{BK: 20, Max: 20, N: 2}, Chain)
 	if !near(got.Fit.AfterLost, 0.5) || !near(got.BlocksLost, 1) || !near(got.Saved, 1) || !near(got.Unrecovered, 1) {
 		t.Errorf("chain: %+v", got)
 	}
-	if n0 := Floor(r, 20, 20, 0, Chain); n0.BlocksLost != 2 || n0.Saved != 0 {
+	if n0 := Floor(r, Setting{BK: 20, Max: 20}, Chain); n0.BlocksLost != 2 || n0.Saved != 0 {
 		t.Errorf("chain N 0: %+v", n0)
+	}
+}
+
+// A minimum target raises every block to ⌈Min·k/bk⌉, blocks without parity included; the
+// floor then applies to every short block.
+func TestFloorMinTarget(t *testing.T) {
+	full := "...................."
+	// Block 1: a singleton recorded with m 0 (target 0), lost. Block 2: full, m 0, two data lost.
+	// Block 3: full, m 3. Block 4: 11 data, m 1 recorded (lost 2: unrecovered).
+	ps := blk(nil, 1, "x", "")
+	ps = blk(ps, 2, "xx"+full[2:], "")
+	ps = blk(ps, 3, full, "...")
+	ps = blk(ps, 4, "xx"+full[:9], ".")
+	ps = blk(ps, 5, full, "...")
+	r := &Result{Packets: ps}
+	for _, c := range []struct {
+		min, n      int
+		raised      int
+		added       int64 // parity is 120 bytes where recorded, else data (100) + 2
+		lost, saved float64
+	}{
+		{0, 0, 0, 0, 3, 0},
+		{2, 0, 3, 102 + 2*102 + 120, 1, 2},   // 1: +1 (lost after a loss); 2: +2, saved; 4: ⌈22/20⌉ = 2, +1, saved
+		{2, 2, 3, 2*102 + 2*102 + 120, 1, 2}, // 1: +2, both lost after the loss
+		{0, 2, 1, 120, 2, 1},                 // only block 4 has a target: +1
+	} {
+		f := Floor(r, Setting{BK: 20, Max: 20, Min: c.min, N: c.n}, BothLost)
+		if f.Raised != c.raised || f.AddedBytes != c.added || f.BlocksLost != c.lost || f.Saved != c.saved {
+			t.Errorf("min %d N %d: raised %d added %d lost %v saved %v, want %d %d %v %v", c.min, c.n,
+				f.Raised, f.AddedBytes, f.BlocksLost, f.Saved, c.raised, c.added, c.lost, c.saved)
+		}
 	}
 }
 

@@ -118,11 +118,15 @@ func (f ChainFit) pDeliver(add, need int, prevLost bool) float64 {
 	return ok
 }
 
+// Setting is what the replay applies: the sender's block size and most parity per block (from
+// its -f), the adaptive minimum target Min (k:Min:max; 0: as recorded) and the parity floor N.
+type Setting struct{ BK, Max, Min, N int }
+
 // FloorResult is one replay of a joined trace.
 type FloorResult struct {
-	N     int
+	Setting
 	Model Model
-	// Judged blocks; short ones (k < bk, with parity: the floor applies); ones the floor raised.
+	// Judged blocks; short ones the floor applies to (k < bk, target above 0); ones raised.
 	Blocks, Short, Raised int
 	// Inner bytes (as traced, without IP/UDP or obfuscation): data, parity sent, parity added.
 	DataBytes, ParityBytes, AddedBytes int64
@@ -135,9 +139,9 @@ type FloorResult struct {
 	Fit ChainFit
 }
 
-// Add sums two replays of the same N and model (e.g. two sessions of one leg).
+// Add sums two replays of the same setting and model (e.g. two sessions of one leg).
 func (f FloorResult) Add(o FloorResult) FloorResult {
-	f.N, f.Model = o.N, o.Model
+	f.Setting, f.Model = o.Setting, o.Model
 	f.Blocks += o.Blocks
 	f.Short += o.Short
 	f.Raised += o.Raised
@@ -168,12 +172,19 @@ func ParseFEC(s string) (bk, mmax int, err error) {
 	return bk, mmax, nil
 }
 
-// Floor replays r with the parity floor n for a sender of block size bk and at most mmax
-// parity per block. Only blocks Join judged count. n = 0 reproduces Join's own counts.
-func Floor(r *Result, bk, mmax, n int, model Model) FloorResult {
+// Floor replays r with setting s. Only blocks Join judged count. Min 0 and N 0 reproduce
+// Join's own counts.
+//
+// A block's recorded m is ⌈t·k/bk⌉ for the target t the controller had (m > 0 exactly when
+// t > 0). Raising the minimum target to Min gives ⌈max(t, Min)·k/bk⌉ = max(m, ⌈Min·k/bk⌉); the
+// floor then applies to short blocks whose target is above 0. The controller's own reaction
+// to the setting (its target follows measured loss, which the extra parity doesn't change, but
+// also unrecovered loss, which it does) isn't replayed.
+func Floor(r *Result, s Setting, model Model) FloorResult {
+	bk, mmax, n := s.BK, s.Max, s.N
 	type agg struct {
 		data, par, got, dataGot int
-		dataBytes, parLen       int
+		dataBytes, parLen, dlen int // dlen: largest data packet
 		last                    int // index in r.Packets of the block's last packet
 		judged                  bool
 	}
@@ -194,6 +205,7 @@ func Floor(r *Result, bk, mmax, n int, model Model) FloorResult {
 		} else {
 			a.data++
 			a.dataBytes += int(pk.Len)
+			a.dlen = max(a.dlen, int(pk.Len))
 			a.judged = a.judged || pk.Judged
 		}
 		if pk.Outcome == Delivered {
@@ -204,7 +216,7 @@ func Floor(r *Result, bk, mmax, n int, model Model) FloorResult {
 		}
 	}
 	bad := func(o Outcome) bool { return o != Delivered }
-	res := FloorResult{N: n, Model: model}
+	res := FloorResult{Setting: s, Model: model}
 	var win map[int64]chainCount
 	var all chainCount
 	if model == Chain {
@@ -221,11 +233,18 @@ func Floor(r *Result, bk, mmax, n int, model Model) FloorResult {
 		res.DataJudged += a.data
 		res.DataBytes += int64(a.dataBytes)
 		res.ParityBytes += int64(m * a.parLen)
-		add := 0
-		if m > 0 && k < bk { // m > 0: the controller's target is above 0 (short blocks round up)
-			res.Short++
-			add = max(m, min(n, mmax)) - m
+		if a.parLen == 0 {
+			a.parLen = a.dlen + 2 // a shard is the largest payload and its 2-byte length
 		}
+		mt := m
+		if s.Min > 0 {
+			mt = max(m, min((s.Min*k+bk-1)/bk, mmax))
+		}
+		if (m > 0 || s.Min > 0) && k < bk {
+			res.Short++
+			mt = max(mt, min(n, mmax))
+		}
+		add := mt - m
 		wasLost := a.got < k && a.dataGot < a.data
 		pFail := 0.0 // the replayed block's probability of unrecovered data
 		if wasLost {

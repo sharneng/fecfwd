@@ -150,7 +150,7 @@ func TestTraceJoinExactLoss(t *testing.T) {
 	}
 	// The parity-floor replay with no floor (and full blocks, which no floor changes) is the join.
 	for _, n := range []int{0, 3} {
-		f := tracejoin.Floor(r, k, m, n, tracejoin.EitherLost)
+		f := tracejoin.Floor(r, tracejoin.Setting{BK: k, Max: m, N: n}, tracejoin.EitherLost)
 		if f.Unrecovered != float64(r.DataUnrecovered) || f.BlocksLost != float64(r.BlocksLost) || f.Blocks != r.Blocks || f.DataJudged != r.DataJudged || f.Raised != 0 {
 			t.Errorf("floor %d: %+v, join unrecovered %d blocks lost %d of %d", n, f, r.DataUnrecovered, r.BlocksLost, r.Blocks)
 		}
