@@ -136,7 +136,13 @@ type arrival struct {
 	at   int64 // kernel receive time, unix ns
 	wire int   // UDP payload bytes
 	sent int64 // data: send call time, unix ns (0: parity or other)
-	seq  int
+	seq  int   // data: the generator's sequence number (-1: parity or other)
+	// fecfwd wire header: type (tData, tParity; 0: anything else, e.g. a loss report), block,
+	// index, and for parity the block's k and m
+	typ  byte
+	blk  uint32
+	idx  byte
+	k, m byte
 }
 
 func recv() {
@@ -194,6 +200,12 @@ func recv() {
 		}
 		at := stamp(oob[:oobn])
 		a := arrival{at: at, wire: n, seq: -1}
+		if n >= hdrLen && (buf[0] == tData || buf[0] == tParity) {
+			a.typ, a.blk, a.idx = buf[0], binary.BigEndian.Uint32(buf[1:5]), buf[5]
+			if a.typ == tParity {
+				a.k, a.m = buf[6], buf[7]
+			}
+		}
 		if n >= hdrLen+16 && buf[0] == tData { // plain wire format: the payload follows the header
 			a.seq = int(binary.BigEndian.Uint64(buf[hdrLen : hdrLen+8]))
 			a.sent = int64(binary.BigEndian.Uint64(buf[hdrLen+8 : hdrLen+16]))
@@ -261,9 +273,17 @@ func judge(arr []arrival) {
 	}
 	sort.Float64s(delays)
 	pct := func(p float64) float64 { return delays[min(len(delays)-1, int(math.Ceil(p*float64(len(delays))))-1)] }
-	fmt.Printf("arrived: %d wire packets, %d of %d data packets\n", len(arr), len(seen), *fN)
+	want, got, problems := countFEC(arr, *fDirect, *fWireM > 0)
+	fmt.Printf("arrived: %d wire packets; data %d of %d; FEC packets (data and parity) %d of %d\n", len(arr), len(seen), *fN, got, want)
+	for i, p := range problems {
+		if i == 10 {
+			fmt.Printf("  ... %d more\n", len(problems)-i)
+			break
+		}
+		fmt.Println("  " + p)
+	}
 	fmt.Printf("rate: peak 10 ms window %.0f Mbit/s (window %d)", peak/1e6, peakAt)
-	pass := len(seen) == *fN
+	pass := len(seen) == *fN && got == want && len(problems) == 0
 	if *fRate > 0 {
 		fmt.Printf("; cap %.0f Mbit/s, windows over cap+5%%+allowance: %d of %d\n", *fRate/1e6, over, nw)
 		pass = pass && over == 0
@@ -287,6 +307,71 @@ func judge(arr []arrival) {
 		fmt.Println("FAIL")
 		os.Exit(1)
 	}
+}
+
+// countFEC checks that every FEC packet arrived, parity included: each block seen must come to
+// k+m distinct indices, with k and m from its parity packets' headers. A block of which no parity
+// arrived can't be sized, and fails when parity is expected (withParity). Anything else (the
+// server's loss reports) is not counted. direct: the control run, where every packet is a data
+// packet of its own and there is no parity.
+func countFEC(arr []arrival, direct, withParity bool) (want, got int, problems []string) {
+	if direct {
+		ids := map[int]bool{}
+		for _, a := range arr {
+			if a.seq >= 0 {
+				ids[a.seq] = true
+			}
+		}
+		return *fN, len(ids), nil
+	}
+	type block struct {
+		k, m  int // 0: no parity seen
+		have  map[byte]bool
+		mixed bool
+	}
+	blocks := map[uint32]*block{}
+	for _, a := range arr {
+		if a.typ == 0 {
+			continue
+		}
+		b := blocks[a.blk]
+		if b == nil {
+			b = &block{have: map[byte]bool{}}
+			blocks[a.blk] = b
+		}
+		b.have[a.idx] = true
+		if a.typ == tParity {
+			if b.k != 0 && (b.k != int(a.k) || b.m != int(a.m)) {
+				b.mixed = true
+			}
+			b.k, b.m = int(a.k), int(a.m)
+		}
+	}
+	keys := make([]uint32, 0, len(blocks))
+	for k := range blocks {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	for _, id := range keys {
+		b := blocks[id]
+		got += len(b.have)
+		switch {
+		case b.mixed:
+			problems = append(problems, fmt.Sprintf("block %d: parity headers disagree on k and m", id))
+			want += len(b.have)
+		case b.k == 0:
+			want += len(b.have)
+			if withParity {
+				problems = append(problems, fmt.Sprintf("block %d: %d packets, no parity arrived", id, len(b.have)))
+			}
+		default:
+			want += b.k + b.m
+			if len(b.have) != b.k+b.m {
+				problems = append(problems, fmt.Sprintf("block %d: %d of %d packets (k %d m %d)", id, len(b.have), b.k+b.m, b.k, b.m))
+			}
+		}
+	}
+	return want, got, problems
 }
 
 func okIf(b bool) string {

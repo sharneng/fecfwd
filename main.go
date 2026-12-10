@@ -242,7 +242,10 @@ func (w *writer) flush() {
 		if err == nil && k > 0 {
 			if k < w.n-off && w.mmsg {
 				// sendmmsg failed after a prefix and discarded the error: no class. Send the rest.
+				// The error may have been a pending ICMP error, now consumed: its message is still
+				// on the error queue, and no later error will say so. Drain it here.
 				ctr.partial.Add(1)
+				w.s.drain()
 			}
 			off += k
 			continue

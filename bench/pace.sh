@@ -15,6 +15,7 @@
 # Knobs: RATE (bit/s, default 200000000), N (data packets, 40000), BURST (400), GAP (100ms),
 # FLOW_LIMIT (fq flow_limit, 2000), QUANTUM (fq quantum, bytes; default fq's 3028 at MTU 1500;
 # fq's initial_quantum is 10 MTU, 15140: recv's burst allowance is their sum).
+# Exits nonzero if any check failed, after all runs (the -pace off run checks counts only).
 set -e
 apk add -q iproute2 >/dev/null
 F=${F:-/b/fecfwd}; P=${P:-/b/pacecheck-bin}
@@ -27,6 +28,7 @@ ip -n b addr add 10.99.0.2/24 dev vb; ip -n b link set vb up; ip -n b link set l
 QUANTUM=${QUANTUM:-3028}
 tc -n a qdisc replace dev va root fq flow_limit $FLOW_LIMIT quantum $QUANTUM
 tc -n a qdisc show dev va
+RC=0
 ticks() { awk '{print $14+$15}' /proc/$1/stat; }
 
 run() { # $1: label, $2: -pace value (empty: off)
@@ -37,7 +39,7 @@ run() { # $1: label, $2: -pace value (empty: off)
 	GP=$!
 	sleep 0.3
 	C0=$(ticks $FP); T0=$(cut -d' ' -f1 /proc/uptime)
-	ip netns exec b $P recv -l 10.99.0.2:7002 -server 10.99.0.1:7000 -n $N -burst $BURST -rate ${2:-0} -allow $((15140 + QUANTUM)) -idle 1s || true
+	ip netns exec b $P recv -l 10.99.0.2:7002 -server 10.99.0.1:7000 -n $N -burst $BURST -rate ${2:-0} -allow $((15140 + QUANTUM)) -idle 1s || RC=1
 	C1=$(ticks $FP); T1=$(cut -d' ' -f1 /proc/uptime)
 	wait $GP
 	awk -v c=$((C1 - C0)) -v t0=$T0 -v t1=$T1 'BEGIN{printf "fecfwd server CPU: %.1f %% of a core over the run\n", c / (t1 - t0)}'
@@ -51,9 +53,11 @@ kernel() {
 	RP=$!
 	sleep 0.3
 	ip netns exec a $P gen -to 10.99.0.2:7003 -pace $RATE -n $N -burst $((BURST * 3 / 2)) -gap $GAP 2>/dev/null
-	wait $RP || true
+	wait $RP || RC=1
 	tc -n a -s qdisc show dev va | grep -E 'dropped|flows_plimit' | tr -s ' ' | sed 's/^/qdisc: /'
 }
 run off ""
 run on $RATE
 kernel
+[ $RC = 0 ] && echo "== all checks passed" || echo "== some checks FAILED"
+exit $RC
