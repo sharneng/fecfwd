@@ -148,6 +148,13 @@ func TestTraceJoinExactLoss(t *testing.T) {
 	if r.DataUnrecovered != want || r.DataJudged != blocks*k {
 		t.Errorf("unrecovered %d of %d, want %d of %d", r.DataUnrecovered, r.DataJudged, want, blocks*k)
 	}
+	// The parity-floor replay with no floor (and full blocks, which no floor changes) is the join.
+	for _, n := range []int{0, 3} {
+		f := tracejoin.Floor(r, k, m, n, tracejoin.EitherLost)
+		if f.Unrecovered != float64(r.DataUnrecovered) || f.BlocksLost != float64(r.BlocksLost) || f.Blocks != r.Blocks || f.DataJudged != r.DataJudged || f.Raised != 0 {
+			t.Errorf("floor %d: %+v, join unrecovered %d blocks lost %d of %d", n, f, r.DataUnrecovered, r.BlocksLost, r.Blocks)
+		}
+	}
 }
 
 // A receiver that stops mid-file (killed: no close event, file cut mid-record) leaves the packets

@@ -4,10 +4,12 @@
 //	fectrace dump FILE                  one file's header and records, as text
 //	fectrace join [flags] FILE...       pair the two ends of each direction and classify every packet
 //	fectrace stats [flags] FILE...      join, plus a table per time window
+//	fectrace floor [flags] FILE...      join, then replay it with a parity floor for short blocks
 //
 // join and stats take -pair TX=RX (repeatable; set IDs as printed by ls, or unique substrings),
 // -grace (how long the receiver must still have been recording after a packet's expected arrival
-// for its absence to count as lost) and -csv FILE (one row per packet sent).
+// for its absence to count as lost) and -csv FILE (one row per packet sent). floor takes -n, the
+// floors to try (issue #16: m = max(m, min(N, mmax)) for blocks shorter than k that have parity).
 package main
 
 import (
@@ -16,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,7 +32,7 @@ func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(s string) error { *m = append(*m, s); return nil }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats [flags] FILE...")
+	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats|floor [flags] FILE...")
 	os.Exit(2)
 }
 
@@ -44,6 +47,7 @@ func main() {
 	grace := fs.Duration("grace", 2*time.Second, "receiver must have been recording this long after a packet's expected arrival to call it lost")
 	csv := fs.String("csv", "", "write one row per packet sent to this file")
 	window := fs.Duration("window", 10*time.Minute, "stats: window length")
+	floors := fs.String("n", "0,1,2,3", "floor: parity floors to replay, comma-separated")
 	fs.Parse(args)
 	files := fs.Args()
 	if len(files) == 0 {
@@ -56,7 +60,18 @@ func main() {
 	case "dump":
 		err = dump(files)
 	case "join", "stats":
-		err = join(files, pairs, *grace, *csv, cmd == "stats", *window)
+		err = join(files, pairs, *grace, *csv, cmd == "stats", *window, nil)
+	case "floor":
+		var ns []int
+		for _, f := range strings.Split(*floors, ",") {
+			n, e := strconv.Atoi(strings.TrimSpace(f))
+			if e != nil || n < 0 || n > 255 {
+				fmt.Fprintf(os.Stderr, "fectrace: -n %q\n", *floors)
+				os.Exit(2)
+			}
+			ns = append(ns, n)
+		}
+		err = join(files, pairs, *grace, *csv, false, *window, ns)
 	default:
 		usage()
 	}
@@ -152,7 +167,14 @@ func pct(a, b int) string {
 	return fmt.Sprintf("%.3f%%", 100*float64(a)/float64(b))
 }
 
-func join(files []string, explicit []string, grace time.Duration, csvPath string, stats bool, window time.Duration) error {
+func pctf(a float64, b int) string {
+	if b == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.3f%%", 100*a/float64(b))
+}
+
+func join(files []string, explicit []string, grace time.Duration, csvPath string, stats bool, window time.Duration, floors []int) error {
 	sets, err := tracejoin.Load(files)
 	if err != nil {
 		return err
@@ -178,6 +200,9 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 		defer cw.Flush()
 		fmt.Fprintln(cw, "leg,direction,tx_us,seq,idx,parity,len,outcome,rx_us,delay_var_us,fec_judged,unrecovered")
 	}
+	totals := map[string][]tracejoin.FloorResult{}
+	sessions := map[string]int{}
+	var legs []string
 	for _, p := range pairs {
 		r := tracejoin.Join(p, grace.Microseconds())
 		h := p.TX.Header
@@ -238,6 +263,21 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 					pct(w.Count[2], jd), pct(w.DataUnrecov, w.DataJudged), w.MaxRun)
 			}
 		}
+		if floors != nil {
+			fs, err := floor(r, h.FEC, floors)
+			if err != nil {
+				return err
+			}
+			lk := h.Leg + " " + h.Dir
+			if totals[lk] == nil {
+				legs = append(legs, lk)
+				totals[lk] = make([]tracejoin.FloorResult, len(fs))
+			}
+			for i := range fs {
+				totals[lk][i] = totals[lk][i].Add(fs[i])
+			}
+			sessions[lk]++
+		}
 		if cw != nil {
 			ref := int64(0)
 			if len(r.Packets) > 0 {
@@ -257,8 +297,62 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 			}
 		}
 	}
+	for _, lk := range legs {
+		fmt.Printf("\n== %s: parity floor replay, total of %d session(s)\n", lk, sessions[lk])
+		floorHeader()
+		for _, f := range totals[lk] {
+			floorRow(f)
+		}
+	}
 	if len(probs) > 0 {
 		return fmt.Errorf("%d pairing problem(s)", len(probs))
 	}
 	return nil
+}
+
+// floor prints the parity-floor replay of r for each floor in ns, under each model, and returns
+// the rows.
+func floor(r *tracejoin.Result, fec string, ns []int) ([]tracejoin.FloorResult, error) {
+	bk, mmax, err := tracejoin.ParseFEC(fec)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Printf("   parity floor replay, -f %s. Added packets are MODELED, not observed: both-lost and either-lost\n", fec)
+	fmt.Printf("   judge them by their two neighbours; chain continues a loss chain measured per minute over\n")
+	fmt.Printf("   back-to-back recorded packets (expected values).\n")
+	if fit := tracejoin.Floor(r, bk, mmax, 0, tracejoin.Chain).Fit; true {
+		fmt.Printf("   chain fit over the session: P(lost after lost) %.3f, P(lost after delivered) %.4f\n", fit.AfterLost, fit.AfterOK)
+	}
+	floorHeader()
+	var out []tracejoin.FloorResult
+	for _, n := range ns {
+		for _, m := range []tracejoin.Model{tracejoin.BothLost, tracejoin.Chain, tracejoin.EitherLost} {
+			f := tracejoin.Floor(r, bk, mmax, n, m)
+			if n == 0 && (f.Unrecovered != float64(r.DataUnrecovered) || f.BlocksLost != float64(r.BlocksLost)) {
+				return nil, fmt.Errorf("floor replay with N 0 disagrees with the join: %+v", f)
+			}
+			floorRow(f)
+			out = append(out, f)
+			if n == 0 {
+				break // nothing is added: every model agrees
+			}
+		}
+	}
+	return out, nil
+}
+
+func floorHeader() {
+	fmt.Printf("   %3s %-11s %9s %9s %9s %12s %12s %14s %11s %7s\n", "N", "model", "blocks", "short", "raised",
+		"parity/data", "added/data", "unrecovered", "failed blk", "saved")
+}
+
+func floorRow(f tracejoin.FloorResult) {
+	share := func(a int64) string {
+		if f.DataBytes == 0 {
+			return "-"
+		}
+		return fmt.Sprintf("%.3f%%", 100*float64(a)/float64(f.DataBytes))
+	}
+	fmt.Printf("   %3d %-11s %9d %9d %9d %12s %12s %7.0f %6s %11.0f %7.0f\n", f.N, f.Model, f.Blocks, f.Short, f.Raised,
+		share(f.ParityBytes), share(f.AddedBytes), f.Unrecovered, pctf(f.Unrecovered, f.DataJudged), f.BlocksLost, f.Saved)
 }

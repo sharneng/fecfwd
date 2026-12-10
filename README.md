@@ -97,9 +97,12 @@ fectrace dump FILE                           # one file as text
 fectrace join trace/*.bin                    # pair each direction's TX and RX and classify every packet
 fectrace stats -window 10m trace/*.bin       # join, plus a table per window
 fectrace join -csv packets.csv trace/*.bin   # one row per packet sent, for simulation
+fectrace floor -n 0,2,3 trace/*.bin          # join, then replay it with a parity floor for short blocks
 ```
 
 `join` pairs a TX stream with the RX stream of the same leg and direction automatically, and only when exactly one candidate has ≥ 99 % of its received IDs among the packets sent; otherwise it reports the ambiguity, and `-pair TX=RX` (set IDs from `ls`, or unique substrings) names the pair, still verified. Each packet sent is `delivered`, `late` (after the decoder gave up on its block), `lost`, `send-failed` (the send call failed: not line loss) or `unknown` (the receiver wasn't recording when it would have arrived, plus `-grace`, default 2 s; e.g. a killed or truncated trace). Line loss is lost / (delivered + late + lost); the FEC figure counts data packets whose block got fewer than k packets, over blocks whose every packet has a TX record (k and m from the block's close record) and none unknown. Clocks needn't agree: the delay floor and drift are fitted from the data, and delay variation is relative to them.
+
+`floor` replays each joined direction as if the sender had used `-minpar N`: every judged block shorter than k that has parity gets `max(m, min(N, mmax))` parity packets (k and mmax from the header's `-f`), and the blocks are judged again. Recorded packets keep their recorded outcomes. The added packets were never sent, so their outcome is **modeled**, three ways: `both-lost` (lost only if the block's last packet and the next packet sent were both lost), `either-lost` (lost if either was), and `chain` (a two-state chain continuing from the block's last packet, P(lost after lost) and P(lost after delivered) measured per minute over recorded packets sent within 1 ms of each other; expected values). Per floor and model it reports the parity bytes added as a share of data bytes, unrecovered data packets, failed blocks, and blocks saved, per session and totalled per leg. N = 0 must reproduce `join`'s figures, and does. It can't see loss that the extra parity would itself cause.
 
 ## Known limits
 
