@@ -38,7 +38,11 @@ func paceSetup() {
 	if *fPaceBurst < bufSize+obfsOvh+pace.IPUDP || *fPaceMax < *fPaceBurst {
 		log.Fatalf("-pace-burst %d, -pace-max %d: want %d <= burst <= max", *fPaceBurst, *fPaceMax, bufSize+obfsOvh+pace.IPUDP)
 	}
-	paceCfg = &pace.Config{Rate: bps / 8, Burst: float64(*fPaceBurst), MaxAge: int64(*fPaceDelay), MaxBytes: *fPaceMax}
+	c := pace.Config{Rate: bps / 8, Burst: float64(*fPaceBurst), MaxAge: int64(*fPaceDelay), MaxBytes: *fPaceMax}
+	if err := c.Check(); err != nil {
+		log.Fatalf("-pace: %v", err)
+	}
+	paceCfg = &c
 	log.Printf("pace: ceiling %.0f Mbit/s (IPv4 packets, -k overhead counted at its largest), burst %d bytes, queue bounds %v and %d bytes",
 		bps/1e6, *fPaceBurst, *fPaceDelay, *fPaceMax)
 }

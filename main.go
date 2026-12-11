@@ -18,7 +18,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -35,6 +34,7 @@ import (
 
 	"golang.org/x/net/ipv4"
 
+	"github.com/sharneng/fecfwd/internal/pace"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
@@ -782,25 +782,7 @@ func errClassName(c byte) string {
 }
 
 // parseRate reads a rate in bit/s with an optional k, M or G suffix (powers of 1000).
-func parseRate(s string) (bitsPerSec float64, err error) {
-	mul := 1.0
-	switch {
-	case strings.HasSuffix(s, "k"), strings.HasSuffix(s, "K"):
-		mul = 1e3
-	case strings.HasSuffix(s, "M"):
-		mul = 1e6
-	case strings.HasSuffix(s, "G"):
-		mul = 1e9
-	}
-	if mul != 1 {
-		s = s[:len(s)-1]
-	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v <= 0 || math.IsInf(v, 0) {
-		return 0, fmt.Errorf("want a positive rate in bit/s, e.g. 500M")
-	}
-	return v * mul, nil
-}
+func parseRate(s string) (bitsPerSec float64, err error) { return pace.ParseRate(s) }
 
 var memSamples = []metrics.Sample{
 	{Name: "/gc/heap/live:bytes"},

@@ -13,7 +13,12 @@
 // timer or socket can't send sooner, and nothing here drops a packet.
 package pace
 
-import "math"
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
 
 // Config is a pacer's setting. Rate is bytes/s; times are ns.
 type Config struct {
@@ -21,6 +26,43 @@ type Config struct {
 	Burst    float64 // token credit, bytes (> 0)
 	MaxAge   int64   // queue-age bound: older packets escape (> 0)
 	MaxBytes int     // queue-size bound: beyond it packets escape (> 0)
+}
+
+// Check reports a setting the pacer can't work with.
+func (c Config) Check() error {
+	switch {
+	case !(c.Rate > 0) || math.IsInf(c.Rate, 0):
+		return fmt.Errorf("rate %v: want a positive, finite rate", c.Rate)
+	case !(c.Burst > 0) || math.IsInf(c.Burst, 0):
+		return fmt.Errorf("burst %v: want a positive number of bytes", c.Burst)
+	case c.MaxAge <= 0:
+		return fmt.Errorf("delay %v ns: want a positive duration", c.MaxAge)
+	case float64(c.MaxBytes) < c.Burst:
+		return fmt.Errorf("queue size %d: want at least the burst credit (%v)", c.MaxBytes, c.Burst)
+	}
+	return nil
+}
+
+// ParseRate reads a rate in bit/s: a number with an optional k (or K), M or G suffix, powers of
+// 1000, e.g. 500M. It must be positive and finite.
+func ParseRate(s string) (bitsPerSec float64, err error) {
+	mul := 1.0
+	switch {
+	case strings.HasSuffix(s, "k"), strings.HasSuffix(s, "K"):
+		mul = 1e3
+	case strings.HasSuffix(s, "M"):
+		mul = 1e6
+	case strings.HasSuffix(s, "G"):
+		mul = 1e9
+	}
+	if mul != 1 {
+		s = s[:len(s)-1]
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || !(v > 0) || math.IsInf(v*mul, 0) {
+		return 0, fmt.Errorf("want a positive rate in bit/s, e.g. 500M")
+	}
+	return v * mul, nil
 }
 
 // IPUDP is the IPv4 and UDP header bytes a packet takes on the wire, beyond its UDP payload.
