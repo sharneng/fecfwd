@@ -731,7 +731,7 @@ func stats(dec func() (dcount, int)) {
 			s += fmt.Sprintf(" testdrop %d", testDrops.Load())
 		}
 		s += sendLine()
-		s += smoothLine()
+		s += paceLine()
 		if adaptive {
 			// since the last line, per data packet sent: average m, share at min and at max
 			pk, ms, mn, mx := actr.pkts.Load(), actr.msum.Load(), actr.atMin.Load(), actr.atMax.Load()
@@ -878,7 +878,7 @@ func main() {
 		log.Fatalf("-maxpkt %d: want 1..%d", *fMaxPkt, 65507-hdrLen-2-obfsOvh)
 	}
 	setMaxPayload(*fMaxPkt)
-	smoothSetup()
+	paceSetup()
 	if *fMinPar < -1 || *fMinPar > maxShards {
 		log.Fatalf("-minpar %d: want 0..%d, or -1 for the default", *fMinPar, maxShards)
 	}

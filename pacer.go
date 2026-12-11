@@ -11,39 +11,36 @@ import (
 	"github.com/sharneng/fecfwd/internal/pace"
 )
 
-// -pace (issue #24): space the FEC packets an encode loop sends, so a clump of input leaves at
-// a rate tied to the recent input rate instead of all at once. Not a rate cap: see package pace.
+// -pace (issue #24): space the FEC packets an encode loop sends at a rate ceiling, so a clump
+// (a stalled vCPU's backlog, a read batch, a block's parity) leaves spread out instead of at
+// line rate. See package pace.
 var (
-	fPace      = flag.Duration("pace", 0, "pace the FEC sends: spread bursts, with this queue-age target, e.g. 20ms (0: off; not a rate cap)")
-	fPaceFloor = flag.String("pace-floor", "100M", "with -pace: lowest budget rate, bit/s (after idle, at start)")
-	fPaceX     = flag.Float64("pace-x", 2, "with -pace: budget rate as a multiple of the recent input rate (>= 1)")
-	fPaceBurst = flag.Int("pace-burst", 64<<10, "with -pace: burst credit, bytes")
-	fPaceMax   = flag.Int("pace-max", 8<<20, "with -pace: queue-size target, bytes (beyond it packets leave at once)")
+	fPace      = flag.String("pace", "", "pace the FEC sends at this rate ceiling, bit/s, e.g. 500M: the shaper's rate plus room for parity (empty: off)")
+	fPaceDelay = flag.Duration("pace-delay", 100*time.Millisecond, "with -pace: queue-age bound; a packet that has waited this long is sent at once, above the ceiling")
+	fPaceBurst = flag.Int("pace-burst", 16<<10, "with -pace: burst credit, bytes")
+	fPaceMax   = flag.Int("pace-max", 8<<20, "with -pace: queue-size bound, bytes (beyond it packets are sent at once)")
 )
 
-var smoothCfg *pace.Config // nil: off
+var paceCfg *pace.Config // nil: off
 
-// smoothSetup checks the -pace flags.
-func smoothSetup() {
-	if *fPace == 0 {
+// paceSetup checks the -pace flags.
+func paceSetup() {
+	if *fPace == "" {
 		return
 	}
-	if *fPace < 0 {
-		log.Fatalf("-pace %v: want a positive duration, or 0 for off", *fPace)
+	bps, err := parseRate(*fPace)
+	if err != nil || bps < 1e6 {
+		log.Fatalf("-pace %s: want a rate of at least 1M bit/s (%v)", *fPace, err)
 	}
-	bps, err := parseRate(*fPaceFloor)
-	if err != nil {
-		log.Fatalf("-pace-floor %s: %v", *fPaceFloor, err)
+	if *fPaceDelay <= 0 {
+		log.Fatalf("-pace-delay %v: want a positive duration", *fPaceDelay)
 	}
-	if *fPaceX < 1 {
-		log.Fatalf("-pace-x %v: want >= 1 (below the input rate the queue would grow without bound)", *fPaceX)
+	if *fPaceBurst < bufSize+obfsOvh+pace.IPUDP || *fPaceMax < *fPaceBurst {
+		log.Fatalf("-pace-burst %d, -pace-max %d: want %d <= burst <= max", *fPaceBurst, *fPaceMax, bufSize+obfsOvh+pace.IPUDP)
 	}
-	if *fPaceBurst < bufSize || *fPaceMax < *fPaceBurst {
-		log.Fatalf("-pace-burst %d, -pace-max %d: want %d <= burst <= max", *fPaceBurst, *fPaceMax, bufSize)
-	}
-	smoothCfg = &pace.Config{MaxAge: int64(*fPace), MaxBytes: *fPaceMax, Floor: bps / 8, X: *fPaceX, Burst: float64(*fPaceBurst)}
-	log.Printf("pace: queue-age target %v, size target %d bytes, budget max(%.0f Mbit/s, %.1f x input), burst %d bytes",
-		*fPace, *fPaceMax, bps/1e6, *fPaceX, *fPaceBurst)
+	paceCfg = &pace.Config{Rate: bps / 8, Burst: float64(*fPaceBurst), MaxAge: int64(*fPaceDelay), MaxBytes: *fPaceMax}
+	log.Printf("pace: ceiling %.0f Mbit/s (IPv4 packets, -k overhead counted at its largest), burst %d bytes, queue bounds %v and %d bytes",
+		bps/1e6, *fPaceBurst, *fPaceDelay, *fPaceMax)
 }
 
 // Pacer counters, all encode loops (shown in the stats line with -pace).
@@ -60,7 +57,7 @@ var sctr struct {
 func sendWaited(ns int64) {
 	sctr.out.Add(1)
 	sctr.waitNS.Add(uint64(max(ns, 0)))
-	if smoothCfg != nil && ns > smoothCfg.MaxAge {
+	if paceCfg != nil && ns > paceCfg.MaxAge {
 		sctr.late.Add(1)
 	}
 	for m := sctr.maxWaitNS.Load(); ns > m && !sctr.maxWaitNS.CompareAndSwap(m, ns); m = sctr.maxWaitNS.Load() {
@@ -84,6 +81,7 @@ type sender struct {
 	p         *pool
 	pc        *pace.Pacer // nil: no queue
 	now       func() int64
+	wrapOvh   int // -k: obfsOvh, else 0
 	q         []qpkt
 	qh        int
 	enq, sent uint64
@@ -92,8 +90,11 @@ type sender struct {
 
 func newSender(w *writer, p *pool) *sender {
 	s := &sender{w: w, p: p, now: monoNow}
-	if smoothCfg != nil {
-		s.pc = pace.New(*smoothCfg)
+	if w.ob != nil {
+		s.wrapOvh = obfsOvh
+	}
+	if paceCfg != nil {
+		s.pc = pace.New(*paceCfg)
 		w.enq, w.clock, w.waited = make([]int64, len(w.msgs)), s.clock, sendWaited
 	}
 	return s
@@ -101,8 +102,9 @@ func newSender(w *writer, p *pool) *sender {
 
 func (s *sender) clock() int64 { return s.now() }
 
-// push queues b (a pool buffer, or a slice of one) to be sent to to. The pacer is charged len(b),
-// the inner length (what a TX trace records as Len; fectrace pace charges the same).
+// push queues b (a pool buffer, or a slice of one) to be sent to to. The pacer is charged
+// pace.Charge: the inner length (a TX trace's Len) plus -k's largest overhead and IPv4/UDP
+// headers; fectrace pace charges the same from a trace.
 func (s *sender) push(b []byte, to net.Addr) {
 	if s.pc == nil {
 		s.w.add(b, to)
@@ -111,7 +113,7 @@ func (s *sender) push(b []byte, to net.Addr) {
 	now := s.now()
 	s.enq++
 	s.p.mark = s.enq // buffers put from now on may be pointed at by this packet
-	s.pc.Push(len(b), now)
+	s.pc.Push(pace.Charge(len(b), s.wrapOvh), now)
 	s.q = append(s.q, qpkt{b, to, now})
 }
 
@@ -165,19 +167,19 @@ func (s *sender) next() (time.Time, bool) {
 	return monoStart.Add(time.Duration(at)), true
 }
 
-// smoothLine is the stats line's pacer part, since the previous line. Waits are to the send call.
-var smooth0 [7]uint64
+// paceLine is the stats line's pacer part, since the previous line. Waits are to the send call.
+var pace0 [7]uint64
 
-func smoothLine() string {
-	if smoothCfg == nil {
+func paceLine() string {
+	if paceCfg == nil {
 		return ""
 	}
 	v := [7]uint64{sctr.out.Load(), sctr.waitNS.Load(), sctr.late.Load(), sctr.escapes.Load(), sctr.ageEsc.Load(), sctr.excessPkts.Load(), sctr.excessBytes.Load()}
 	d := [7]uint64{}
 	for i := range v {
-		d[i] = v[i] - smooth0[i]
+		d[i] = v[i] - pace0[i]
 	}
-	smooth0 = v
+	pace0 = v
 	avg := 0.0
 	if d[0] > 0 {
 		avg = float64(d[1]) / float64(d[0]) / 1e6

@@ -16,7 +16,7 @@ import (
 // The recorded send times stand in for when the encoder emitted the packets (fecfwd without
 // -pace sends what a read batch produced right away). pace.Replay wakes at each recorded send
 // call and when the pacer next has something due, like the encode loop, and charges each packet
-// its inner length (the trace's Len), as the live sender does. The rates reported are of wire
+// pace.Charge of the trace's Len, as the live sender does. The rates reported are of wire
 // bytes: the UDP payload (with -k, its salt, padding and length byte) + 28 (IPv4 + UDP).
 func paceReplay(files []string, c pace.Config, limit float64) error {
 	for _, path := range files {
@@ -33,7 +33,11 @@ func paceReplay(files []string, c pace.Config, limit float64) error {
 		for _, r := range f.Records {
 			if r.Kind == tf.KTxData || r.Kind == tf.KTxParity {
 				at = append(at, int64(r.Time)*1000)
-				charge = append(charge, int(r.Len))
+				ovh := 0
+				if f.Header.Obfs {
+					ovh = tf.WrapMaxOvh
+				}
+				charge = append(charge, pace.Charge(int(r.Len), ovh))
 				wire = append(wire, f.Header.WireLen(&r)+28)
 				inBytes += int64(f.Header.WireLen(&r) + 28)
 			}

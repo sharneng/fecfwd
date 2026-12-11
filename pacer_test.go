@@ -42,8 +42,8 @@ func TestPoolReleaseTo(t *testing.T) {
 // Through the encoder and a pacing sender: every packet leaves, in order and intact, though the
 // pool's buffers are reused while others wait in the queue.
 func TestSenderPacedIntact(t *testing.T) {
-	defer func(c *pace.Config) { smoothCfg = c }(smoothCfg)
-	smoothCfg = &pace.Config{MaxAge: 5e6, MaxBytes: 8 << 20, Floor: 1e6 / 8, X: 1, Burst: 4 * float64(bufSize)}
+	defer func(c *pace.Config) { paceCfg = c }(paceCfg)
+	paceCfg = &pace.Config{Rate: 1e6 / 8, Burst: 4 * float64(bufSize), MaxAge: 5e6, MaxBytes: 8 << 20}
 
 	var got [][]byte
 	f := &fakeSend{}
@@ -101,8 +101,8 @@ func TestSenderPacedIntact(t *testing.T) {
 
 // Without -pace the sender is the writer: pushed packets go out on send, buffers freed.
 func TestSenderOff(t *testing.T) {
-	defer func(c *pace.Config) { smoothCfg = c }(smoothCfg)
-	smoothCfg = nil
+	defer func(c *pace.Config) { paceCfg = c }(paceCfg)
+	paceCfg = nil
 	var got [][]byte
 	p := &pool{}
 	w := newWriter(sock{}, nil)
@@ -167,8 +167,8 @@ func resetSctr() {
 // taking 30 ms, packets in the third call of a release waited 60 ms, and that shows. The rest of
 // a partial batch is measured at the call that sends it, not at the start of its flush.
 func TestSenderWaitAtSendCall(t *testing.T) {
-	defer func(c *pace.Config) { smoothCfg = c }(smoothCfg)
-	smoothCfg = &pace.Config{MaxAge: 20e6, MaxBytes: 8 << 20, Floor: 1e9, X: 1, Burst: 1 << 20}
+	defer func(c *pace.Config) { paceCfg = c }(paceCfg)
+	paceCfg = &pace.Config{Rate: 1e9, Burst: 1 << 20, MaxAge: 20e6, MaxBytes: 8 << 20}
 	defer resetSctr()
 	for _, partial := range []bool{false, true} {
 		resetSctr()
@@ -210,12 +210,20 @@ func TestSenderWaitAtSendCall(t *testing.T) {
 }
 
 // fectrace pace makes the live sender's decisions (review of #28): fed what a TX trace records
-// of the live run (times, Len), pace.Replay releases every packet when the live sender did, and
-// the trace's wire length matches the wire, here with -k (obfs) and mixed sizes.
+// of the live run (times, Len, charged as fectrace does), pace.Replay releases every packet when
+// the live sender did, and the trace's wire length matches the wire, here with -k (obfs) and
+// mixed sizes. The charge covers the largest -k overhead, so it is never below the wire's.
+func TestWrapMaxOvh(t *testing.T) {
+	if tf.WrapMaxOvh != obfsOvh {
+		t.Fatalf("tracefmt.WrapMaxOvh %d, obfsOvh %d", tf.WrapMaxOvh, obfsOvh)
+	}
+}
+
+// TestReplayMatchesLive: see above.
 func TestReplayMatchesLive(t *testing.T) {
-	defer func(c *pace.Config) { smoothCfg = c }(smoothCfg)
-	cfg := pace.Config{MaxAge: 8e6, MaxBytes: 300 << 10, Floor: 20e6 / 8, X: 2, Burst: 16 << 10}
-	smoothCfg = &cfg
+	defer func(c *pace.Config) { paceCfg = c }(paceCfg)
+	cfg := pace.Config{Rate: 20e6 / 8, Burst: 16 << 10, MaxAge: 8e6, MaxBytes: 300 << 10}
+	paceCfg = &cfg
 	defer func(o *obfs) { ob = o }(ob)
 	ob = newObfs("test key")
 	defer resetSctr()
@@ -281,7 +289,10 @@ func TestReplayMatchesLive(t *testing.T) {
 		buf[0] = tData
 		m.set(buf, cs.wire[j])
 		r := tf.Record{Len: m.inner, Pad: m.pad}
-		charge[j] = int(r.Len)
+		charge[j] = pace.Charge(int(r.Len), tf.WrapMaxOvh)
+		if charge[j] < cs.wire[j]+pace.IPUDP {
+			t.Fatalf("packet %d: charged %d, below its %d wire bytes", j, charge[j], cs.wire[j]+pace.IPUDP)
+		}
 		if h.WireLen(&r) != cs.wire[j] {
 			t.Fatalf("packet %d: trace wire length %d, sent %d", j, h.WireLen(&r), cs.wire[j])
 		}

@@ -53,12 +53,11 @@ func main() {
 	floors := fs.String("n", "0,1,2,3", "floor: parity floors to replay, comma-separated")
 	timeout := fs.Duration("timeout", 4*time.Millisecond, "floor: the sender's -timeout, for re-forming blocks under -min")
 	mins := fs.String("min", "0", "floor: adaptive minimum targets to replay with each floor, comma-separated (0: as recorded)")
-	paceAge := fs.Duration("pace", 20*time.Millisecond, "pace: queue-age target")
-	paceFloor := fs.Float64("pace-floor", 100e6, "pace: lowest budget rate, bit/s")
-	paceX := fs.Float64("pace-x", 2, "pace: budget as a multiple of the input rate")
-	paceBurst := fs.Int("pace-burst", 64<<10, "pace: burst credit, bytes")
-	paceMax := fs.Int("pace-max", 8<<20, "pace: queue-size target, bytes")
-	limit := fs.Float64("limit", 300e6, "pace: count 10 ms bins above this rate, bit/s (the shaper's)")
+	paceRate := fs.Float64("pace", 500e6, "pace: rate ceiling, bit/s")
+	paceDelay := fs.Duration("pace-delay", 100*time.Millisecond, "pace: queue-age bound")
+	paceBurst := fs.Int("pace-burst", 16<<10, "pace: burst credit, bytes")
+	paceMax := fs.Int("pace-max", 8<<20, "pace: queue-size bound, bytes")
+	limit := fs.Float64("limit", 0, "pace: count 10 ms bins above this rate, bit/s (0: the ceiling)")
 	fs.Parse(args)
 	files := fs.Args()
 	if len(files) == 0 {
@@ -87,7 +86,10 @@ func main() {
 		}
 		err = join(files, pairs, *grace, *csv, false, *window, &replay{mins: list("min", *mins), ns: list("n", *floors), timeout: timeout.Microseconds()})
 	case "pace":
-		err = paceReplay(files, pace.Config{MaxAge: int64(*paceAge), MaxBytes: *paceMax, Floor: *paceFloor / 8, X: *paceX, Burst: float64(*paceBurst)}, *limit)
+		if *limit == 0 {
+			*limit = *paceRate
+		}
+		err = paceReplay(files, pace.Config{Rate: *paceRate / 8, Burst: float64(*paceBurst), MaxAge: int64(*paceDelay), MaxBytes: *paceMax}, *limit)
 	default:
 		usage()
 	}
