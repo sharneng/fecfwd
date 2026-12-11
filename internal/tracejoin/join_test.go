@@ -193,3 +193,35 @@ func TestJoinRestartBehind(t *testing.T) {
 	}
 	consistent(t, r)
 }
+
+// The only recorded receipt of a data packet is a duplicate (the original fell outside the RX
+// trace), arriving after the repair deadline. Its data was already delivered, so it isn't
+// unrecovered, counts once, and doesn't rebuild the truly missing data packet beside it.
+func TestJoinDuplicateOnlyLateData(t *testing.T) {
+	blocks := append([]tblock{{seq: 1, k: 20, m: 2}}, singles(2, 200)...)
+	r := joinOf(t, blocks, map[[2]uint32]tpkt{
+		{1, 3}: {lag: 100, code: tf.RxDup}, {1, 4}: {lost: true}, {1, 20}: {lost: true}, {1, 21}: {lost: true},
+	})
+	dup, lost := pkt(r, 1, 3), pkt(r, 1, 4)
+	if dup.Outcome != Late || dup.Unrecovered || !lost.Unrecovered {
+		t.Errorf("duplicate %v (unrecovered %v), missing peer unrecovered %v", dup.Outcome, dup.Unrecovered, lost.Unrecovered)
+	}
+	if r.DataUnrecovered != 1 || r.BlocksLost != 1 || r.LateData != 1 || r.Dups != 0 {
+		t.Errorf("unrecovered %d in %d blocks, late data %d, dups %d; want 1, 1, 1, 0", r.DataUnrecovered, r.BlocksLost, r.LateData, r.Dups)
+	}
+	consistent(t, r)
+}
+
+// Late parity can't supply the kth timely shard: two data lost, one parity in time, the other
+// late, so 19 of 22 arrived in time and both data packets stay unrecovered.
+func TestJoinLateParityDoesNotRepair(t *testing.T) {
+	blocks := append([]tblock{{seq: 1, k: 20, m: 2}}, singles(2, 200)...)
+	r := joinOf(t, blocks, map[[2]uint32]tpkt{{1, 4}: {lost: true}, {1, 5}: {lost: true}, {1, 21}: {lag: 100}})
+	if p := pkt(r, 1, 21); p.Outcome != Late {
+		t.Errorf("late parity: %v", p.Outcome)
+	}
+	if r.DataUnrecovered != 2 || r.LateData != 0 {
+		t.Errorf("unrecovered %d, late data %d; want 2, 0", r.DataUnrecovered, r.LateData)
+	}
+	consistent(t, r)
+}
