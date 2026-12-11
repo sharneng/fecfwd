@@ -269,10 +269,10 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 			a.judged = a.judged || pk.Judged
 		}
 		if pk.Outcome == Delivered {
-			a.got++
-			if !pk.Parity {
-				a.dataGot++
-			}
+			a.got++ // in time: counts toward repair
+		}
+		if pk.DataDelivered() {
+			a.dataGot++ // forwarded, in time or late
 		}
 	}
 	res := FloorResult{Setting: s, Model: model}

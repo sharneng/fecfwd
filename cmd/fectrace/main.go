@@ -226,8 +226,8 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 		fmt.Printf("\n== %s %s: tx %s\n   rx %s\n   paired %s, %.2f%% of RX IDs verified\n", h.Leg, h.Dir, p.TX.ID, p.RX.ID, how, 100*p.Coverage)
 		sent := len(r.Packets)
 		judged := r.Count[tracejoin.Delivered] + r.Count[tracejoin.Late] + r.Count[tracejoin.Lost]
-		fmt.Printf("   packets sent %d: delivered %d, late %d, lost %d, send-failed %d, unknown %d\n",
-			sent, r.Count[0], r.Count[1], r.Count[2], r.Count[3], r.Count[4])
+		fmt.Printf("   packets sent %d: delivered %d, late %d (data forwarded %d), lost %d, send-failed %d, unknown %d\n",
+			sent, r.Count[0], r.Count[1], r.LateData, r.Count[2], r.Count[3], r.Count[4])
 		fmt.Printf("   line loss %s of %d judged (data %s); dups %d, rx unmatched %d, rx bad %d\n",
 			pct(r.Count[tracejoin.Lost], judged), judged,
 			pct(r.Data[tracejoin.Lost], r.Data[0]+r.Data[1]+r.Data[2]), r.Dups, r.Unmatch, r.Bad)
