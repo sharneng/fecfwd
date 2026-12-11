@@ -1,0 +1,249 @@
+package pace
+
+import (
+	"math"
+	"testing"
+)
+
+const (
+	ms  = int64(1e6)
+	pkt = 1400
+)
+
+type sent struct {
+	at   int64
+	size int
+	wait int64
+}
+
+// sim runs a pacer the way the encode loop does: it wakes at each arrival and at Next, and
+// releases what is due. arrivals are packet times, ns, sorted; stalls make wakes between
+// [from, to) happen at to instead (a descheduled process).
+func sim(p *Pacer, arrivals []int64, stalls [][2]int64) []sent {
+	var out []sent
+	var queued []int64
+	i := 0
+	now := int64(0)
+	for i < len(arrivals) || p.Len() > 0 {
+		next := int64(math.MaxInt64)
+		if i < len(arrivals) {
+			next = arrivals[i]
+		}
+		if at, ok := p.Next(now); ok && at < next {
+			next = max(at, now)
+		}
+		for _, s := range stalls {
+			if next >= s[0] && next < s[1] {
+				next = s[1]
+			}
+		}
+		now = next
+		for i < len(arrivals) && arrivals[i] <= now {
+			p.Push(pkt, now) // the loop reads it now, even if it arrived during a stall
+			queued = append(queued, now)
+			i++
+		}
+		k := p.Release(now)
+		for j := 0; j < k; j++ {
+			out = append(out, sent{now, pkt, now - queued[j]})
+		}
+		queued = queued[k:]
+	}
+	return out
+}
+
+// steady returns n packets at rate bytes/s from t0.
+func steady(t0 int64, rate float64, n int) []int64 {
+	var a []int64
+	for j := 0; j < n; j++ {
+		a = append(a, t0+int64(float64(j)*pkt/rate*1e9))
+	}
+	return a
+}
+
+// clump returns n packets within d from t0.
+func clump(t0, d int64, n int) []int64 {
+	var a []int64
+	for j := 0; j < n; j++ {
+		a = append(a, t0+d*int64(j)/int64(n))
+	}
+	return a
+}
+
+func merge(a, b []int64) []int64 {
+	out := make([]int64, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) || j < len(b) {
+		if j == len(b) || i < len(a) && a[i] <= b[j] {
+			out = append(out, a[i])
+			i++
+		} else {
+			out = append(out, b[j])
+			j++
+		}
+	}
+	return out
+}
+
+// maxWindow is the most bytes sent in any window of w ns (sliding, not binned).
+func maxWindow(s []sent, w int64) int {
+	best, sum, lo := 0, 0, 0
+	for hi := range s {
+		sum += s[hi].size
+		for s[hi].at-s[lo].at >= w {
+			sum -= s[lo].size
+			lo++
+		}
+		best = max(best, sum)
+	}
+	return best
+}
+
+func cfg() Config {
+	return Config{Rate: 500e6 / 8, Burst: 16 << 10, MaxAge: 100 * ms, MaxBytes: 8 << 20}
+}
+
+func mbps(bytes int, w int64) float64 { return float64(bytes) * 8 / (float64(w) / 1e9) / 1e6 }
+
+// A steady input below the ceiling passes at once: no queue to speak of, no escape.
+func TestSteadyBelowCeiling(t *testing.T) {
+	p := New(cfg())
+	out := sim(p, steady(0, 300e6/8, 20000), nil)
+	if len(out) != 20000 || p.S.Escapes != 0 || p.S.MaxAge > ms/10 {
+		t.Fatalf("sent %d, escapes %d, max wait %.3f ms", len(out), p.S.Escapes, float64(p.S.MaxAge)/1e6)
+	}
+}
+
+// Normal mode: a clump at ~3 Gbit/s on top of a steady stream leaves at the ceiling. No sliding
+// 10 ms window exceeds the ceiling plus the burst credit and one packet, and no packet escapes.
+func TestClumpAtCeiling(t *testing.T) {
+	c := cfg()
+	p := New(c)
+	base := steady(0, 150e6/8, 13392)            // 1 s at 150 Mbit/s
+	in := merge(base, clump(500*ms, 2*ms, 1500)) // 2.1 MB within 2 ms
+	out := sim(p, in, nil)
+	if len(out) != len(in) || p.S.Escapes != 0 {
+		t.Fatalf("sent %d of %d, escapes %d", len(out), len(in), p.S.Escapes)
+	}
+	w := maxWindow(out, 10*ms)
+	if lim := int(c.Rate*0.010+c.Burst) + pkt; w > lim {
+		t.Errorf("max 10 ms window %d bytes (%.0f Mbit/s), over %d", w, mbps(w, 10*ms), lim)
+	}
+	t.Logf("10 ms max: arrived %.0f, sent %.0f Mbit/s; max wait %.1f ms",
+		mbps(maxWindowTimes(in, 10*ms), 10*ms), mbps(w, 10*ms), float64(p.S.MaxAge)/1e6)
+}
+
+func maxWindowTimes(a []int64, w int64) int {
+	s := make([]sent, len(a))
+	for i, t := range a {
+		s[i] = sent{at: t, size: pkt}
+	}
+	return maxWindow(s, w)
+}
+
+// Escape mode, by age: input above the ceiling for long enough queues past MaxAge. Every packet
+// still leaves (nothing dropped), none waits past MaxAge, the excess is counted, and normal mode
+// keeps to the ceiling: escapes take no credit.
+func TestEscapeByAge(t *testing.T) {
+	c := cfg()
+	c.MaxAge = 20 * ms
+	p := New(c)
+	in := steady(0, 800e6/8, 30000) // ~420 ms at 800 Mbit/s against 500
+	out := sim(p, in, nil)
+	if len(out) != len(in) {
+		t.Fatalf("sent %d of %d", len(out), len(in))
+	}
+	if p.S.Escapes == 0 || p.S.AgeEscapes != p.S.Escapes || p.S.ExcessPkts == 0 || p.S.ExcessBytes != p.S.ExcessPkts*pkt {
+		t.Fatalf("escapes %d (age %d), excess %d pkts %d bytes", p.S.Escapes, p.S.AgeEscapes, p.S.ExcessPkts, p.S.ExcessBytes)
+	}
+	if p.S.MaxAge > c.MaxAge {
+		t.Errorf("max wait %.2f ms, over the bound", float64(p.S.MaxAge)/1e6)
+	}
+	// Normal-mode bytes over the run match the ceiling (escapes ride on top).
+	span := out[len(out)-1].at - out[0].at
+	normal := int(p.S.OutBytes - p.S.ExcessBytes)
+	if lim := int(c.Rate*float64(span)/1e9+c.Burst) + pkt; normal > lim {
+		t.Errorf("normal mode sent %d bytes in %.1f ms, over the ceiling's %d", normal, float64(span)/1e6, lim)
+	}
+}
+
+// Escape mode, by size: a queue over MaxBytes sends its excess at once.
+func TestEscapeBySize(t *testing.T) {
+	c := cfg()
+	c.MaxBytes = 100 * pkt
+	p := New(c)
+	for j := 0; j < 500; j++ {
+		p.Push(pkt, 0)
+	}
+	k := p.Release(0)
+	if p.Bytes() > c.MaxBytes || p.S.Escapes != 1 || p.S.AgeEscapes != 0 {
+		t.Fatalf("queue %d bytes, escapes %d (age %d)", p.Bytes(), p.S.Escapes, p.S.AgeEscapes)
+	}
+	if int(p.S.ExcessPkts) != 500-100-(k-int(p.S.ExcessPkts)) {
+		t.Fatalf("released %d, excess %d", k, p.S.ExcessPkts)
+	}
+}
+
+// After idle the credit is back to Burst, no more: a new clump starts at the ceiling.
+func TestIdleThenClump(t *testing.T) {
+	c := cfg()
+	p := New(c)
+	in := merge(clump(0, ms, 500), clump(2000*ms, ms, 500))
+	out := sim(p, in, nil)
+	var second []sent
+	for _, x := range out {
+		if x.at >= 2000*ms {
+			second = append(second, x)
+		}
+	}
+	if w := maxWindow(second, 10*ms); w > int(c.Rate*0.010+c.Burst)+pkt {
+		t.Errorf("after idle: max 10 ms window %.0f Mbit/s", mbps(w, 10*ms))
+	}
+}
+
+// A stall (the process descheduled 145 ms) while a backlog is queued leaves its head older than
+// MaxAge: on waking the overdue packets escape, and all is sent; the bound is a target, and
+// nothing is dropped. (Packets that arrive during the stall wait in the socket, unseen: their
+// age starts when the loop reads them.)
+func TestStallThenCatchUp(t *testing.T) {
+	c := cfg()
+	p := New(c)
+	in := merge(clump(0, ms, 3000), steady(2*ms, 300e6/8, 20000)) // 4.2 MB backlog: ~67 ms at the ceiling
+	out := sim(p, in, [][2]int64{{5 * ms, 150 * ms}})
+	if len(out) != len(in) {
+		t.Fatalf("sent %d of %d", len(out), len(in))
+	}
+	if p.S.MaxAge < 145*ms || p.S.AgeEscapes == 0 {
+		t.Errorf("max wait %.1f ms, age escapes %d: the stall should show", float64(p.S.MaxAge)/1e6, p.S.AgeEscapes)
+	}
+}
+
+// Next is when the credit is back (at least minStep ahead), never past the age bound.
+func TestNext(t *testing.T) {
+	c := cfg()
+	p := New(c)
+	if _, ok := p.Next(0); ok {
+		t.Fatal("empty queue has a next")
+	}
+	for j := 0; j < 200; j++ {
+		p.Push(pkt, 0)
+	}
+	p.Release(0)
+	at, ok := p.Next(0)
+	if !ok || at < minStep || at > c.MaxAge {
+		t.Fatalf("next %d, %v", at, ok)
+	}
+	if k := p.Release(at); k == 0 {
+		t.Fatal("nothing due at Next")
+	}
+	want := int64(math.Ceil(-p.tokens / c.Rate * 1e9))
+	if at2, _ := p.Next(at); at2 != at+max(want, minStep) {
+		t.Fatalf("next %d, want %d", at2, at+max(want, minStep))
+	}
+}
+
+func TestCharge(t *testing.T) {
+	if Charge(1000, 0) != 1028 || Charge(1000, 18) != 1046 {
+		t.Fatal(Charge(1000, 0), Charge(1000, 18))
+	}
+}

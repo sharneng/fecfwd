@@ -18,7 +18,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -35,6 +34,7 @@ import (
 
 	"golang.org/x/net/ipv4"
 
+	"github.com/sharneng/fecfwd/internal/pace"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
@@ -54,7 +54,6 @@ var (
 	fKey     = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format)")
 	fKeyFile = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
 	fMaxPkt  = flag.Int("maxpkt", defaultMaxPayload, "largest UDP payload forwarded, bytes; larger ones are dropped (both ends: the same)")
-	fPace    = flag.String("pace", "", "cap the FEC socket's send rate, bit/s, e.g. 500M (Linux, needs the fq qdisc; empty: off)")
 	fMinPar  = flag.Int("minpar", -1, "parity floor for a short block that gets parity: at least this many parity packets, capped by max (-1: 2 with -f k:min:max, else 0)")
 )
 
@@ -89,13 +88,10 @@ func newSock(c *net.UDPConn) sock {
 }
 
 // newWireSock is newSock for the socket that carries FEC packets: it reports qdisc drops as
-// ENOBUFS (IP_RECVERR), and takes -pace.
+// ENOBUFS (IP_RECVERR).
 func newWireSock(c *net.UDPConn) sock {
 	s := newSock(c)
 	s.errq = setRecvErr(c)
-	if paceBytes > 0 {
-		check(setPacing(c, paceBytes))
-	}
 	return s
 }
 
@@ -168,6 +164,28 @@ type writer struct {
 	tr     *stream
 	meta   []txMeta
 	failed []byte
+	// -pace: per queued message, when it entered the pacer's queue (ns, clock). Each message's
+	// wait is told to waited, measured to the start of the send call that settles it (sent or
+	// given up), so write time and stalls before the call count.
+	enq    []int64
+	clock  func() int64
+	waited func(ns int64)
+}
+
+// addAt is add for a message queued since at (ns, w.clock).
+func (w *writer) addAt(b []byte, to net.Addr, at int64) {
+	w.add(b, to)
+	w.enq[w.n-1] = at
+}
+
+// settle tells waited the wait of messages [i, j), settled by a call that started at t.
+func (w *writer) settle(i, j int, t int64) {
+	if w.enq == nil {
+		return
+	}
+	for ; i < j; i++ {
+		w.waited(t - w.enq[i])
+	}
 }
 
 // trace makes the writer record what it sends into tx (nil: off).
@@ -237,8 +255,13 @@ func (w *writer) flush() {
 	}
 	retried := -1 // the message already sent again after a socket error
 	for off := 0; off < w.n; {
+		var t int64
+		if w.enq != nil {
+			t = w.clock()
+		}
 		k, err := w.bw.WriteBatch(w.msgs[off:w.n], 0)
 		k = max(k, 0)
+		w.settle(off, min(off+k, w.n), t)
 		if err == nil && k > 0 {
 			if k < w.n-off && w.mmsg {
 				// sendmmsg failed after a prefix and discarded the error: no class. Send the rest.
@@ -275,6 +298,7 @@ func (w *writer) flush() {
 		if w.failed != nil {
 			w.failed[off] = c
 		}
+		w.settle(off, off+1, t)
 		off++
 	}
 	if w.tr != nil {
@@ -299,27 +323,31 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 	r := newReader(src, hdrLen)
 	w := newWriter(dst, ob)
 	w.trace(tx)
+	snd := newSender(w, p)
 	var addr net.Addr
-	emit := func(b []byte) { w.add(b, addr) }
-	deadline := false
+	emit := func(b []byte) { snd.push(b, addr) }
+	var deadline time.Time // the read deadline set: the block timeout, or the next queued send
 	for {
+		var dl time.Time
 		if e.n > 0 {
-			src.c.SetReadDeadline(e.opened.Add(*fTimeout))
-			deadline = true
-		} else if deadline {
-			src.c.SetReadDeadline(time.Time{})
-			deadline = false
+			dl = e.opened.Add(*fTimeout)
+		}
+		if t, ok := snd.next(); ok && (dl.IsZero() || t.Before(dl)) {
+			dl = t
+		}
+		if !dl.Equal(deadline) {
+			src.c.SetReadDeadline(dl)
+			deadline = dl
 		}
 		n, err := r.read(p)
 		addr = to()
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
-				if addr != nil {
+				if addr != nil && e.n > 0 && time.Since(e.opened) >= *fTimeout {
 					e.flush(emit)
 					ctr.flushed.Add(1)
 				}
-				w.flush()
-				p.release()
+				snd.send()
 				continue
 			}
 			if errors.Is(err, net.ErrClosed) {
@@ -350,8 +378,7 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 			e.flush(emit)
 			ctr.flushed.Add(1)
 		}
-		w.flush()
-		p.release()
+		snd.send()
 	}
 }
 
@@ -379,7 +406,6 @@ func client(k, mmin, mmax int) {
 	rc, err := net.ListenUDP("udp4", nil)
 	check(err)
 	local, remote := newSock(lc), newWireSock(rc)
-	paceCheck(ra.IP)
 	server := unmapped(ra)
 	txs := trc.newStream("client", "tx", addrString(rc.LocalAddr()), ra.String(), 0)
 	rxs := trc.newStream("client", "rx", addrString(rc.LocalAddr()), ra.String(), 0)
@@ -546,7 +572,6 @@ func server(k, mmin, mmax int) {
 	pc, err := net.ListenUDP("udp4", la)
 	check(err)
 	pub := newWireSock(pc)
-	paceCheck(net.IPv4zero)
 
 	p := &pool{} // decode side buffers, all sessions
 	r := newReader(pub, 0)
@@ -706,6 +731,7 @@ func stats(dec func() (dcount, int)) {
 			s += fmt.Sprintf(" testdrop %d", testDrops.Load())
 		}
 		s += sendLine()
+		s += paceLine()
 		if adaptive {
 			// since the last line, per data packet sent: average m, share at min and at max
 			pk, ms, mn, mx := actr.pkts.Load(), actr.msum.Load(), actr.atMin.Load(), actr.atMax.Load()
@@ -755,47 +781,8 @@ func errClassName(c byte) string {
 	return "other"
 }
 
-var paceBytes uint64 // -pace, in bytes/s (0: off)
-
 // parseRate reads a rate in bit/s with an optional k, M or G suffix (powers of 1000).
-func parseRate(s string) (bitsPerSec float64, err error) {
-	mul := 1.0
-	switch {
-	case strings.HasSuffix(s, "k"), strings.HasSuffix(s, "K"):
-		mul = 1e3
-	case strings.HasSuffix(s, "M"):
-		mul = 1e6
-	case strings.HasSuffix(s, "G"):
-		mul = 1e9
-	}
-	if mul != 1 {
-		s = s[:len(s)-1]
-	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v <= 0 || math.IsInf(v, 0) {
-		return 0, fmt.Errorf("want a positive rate in bit/s, e.g. 500M")
-	}
-	return v * mul, nil
-}
-
-// paceCheck logs, once at start-up, what -pace will do: the rate, and whether the egress
-// device of the route to dst (unspecified: the default route) has fq, which enforces it.
-// Best effort: policy routing and stacked devices aren't followed.
-func paceCheck(dst net.IP) {
-	if paceBytes == 0 {
-		return
-	}
-	msg := fmt.Sprintf("pace: FEC socket capped at %.0f Mbit/s (%d bytes/s, packets with headers)", float64(paceBytes)*8/1e6, paceBytes)
-	q, err := egressQdisc(dst)
-	switch {
-	case err != nil:
-		log.Printf("%s; egress qdisc unknown (%v): the cap needs fq there", msg, err)
-	case len(q.flowLimits) == 0:
-		log.Printf("%s; WARNING: %s has no fq qdisc (%s), so the cap has no effect", msg, q.dev, strings.Join(q.kinds, ", "))
-	default:
-		log.Printf("%s; %s has fq, flow_limit %v: a burst above it is dropped, raise it with -pace (tc qdisc ... fq flow_limit N)", msg, q.dev, q.flowLimits)
-	}
-}
+func parseRate(s string) (bitsPerSec float64, err error) { return pace.ParseRate(s) }
 
 var memSamples = []metrics.Sample{
 	{Name: "/gc/heap/live:bytes"},
@@ -873,19 +860,7 @@ func main() {
 		log.Fatalf("-maxpkt %d: want 1..%d", *fMaxPkt, 65507-hdrLen-2-obfsOvh)
 	}
 	setMaxPayload(*fMaxPkt)
-	if *fPace != "" {
-		bps, err := parseRate(*fPace)
-		if err != nil {
-			log.Fatalf("-pace %s: %v", *fPace, err)
-		}
-		if !sockOptsSupported {
-			log.Fatalf("-pace needs Linux")
-		}
-		paceBytes = uint64(bps / 8)
-		if paceBytes < 1 || paceBytes > 1<<31-1 {
-			log.Fatalf("-pace %s: want 8 bit/s to 17G", *fPace)
-		}
-	}
+	paceSetup()
 	if *fMinPar < -1 || *fMinPar > maxShards {
 		log.Fatalf("-minpar %d: want 0..%d, or -1 for the default", *fMinPar, maxShards)
 	}

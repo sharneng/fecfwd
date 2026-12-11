@@ -34,7 +34,7 @@ func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(s string) error { *m = append(*m, s); return nil }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats|floor [flags] FILE...")
+	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats|floor|pace [flags] FILE...")
 	os.Exit(2)
 }
 
@@ -52,6 +52,14 @@ func main() {
 	floors := fs.String("n", "0,1,2,3", "floor: parity floors to replay, comma-separated")
 	timeout := fs.Duration("timeout", 4*time.Millisecond, "floor: the sender's -timeout, for re-forming blocks under -min")
 	mins := fs.String("min", "0", "floor: adaptive minimum targets to replay with each floor, comma-separated (0: as recorded)")
+	paceRate := &rateFlag{v: 500e6, set: true}
+	fs.Var(paceRate, "pace", "pace: rate ceiling, bit/s, as fecfwd's -pace takes it (500M, 1.5G, 500000000)")
+	paceDelay := fs.Duration("pace-delay", 100*time.Millisecond, "pace: queue-age bound")
+	paceBurst := fs.Int("pace-burst", 16<<10, "pace: burst credit, bytes")
+	paceMax := fs.Int("pace-max", 8<<20, "pace: queue-size bound, bytes")
+	limit, spoke := &rateFlag{}, &rateFlag{}
+	fs.Var(limit, "limit", "pace: count 10 ms bins above this rate, bit/s (default: the ceiling)")
+	fs.Var(spoke, "spoke", "pace: with several legs, the rate of the link they share, bit/s: report time above it")
 	fs.Parse(args)
 	files := fs.Args()
 	if len(files) == 0 {
@@ -79,6 +87,16 @@ func main() {
 			return out
 		}
 		err = join(files, pairs, *grace, *csv, false, *window, &replay{mins: list("min", *mins), ns: list("n", *floors), timeout: timeout.Microseconds()})
+	case "pace":
+		if !limit.set {
+			limit.v = paceRate.v
+		}
+		c, e := paceConfig(paceRate.v, *paceDelay, *paceBurst, *paceMax)
+		if e != nil {
+			fmt.Fprintln(os.Stderr, "fectrace:", e)
+			os.Exit(2)
+		}
+		err = paceReplay(files, c, limit.v, spoke.v)
 	default:
 		usage()
 	}

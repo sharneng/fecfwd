@@ -119,6 +119,19 @@ type Record struct {
 	Time    uint32 // µs since the file's base
 }
 
+// WrapMaxOvh is the most -k (obfs) adds to an inner packet: 2-byte salt, up to 15 bytes of
+// padding and the length byte (fecfwd's obfsOvh).
+const WrapMaxOvh = 18
+
+// WireLen is a TX or RX packet record's UDP payload length: Len, plus with -k (obfs) the
+// 2-byte salt, Pad bytes of padding and the length byte.
+func (h *Header) WireLen(r *Record) int {
+	if h.Obfs {
+		return int(r.Len) + 2 + int(r.Pad) + 1
+	}
+	return int(r.Len)
+}
+
 // A is the generic first value of batch and event records.
 func (r *Record) A() uint32 { return r.Seq }
 

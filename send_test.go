@@ -249,7 +249,7 @@ func TestParseRate(t *testing.T) {
 			t.Errorf("%s: %v %v", in, got, err)
 		}
 	}
-	for _, in := range []string{"", "M", "-1M", "0", "fast", "1T"} {
+	for _, in := range []string{"", "M", "-1M", "0", "fast", "1T", "NaN", "NaNM", "Inf", "1e308G"} {
 		if _, err := parseRate(in); err == nil {
 			t.Errorf("%q accepted", in)
 		}

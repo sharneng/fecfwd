@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"golang.org/x/net/ipv4"
-	"golang.org/x/sys/unix"
 
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
@@ -182,26 +181,4 @@ func TestRecvErrReadPathDrains(t *testing.T) {
 		got += n
 	}
 	t.Logf("drained %d ICMP errors", drained)
-}
-
-func TestSetPacing(t *testing.T) {
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Skip(err)
-	}
-	defer c.Close()
-	if err := setPacing(c, 62_500_000); err != nil {
-		t.Fatal(err)
-	}
-	rc, _ := c.SyscallConn()
-	var v int
-	rc.Control(func(fd uintptr) { v, err = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MAX_PACING_RATE) })
-	if err != nil || v != 62_500_000 {
-		t.Fatalf("SO_MAX_PACING_RATE %d, %v", v, err)
-	}
-	if q, err := egressQdisc(net.IPv4zero); err != nil {
-		t.Logf("egress qdisc: %v", err)
-	} else {
-		t.Logf("egress %s: %v, fq flow_limit %v", q.dev, q.kinds, q.flowLimits)
-	}
 }
