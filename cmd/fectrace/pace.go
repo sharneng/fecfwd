@@ -7,6 +7,7 @@ import (
 
 	"github.com/sharneng/fecfwd/internal/pace"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
+	"github.com/sharneng/fecfwd/internal/tracejoin"
 )
 
 // rateFlag is a rate in bit/s, written as fecfwd's -pace takes it (500M, 1.5G, 800k, 500000000).
@@ -99,8 +100,10 @@ func mbit(bytes int, w int64) float64 { return float64(bytes) * 8 / (float64(w) 
 
 // paceReplay (fectrace pace, issue #24) runs the packets of TX trace files through the -pace
 // pacer and compares their sends with what was recorded: bytes per 10 ms (fixed bins and a
-// sliding window), how long packets wait, and escapes. Each file is one leg with its own pacer,
-// as each fecfwd session has. With more than one file it also merges the legs on the wall clock
+// sliding window), how long packets wait, and escapes. Each stream is one leg with its own pacer,
+// as each fecfwd session has: the rotated parts of a stream (same Header.StreamID) are joined on
+// the stream's monotonic clock and run through one pacer, so a part boundary neither resets the
+// bucket nor adds a leg. With more than one stream it also merges the legs on the wall clock
 // and reports their combined peaks, against spoke if set: what independent per-leg ceilings
 // add up to at a link they share.
 //
@@ -111,28 +114,18 @@ func mbit(bytes int, w int64) float64 { return float64(bytes) * 8 / (float64(w) 
 // bytes: the UDP payload (with -k, its salt, padding and length byte) + 28 (IPv4 + UDP).
 func paceReplay(files []string, c pace.Config, limit, spoke float64) error {
 	var recLegs, pacedLegs []series
-	for _, path := range files {
-		f, err := tf.ReadFile(path)
+	sets, err := tracejoin.Load(files)
+	if err != nil {
+		return err
+	}
+	for _, set := range sets {
+		at, charge, wire, inBytes, wallBase, err := paceInput(set)
 		if err != nil {
 			return err
 		}
-		if f.Header.Stream != "tx" {
-			return fmt.Errorf("%s: not a TX trace", path)
-		}
-		var at []int64
-		var charge, wire []int
-		var inBytes int64
-		for _, r := range f.Records {
-			if r.Kind == tf.KTxData || r.Kind == tf.KTxParity {
-				ovh := 0
-				if f.Header.Obfs {
-					ovh = tf.WrapMaxOvh
-				}
-				at = append(at, int64(r.Time)*1000)
-				charge = append(charge, pace.Charge(int(r.Len), ovh))
-				wire = append(wire, f.Header.WireLen(&r)+pace.IPUDP)
-				inBytes += int64(f.Header.WireLen(&r) + pace.IPUDP)
-			}
+		path := set.ID
+		if n := len(set.Parts); n > 1 {
+			path += fmt.Sprintf(" (%d parts)", n)
 		}
 		if len(at) == 0 {
 			fmt.Printf("%s: no packets\n", path)
@@ -156,7 +149,7 @@ func paceReplay(files []string, c pace.Config, limit, spoke float64) error {
 		wall := func(ts []int64) []int64 {
 			w := make([]int64, len(ts))
 			for j, t := range ts {
-				w[j] = f.Header.BaseWallNS + t
+				w[j] = wallBase + t
 			}
 			return w
 		}
@@ -218,4 +211,46 @@ func paceReplay(files []string, c pace.Config, limit, spoke float64) error {
 		}
 	}
 	return nil
+}
+
+// paceInput is one stream's sent packets, all parts in order: send-call times in ns on the
+// stream's monotonic clock from its first part's base (wallBase is that base's Unix ns), what the
+// live sender charges each, and wire bytes. Two copies of one part, or parts whose records
+// overlap in time, are an error: they would replay packets twice or out of order.
+func paceInput(set *tracejoin.Set) (at []int64, charge, wire []int, inBytes int64, wallBase int64, err error) {
+	p0 := set.Parts[0].Header
+	wallBase = p0.BaseWallNS
+	last := int64(-1 << 62)
+	for i, f := range set.Parts {
+		h := &f.Header
+		if h.Stream != "tx" {
+			return nil, nil, nil, 0, 0, fmt.Errorf("%s: not a TX trace", set.ID)
+		}
+		if i > 0 && h.Part == set.Parts[i-1].Header.Part {
+			return nil, nil, nil, 0, 0, fmt.Errorf("%s: part %d given twice", set.ID, h.Part)
+		}
+		ovh := 0
+		if h.Obfs {
+			ovh = tf.WrapMaxOvh
+		}
+		off := (h.BaseMonoUS - p0.BaseMonoUS) * 1000
+		first := true
+		for _, r := range f.Records {
+			if r.Kind != tf.KTxData && r.Kind != tf.KTxParity {
+				continue
+			}
+			t := off + int64(r.Time)*1000
+			if first && t < last {
+				return nil, nil, nil, 0, 0, fmt.Errorf("%s: part %d starts at %v, before part %d's last packet", set.ID, h.Part,
+					time.Duration(t), set.Parts[i-1].Header.Part)
+			}
+			first = false
+			last = max(last, t)
+			at = append(at, t)
+			charge = append(charge, pace.Charge(int(r.Len), ovh))
+			wire = append(wire, h.WireLen(&r)+pace.IPUDP)
+			inBytes += int64(h.WireLen(&r) + pace.IPUDP)
+		}
+	}
+	return
 }
