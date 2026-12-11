@@ -164,6 +164,28 @@ type writer struct {
 	tr     *stream
 	meta   []txMeta
 	failed []byte
+	// -pace: per queued message, when it entered the pacer's queue (ns, clock). Each message's
+	// wait is told to waited, measured to the start of the send call that settles it (sent or
+	// given up), so write time and stalls before the call count.
+	enq    []int64
+	clock  func() int64
+	waited func(ns int64)
+}
+
+// addAt is add for a message queued since at (ns, w.clock).
+func (w *writer) addAt(b []byte, to net.Addr, at int64) {
+	w.add(b, to)
+	w.enq[w.n-1] = at
+}
+
+// settle tells waited the wait of messages [i, j), settled by a call that started at t.
+func (w *writer) settle(i, j int, t int64) {
+	if w.enq == nil {
+		return
+	}
+	for ; i < j; i++ {
+		w.waited(t - w.enq[i])
+	}
 }
 
 // trace makes the writer record what it sends into tx (nil: off).
@@ -233,8 +255,13 @@ func (w *writer) flush() {
 	}
 	retried := -1 // the message already sent again after a socket error
 	for off := 0; off < w.n; {
+		var t int64
+		if w.enq != nil {
+			t = w.clock()
+		}
 		k, err := w.bw.WriteBatch(w.msgs[off:w.n], 0)
 		k = max(k, 0)
+		w.settle(off, min(off+k, w.n), t)
 		if err == nil && k > 0 {
 			if k < w.n-off && w.mmsg {
 				// sendmmsg failed after a prefix and discarded the error: no class. Send the rest.
@@ -271,6 +298,7 @@ func (w *writer) flush() {
 		if w.failed != nil {
 			w.failed[off] = c
 		}
+		w.settle(off, off+1, t)
 		off++
 	}
 	if w.tr != nil {

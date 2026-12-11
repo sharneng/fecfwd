@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"math"
 	"sort"
 	"time"
 
@@ -15,9 +14,10 @@ import (
 // sliding window), how long packets wait, and escapes.
 //
 // The recorded send times stand in for when the encoder emitted the packets (fecfwd without
-// -pace sends what a read batch produced right away); the pacer wakes at each recorded send call
-// and when it next has something due, like the encode loop. Bytes are wire bytes less any -k
-// overhead: inner length + padding + 28 (IPv4 + UDP).
+// -pace sends what a read batch produced right away). pace.Replay wakes at each recorded send
+// call and when the pacer next has something due, like the encode loop, and charges each packet
+// its inner length (the trace's Len), as the live sender does. The rates reported are of wire
+// bytes: the UDP payload (with -k, its salt, padding and length byte) + 28 (IPv4 + UDP).
 func paceReplay(files []string, c pace.Config, limit float64) error {
 	for _, path := range files {
 		f, err := tf.ReadFile(path)
@@ -27,50 +27,35 @@ func paceReplay(files []string, c pace.Config, limit float64) error {
 		if f.Header.Stream != "tx" {
 			return fmt.Errorf("%s: not a TX trace", path)
 		}
-		type pk struct {
-			t    int64 // ns since the file's base
-			size int
-		}
-		var in []pk
+		var at []int64
+		var charge, wire []int
+		var inBytes int64
 		for _, r := range f.Records {
 			if r.Kind == tf.KTxData || r.Kind == tf.KTxParity {
-				in = append(in, pk{int64(r.Time) * 1000, int(r.Len) + int(r.Pad) + 28})
+				at = append(at, int64(r.Time)*1000)
+				charge = append(charge, int(r.Len))
+				wire = append(wire, f.Header.WireLen(&r)+28)
+				inBytes += int64(f.Header.WireLen(&r) + 28)
 			}
 		}
-		sort.SliceStable(in, func(i, j int) bool { return in[i].t < in[j].t })
-		if len(in) == 0 {
+		if len(at) == 0 {
 			fmt.Printf("%s: no packets\n", path)
 			continue
 		}
-
-		p := pace.New(c)
-		type out struct {
-			t    int64
-			size int
+		// Records are written per send call in order; the sort only guards against a disordered file.
+		idx := make([]int, len(at))
+		for j := range idx {
+			idx[j] = j
 		}
-		sent := make([]out, 0, len(in))
-		waits := make([]int64, 0, len(in))
-		i, qh := 0, 0
-		now := in[0].t
-		for i < len(in) || p.Len() > 0 {
-			next := int64(math.MaxInt64)
-			if i < len(in) {
-				next = in[i].t
-			}
-			if at, ok := p.Next(now); ok && at < next {
-				next = max(at, now)
-			}
-			now = next
-			for i < len(in) && in[i].t <= now {
-				p.Push(in[i].size, now)
-				i++
-			}
-			k := p.Release(now)
-			for j := 0; j < k; j++ {
-				sent = append(sent, out{now, in[qh].size})
-				waits = append(waits, now-in[qh].t)
-				qh++
-			}
+		sort.SliceStable(idx, func(a, b int) bool { return at[idx[a]] < at[idx[b]] })
+		tsIn, szIn, ch := make([]int64, len(at)), make([]int, len(at)), make([]int, len(at))
+		for j, x := range idx {
+			tsIn[j], szIn[j], ch[j] = at[x], wire[x], charge[x]
+		}
+		rel, p := pace.Replay(c, tsIn, ch)
+		waits := make([]int64, len(rel))
+		for j := range rel {
+			waits[j] = rel[j] - tsIn[j]
 		}
 
 		bins := func(ts []int64, sz []int) []float64 { // Mbit/s per 10 ms bin, bins with traffic
@@ -107,26 +92,19 @@ func paceReplay(files []string, c pace.Config, limit float64) error {
 			return n
 		}
 		pc := func(v []float64, q float64) float64 { return v[min(len(v)-1, int(q*float64(len(v))))] }
-		tsIn, szIn := make([]int64, len(in)), make([]int, len(in))
-		for j, x := range in {
-			tsIn[j], szIn[j] = x.t, x.size
-		}
-		tsOut, szOut := make([]int64, len(sent)), make([]int, len(sent))
-		for j, x := range sent {
-			tsOut[j], szOut[j] = x.t, x.size
-		}
+		tsOut, szOut := rel, szIn
 		bi, bo := bins(tsIn, szIn), bins(tsOut, szOut)
 		sort.Slice(waits, func(a, b int) bool { return waits[a] < waits[b] })
 		wq := func(q float64) float64 { return float64(waits[min(len(waits)-1, int(q*float64(len(waits))))]) / 1e6 }
-		span := time.Duration(in[len(in)-1].t - in[0].t)
+		span := time.Duration(tsIn[len(tsIn)-1] - tsIn[0])
 
-		fmt.Printf("%s\n  %d packets, %d bytes, over %v (%.0f Mbit/s average)\n", path, len(in), p.S.InBytes, span.Round(time.Second),
-			float64(p.S.InBytes)*8/span.Seconds()/1e6)
+		fmt.Printf("%s\n  %d packets, %d wire bytes, over %v (%.0f Mbit/s average)\n", path, len(tsIn), inBytes, span.Round(time.Second),
+			float64(inBytes)*8/span.Seconds()/1e6)
 		fmt.Printf("  10 ms bins, Mbit/s     p50 %6.0f  p99 %6.0f  p99.9 %6.0f  max %6.0f  over %.0fM: %d of %d   sliding 10 ms max %6.0f\n",
 			pc(bi, .5), pc(bi, .99), pc(bi, .999), bi[len(bi)-1], limit/1e6, over(bi), len(bi), float64(slide(tsIn, szIn))*8/0.010/1e6)
 		fmt.Printf("  paced                  p50 %6.0f  p99 %6.0f  p99.9 %6.0f  max %6.0f  over %.0fM: %d of %d   sliding 10 ms max %6.0f\n",
 			pc(bo, .5), pc(bo, .99), pc(bo, .999), bo[len(bo)-1], limit/1e6, over(bo), len(bo), float64(slide(tsOut, szOut))*8/0.010/1e6)
-		fmt.Printf("  wait ms                p50 %6.2f  p99 %6.2f  p99.9 %6.2f  max %6.2f   (target %v)\n",
+		fmt.Printf("  wait ms (to release)   p50 %6.2f  p99 %6.2f  p99.9 %6.2f  max %6.2f   (target %v)\n",
 			wq(.5), wq(.99), wq(.999), float64(waits[len(waits)-1])/1e6, time.Duration(c.MaxAge))
 		fmt.Printf("  escapes %d (age %d, size %d), excess %d packets %d bytes; max queue %d packets %d bytes\n",
 			p.S.Escapes, p.S.AgeEscapes, p.S.Escapes-p.S.AgeEscapes, p.S.ExcessPkts, p.S.ExcessBytes, p.S.MaxQueuePkts, p.S.MaxQueueBytes)

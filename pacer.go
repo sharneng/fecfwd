@@ -48,8 +48,23 @@ func smoothSetup() {
 
 // Pacer counters, all encode loops (shown in the stats line with -pace).
 var sctr struct {
-	out, waitNS, escapes, ageEsc, excessPkts, excessBytes atomic.Uint64
-	maxAgeNS                                              atomic.Int64 // since the last stats line
+	// Waits measured at the send call (writer.settle): queue entry to the start of the call
+	// that sent the packet, or gave up on it.
+	out, waitNS, late atomic.Uint64
+	maxWaitNS         atomic.Int64 // since the last stats line
+	// From the pacer, at release.
+	escapes, ageEsc, excessPkts, excessBytes atomic.Uint64
+}
+
+// sendWaited counts one packet's wait at its send call.
+func sendWaited(ns int64) {
+	sctr.out.Add(1)
+	sctr.waitNS.Add(uint64(max(ns, 0)))
+	if smoothCfg != nil && ns > smoothCfg.MaxAge {
+		sctr.late.Add(1)
+	}
+	for m := sctr.maxWaitNS.Load(); ns > m && !sctr.maxWaitNS.CompareAndSwap(m, ns); m = sctr.maxWaitNS.Load() {
+	}
 }
 
 var monoStart = time.Now()
@@ -59,6 +74,7 @@ func monoNow() int64 { return int64(time.Since(monoStart)) }
 type qpkt struct {
 	b  []byte
 	to net.Addr
+	at int64 // queued at, ns (sender.now)
 }
 
 // sender is an encode loop's way out: packets go to the writer at once, or with -pace through a
@@ -67,6 +83,7 @@ type sender struct {
 	w         *writer
 	p         *pool
 	pc        *pace.Pacer // nil: no queue
+	now       func() int64
 	q         []qpkt
 	qh        int
 	enq, sent uint64
@@ -74,23 +91,28 @@ type sender struct {
 }
 
 func newSender(w *writer, p *pool) *sender {
-	s := &sender{w: w, p: p}
+	s := &sender{w: w, p: p, now: monoNow}
 	if smoothCfg != nil {
 		s.pc = pace.New(*smoothCfg)
+		w.enq, w.clock, w.waited = make([]int64, len(w.msgs)), s.clock, sendWaited
 	}
 	return s
 }
 
-// push queues b (a pool buffer, or a slice of one) to be sent to to.
+func (s *sender) clock() int64 { return s.now() }
+
+// push queues b (a pool buffer, or a slice of one) to be sent to to. The pacer is charged len(b),
+// the inner length (what a TX trace records as Len; fectrace pace charges the same).
 func (s *sender) push(b []byte, to net.Addr) {
 	if s.pc == nil {
 		s.w.add(b, to)
 		return
 	}
+	now := s.now()
 	s.enq++
 	s.p.mark = s.enq // buffers put from now on may be pointed at by this packet
-	s.pc.Push(len(b), monoNow())
-	s.q = append(s.q, qpkt{b, to})
+	s.pc.Push(len(b), now)
+	s.q = append(s.q, qpkt{b, to, now})
 }
 
 // send sends what is due, and frees the buffers no queued packet points at.
@@ -100,10 +122,10 @@ func (s *sender) send() {
 		s.p.release()
 		return
 	}
-	k := s.pc.Release(monoNow())
+	k := s.pc.Release(s.now())
 	for i := 0; i < k; i++ {
 		x := &s.q[s.qh]
-		s.w.add(x.b, x.to)
+		s.w.addAt(x.b, x.to, x.at)
 		*x = qpkt{}
 		s.qh++
 	}
@@ -124,18 +146,11 @@ func (s *sender) send() {
 
 func (s *sender) count() {
 	st := s.pc.S
-	sctr.out.Add(st.Out - s.last.Out)
-	sctr.waitNS.Add(uint64(st.WaitSum - s.last.WaitSum))
 	sctr.escapes.Add(st.Escapes - s.last.Escapes)
 	sctr.ageEsc.Add(st.AgeEscapes - s.last.AgeEscapes)
 	sctr.excessPkts.Add(st.ExcessPkts - s.last.ExcessPkts)
 	sctr.excessBytes.Add(st.ExcessBytes - s.last.ExcessBytes)
-	if st.MaxAge > s.last.MaxAge {
-		for m := sctr.maxAgeNS.Load(); st.MaxAge > m && !sctr.maxAgeNS.CompareAndSwap(m, st.MaxAge); m = sctr.maxAgeNS.Load() {
-		}
-	}
-	s.pc.S.MaxAge = 0 // the next max is per stats interval
-	s.last = s.pc.S
+	s.last = st
 }
 
 // next is when the queue next has something due (ok false: empty).
@@ -143,22 +158,22 @@ func (s *sender) next() (time.Time, bool) {
 	if s.pc == nil {
 		return time.Time{}, false
 	}
-	at, ok := s.pc.Next(monoNow())
+	at, ok := s.pc.Next(s.now())
 	if !ok {
 		return time.Time{}, false
 	}
 	return monoStart.Add(time.Duration(at)), true
 }
 
-// smoothLine is the stats line's pacer part, since the previous line.
-var smooth0 [6]uint64
+// smoothLine is the stats line's pacer part, since the previous line. Waits are to the send call.
+var smooth0 [7]uint64
 
 func smoothLine() string {
 	if smoothCfg == nil {
 		return ""
 	}
-	v := [6]uint64{sctr.out.Load(), sctr.waitNS.Load(), sctr.escapes.Load(), sctr.ageEsc.Load(), sctr.excessPkts.Load(), sctr.excessBytes.Load()}
-	d := [6]uint64{}
+	v := [7]uint64{sctr.out.Load(), sctr.waitNS.Load(), sctr.late.Load(), sctr.escapes.Load(), sctr.ageEsc.Load(), sctr.excessPkts.Load(), sctr.excessBytes.Load()}
+	d := [7]uint64{}
 	for i := range v {
 		d[i] = v[i] - smooth0[i]
 	}
@@ -167,6 +182,6 @@ func smoothLine() string {
 	if d[0] > 0 {
 		avg = float64(d[1]) / float64(d[0]) / 1e6
 	}
-	return fmt.Sprintf(" | pace sent %d wait avg %.2fms max %.1fms escapes %d (age %d) excess %d pkts %d bytes",
-		d[0], avg, float64(sctr.maxAgeNS.Swap(0))/1e6, d[2], d[3], d[4], d[5])
+	return fmt.Sprintf(" | pace sent %d wait avg %.2fms max %.1fms late %d escapes %d (age %d) excess %d pkts %d bytes",
+		d[0], avg, float64(sctr.maxWaitNS.Swap(0))/1e6, d[2], d[3], d[4], d[5], d[6])
 }

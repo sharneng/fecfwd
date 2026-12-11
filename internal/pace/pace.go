@@ -181,3 +181,35 @@ func (p *Pacer) Next(now int64) (at int64, ok bool) {
 	t := now + max(int64(math.Ceil(-p.tokens/p.Rate(now)*1e9)), minStep)
 	return min(at, t), true
 }
+
+// Replay runs packets through a pacer the way fecfwd's encode loop drives it: it wakes at each
+// arrival time (pushing every packet of that time, then releasing) and whenever Next says
+// something is due. at must be sorted; size is what the sender charges (the inner length). It
+// returns each packet's release time, in order, and the pacer, for its stats.
+func Replay(c Config, at []int64, size []int) ([]int64, *Pacer) {
+	p := New(c)
+	rel := make([]int64, 0, len(at))
+	if len(at) == 0 {
+		return rel, p
+	}
+	i := 0
+	now := at[0]
+	for i < len(at) || p.Len() > 0 {
+		next := int64(math.MaxInt64)
+		if i < len(at) {
+			next = at[i]
+		}
+		if t, ok := p.Next(now); ok && t < next {
+			next = max(t, now)
+		}
+		now = next
+		for i < len(at) && at[i] <= now {
+			p.Push(size[i], now)
+			i++
+		}
+		for k := p.Release(now); k > 0; k-- {
+			rel = append(rel, now)
+		}
+	}
+	return rel, p
+}

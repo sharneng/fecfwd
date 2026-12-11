@@ -21,11 +21,11 @@ fecfwd -c -l 127.0.0.1:LOCAL_PORT -r HUB_IP:FEC_PORT -f 20:1
 `-pace 20ms` spreads the FEC packets an encode loop sends (issue #24). Without it, a read batch's data packets and a block's parity leave back to back at line rate, in bursts of up to ~2 Gbit/s over 10 ms. With it they wait in a queue in fecfwd and leave at a budget rate: max(`-pace-floor`, `-pace-x` × the input rate averaged over 100 ms, the queued bytes over half the age target), with `-pace-burst` bytes of credit. It is not a rate cap. The budget follows the input, so a steady stream doesn't queue, and two targets bound the queue:
 
 - a packet that has waited `-pace` (the age target) leaves at once, and so does what's beyond `-pace-max` bytes (default 8 MB);
-- packets that leave above the budget this way are *escapes*, counted in the `-stats` line (`pace sent N wait avg/max escapes N (age N) excess N pkts N bytes`).
+- packets that leave above the budget this way are *escapes*, counted in the `-stats` line: `pace sent N wait avg/max late N escapes N (age N) excess N pkts N bytes`. `wait` runs from entering the queue to the start of the send call that sends the packet (or gives up on it), so slow send calls and stalls count. `late` counts waits over `-pace`.
 
 Nothing is dropped, and the targets are targets: a process stalled longer than `-pace` sends late. Defaults: `-pace-floor 100M` (bit/s), `-pace-x 2`, `-pace-burst 65536`, `-pace-max 8388608`. Default off. FEC blocks and the adaptive controller are unchanged; only send times move. Any OS (no qdisc needed).
 
-`fectrace pace TRACE...` replays the packets of TX traces through the pacer with the same flags and reports bytes per 10 ms (fixed bins and a sliding window) before and after, waits, and escapes. Use `-limit RATE` to set the rate it counts bins over, the shaper's.
+`fectrace pace TRACE...` replays the packets of TX traces through the pacer with the same flags. It charges each packet its inner length, as the live sender does, so it makes the same decisions. It reports bytes per 10 ms (fixed bins and a sliding window) before and after, in wire bytes (with `-k`, salt, padding and length byte, plus 28 for IPv4/UDP), waits to release, and escapes. Use `-limit RATE` to set the rate it counts bins over, the shaper's.
 
 The old `-pace RATE` (`SO_MAX_PACING_RATE` and the `fq` qdisc, issue #16) is gone. It capped the rate, and a burst over the cap waited in `fq` up to its `flow_limit`, beyond which `fq` dropped.
 

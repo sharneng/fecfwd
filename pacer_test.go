@@ -1,12 +1,15 @@
 package main
 
 import (
+	"math"
+	"math/rand/v2"
 	"net"
 	"testing"
 
 	"golang.org/x/net/ipv4"
 
 	"github.com/sharneng/fecfwd/internal/pace"
+	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
 // A queued packet's buffer stays out of the free list until the packet is sent (issue #24): the
@@ -130,4 +133,167 @@ func (r *recordSend) WriteBatch(ms []ipv4.Message, fl int) (int, error) {
 		*r.got = append(*r.got, append([]byte(nil), ms[i].Buffers[0]...))
 	}
 	return n, err
+}
+
+// clockSend records each message sent with the fake clock's time at the call's start, and
+// advances the clock by cost per call (a slow socket, or a stall before the call).
+type clockSend struct {
+	f    *fakeSend
+	clk  *int64
+	cost int64
+	at   []int64
+	wire []int
+}
+
+func (c *clockSend) WriteBatch(ms []ipv4.Message, fl int) (int, error) {
+	t := *c.clk
+	*c.clk += c.cost
+	n, err := c.f.WriteBatch(ms, fl)
+	for i := 0; i < n; i++ {
+		c.at = append(c.at, t)
+		c.wire = append(c.wire, len(ms[i].Buffers[0]))
+	}
+	return n, err
+}
+
+func resetSctr() {
+	sctr.out.Store(0)
+	sctr.waitNS.Store(0)
+	sctr.late.Store(0)
+	sctr.maxWaitNS.Store(0)
+}
+
+// The reported wait runs to the send call, not to the release (review of #28): with each call
+// taking 30 ms, packets in the third call of a release waited 60 ms, and that shows. The rest of
+// a partial batch is measured at the call that sends it, not at the start of its flush.
+func TestSenderWaitAtSendCall(t *testing.T) {
+	defer func(c *pace.Config) { smoothCfg = c }(smoothCfg)
+	smoothCfg = &pace.Config{MaxAge: 20e6, MaxBytes: 8 << 20, Floor: 1e9, X: 1, Burst: 1 << 20}
+	defer resetSctr()
+	for _, partial := range []bool{false, true} {
+		resetSctr()
+		var clk int64
+		f := &fakeSend{}
+		if partial {
+			f.res = []sendRes{{-1, nil}, {-1, nil}, {2, nil}} // the third call sends 2 of 88; the rest go in a fourth
+		}
+		cs := &clockSend{f: f, clk: &clk, cost: 30e6}
+		w := newWriter(sock{}, nil)
+		w.bw, w.mmsg = cs, true
+		p := &pool{}
+		s := newSender(w, p)
+		s.now = func() int64 { return clk }
+		to := &net.UDPAddr{}
+		for i := 0; i < 600; i++ {
+			b := p.get()
+			s.push(b[:100], to)
+			p.put(b)
+		}
+		s.send()
+		if len(cs.at) != 600 || s.pc.Len() != 0 {
+			t.Fatalf("partial %v: sent %d, queued %d", partial, len(cs.at), s.pc.Len())
+		}
+		calls := int64(3)
+		if partial {
+			calls = 4
+		}
+		if got, want := sctr.maxWaitNS.Load(), (calls-1)*30e6; got != want {
+			t.Errorf("partial %v: max wait %.1f ms, want %.1f", partial, float64(got)/1e6, float64(want)/1e6)
+		}
+		if sctr.out.Load() != 600 || sctr.late.Load() == 0 {
+			t.Errorf("partial %v: counted %d, late %d", partial, sctr.out.Load(), sctr.late.Load())
+		}
+		if s.pc.S.MaxAge > 0 {
+			t.Logf("pacer's own (release-time) max %.2f ms", float64(s.pc.S.MaxAge)/1e6)
+		}
+	}
+}
+
+// fectrace pace makes the live sender's decisions (review of #28): fed what a TX trace records
+// of the live run (times, Len), pace.Replay releases every packet when the live sender did, and
+// the trace's wire length matches the wire, here with -k (obfs) and mixed sizes.
+func TestReplayMatchesLive(t *testing.T) {
+	defer func(c *pace.Config) { smoothCfg = c }(smoothCfg)
+	cfg := pace.Config{MaxAge: 8e6, MaxBytes: 300 << 10, Floor: 20e6 / 8, X: 2, Burst: 16 << 10}
+	smoothCfg = &cfg
+	defer func(o *obfs) { ob = o }(ob)
+	ob = newObfs("test key")
+	defer resetSctr()
+
+	var clk int64
+	cs := &clockSend{f: &fakeSend{}, clk: &clk}
+	w := newWriter(sock{}, ob)
+	w.bw, w.mmsg = cs, true
+	p := &pool{}
+	s := newSender(w, p)
+	s.now = func() int64 { return clk }
+	to := &net.UDPAddr{}
+
+	rng := rand.New(rand.NewPCG(1, 2))
+	var arr []int64
+	var inner []int
+	tm := int64(0)
+	for len(arr) < 5000 { // read batches: clumps of 1..64 packets, gaps 0..3 ms, sizes 40..1400
+		tm += rng.Int64N(3e6)
+		c := rng.IntN(64) + 1
+		if rng.IntN(40) == 0 {
+			c = 400 // now and then a clump over -pace-max: size escapes
+		}
+		for j := c; j > 0; j-- {
+			n := 40 + rng.IntN(1361)
+			arr = append(arr, tm)
+			inner = append(inner, n)
+		}
+	}
+	// The encode loop: at each read batch, push its packets and send; between batches, wake at
+	// next. A recorded send time is the call's start, as in the trace.
+	i := 0
+	for i < len(arr) || s.pc.Len() > 0 {
+		nt := int64(math.MaxInt64)
+		if i < len(arr) {
+			nt = arr[i]
+		}
+		if at, ok := s.next(); ok && int64(at.Sub(monoStart)) < nt {
+			nt = max(int64(at.Sub(monoStart)), clk)
+		}
+		clk = nt
+		for i < len(arr) && arr[i] <= clk {
+			b := p.get()
+			b[0] = tData
+			s.push(b[:inner[i]], to)
+			p.put(b)
+			i++
+		}
+		s.send()
+	}
+	if len(cs.at) != len(arr) {
+		t.Fatalf("sent %d of %d", len(cs.at), len(arr))
+	}
+	if s.pc.S.Escapes == 0 || s.pc.S.MaxQueuePkts < 100 {
+		t.Fatalf("escapes %d, max queue %d: the fixture doesn't exercise the pacer", s.pc.S.Escapes, s.pc.S.MaxQueuePkts)
+	}
+	// What the trace records: Len = inner length, Pad from the wire form (txMeta.set).
+	h := tf.Header{Obfs: true}
+	charge := make([]int, len(arr))
+	for j := range arr {
+		var m txMeta
+		buf := make([]byte, inner[j])
+		buf[0] = tData
+		m.set(buf, cs.wire[j])
+		r := tf.Record{Len: m.inner, Pad: m.pad}
+		charge[j] = int(r.Len)
+		if h.WireLen(&r) != cs.wire[j] {
+			t.Fatalf("packet %d: trace wire length %d, sent %d", j, h.WireLen(&r), cs.wire[j])
+		}
+	}
+	rel, rp := pace.Replay(cfg, arr, charge)
+	for j := range rel {
+		if rel[j] != cs.at[j] {
+			t.Fatalf("packet %d: replay releases at %d, live sent at %d", j, rel[j], cs.at[j])
+		}
+	}
+	if rp.S != s.pc.S {
+		t.Fatalf("stats differ: replay %+v, live %+v", rp.S, s.pc.S)
+	}
+	t.Logf("%d packets, escapes %d, excess %d, max queue %d", len(arr), rp.S.Escapes, rp.S.ExcessPkts, rp.S.MaxQueuePkts)
 }
