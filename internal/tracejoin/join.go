@@ -14,8 +14,13 @@ import (
 )
 
 // holdBlocks mirrors the decoder: a packet arriving after the receiver has seen a block this many
-// newer is too late for its block's repair.
-const holdBlocks = 64
+// newer is too late for its block's repair. ringSize mirrors the decoder's ring: a packet
+// ringSize/2 or more blocks behind is stale (dropped), and one ringSize or more behind is a sender
+// restart the decoder follows.
+const (
+	holdBlocks = 64
+	ringSize   = 4096
+)
 
 // Set is one stream: all parts (files) of one tx or rx stream of one process (and session).
 type Set struct {
@@ -331,7 +336,7 @@ type Outcome byte
 
 const (
 	Delivered Outcome = iota
-	Late              // arrived after its block could still be repaired (or the decoder called it stale)
+	Late              // arrived after its block could still be repaired (or the decoder called it stale); see Stale
 	Lost
 	SendFailed
 	Unknown // either end not demonstrably recording around it
@@ -350,9 +355,19 @@ type Packet struct {
 	TX      int64  // wall µs at the sender
 	RX      int64  // wall µs at the receiver, first arrival (0: none)
 	Outcome Outcome
+	// Stale: the decoder dropped it as too old (RxStale), so a late data packet was not forwarded.
+	// A late packet that isn't stale was forwarded if it is data, but too late to help repair.
+	Stale bool
 	// FEC, data packets of blocks judged (complete TX records, none unknown): Judged; Unrecovered if it
 	// didn't arrive in time and its block got fewer than k packets in time.
 	Judged, Unrecovered bool
+}
+
+// DataDelivered says whether p is a data packet the receiver forwarded: in time for its block, or
+// late but accepted by the decoder. Arrival, delivery and use for repair are separate facts: a late
+// data packet is delivered but doesn't count toward its block's repair.
+func (p *Packet) DataDelivered() bool {
+	return !p.Parity && (p.Outcome == Delivered || p.Outcome == Late && !p.Stale)
 }
 
 // Result of joining one pair.
@@ -362,6 +377,7 @@ type Result struct {
 	Packets  []Packet // in send order
 	Count    [5]int   // by Outcome
 	Data     [5]int   // data packets only, by Outcome
+	LateData int      // late data packets the decoder still forwarded (not stale)
 	Dups     int      // extra arrivals of matched packets
 	Unmatch  int      // RX packet records with no TX record (e.g. sent in a TX gap)
 	Bad      int      // RX records the decoder rejected, or unwrap failed
@@ -394,10 +410,11 @@ func (r *Result) Unrecovered() float64 {
 }
 
 type rxPkt struct {
-	key  uint64
-	t    int64
-	late bool
-	ok   bool
+	key   uint64
+	t     int64
+	late  bool // too late for its block's repair
+	stale bool // the decoder dropped it (RxStale)
+	ok    bool
 }
 
 // Join classifies every packet of p.TX. grace is how long (µs) after a packet's expected arrival
@@ -444,15 +461,18 @@ func Join(p Pair, grace int64) *Result {
 					res.Bad++
 					continue
 				}
-				late := r.Code == tf.RxStale
+				stale := r.Code == tf.RxStale
+				late := stale
 				if !started {
 					top, started = r.Seq, true
 				} else if d := int32(r.Seq - top); d > 0 {
-					top = r.Seq
+					top = r.Seq // newer, or a sender restart far ahead: the decoder follows both
+				} else if -d >= ringSize {
+					top = r.Seq // a sender restart far behind: the decoder follows it
 				} else if -d >= holdBlocks {
 					late = true
 				}
-				rx = append(rx, rxPkt{key: key(r.Seq, r.Idx), t: wall(f, r.Time), late: late, ok: true})
+				rx = append(rx, rxPkt{key: key(r.Seq, r.Idx), t: wall(f, r.Time), late: late, stale: stale, ok: true})
 			case tf.KRxOther:
 				res.Bad++
 			case tf.KReportTx:
@@ -491,6 +511,7 @@ func Join(p Pair, grace int64) *Result {
 		return key(pa.Seq, pa.Idx) < key(pb.Seq, pb.Idx)
 	})
 	late := make([]bool, len(res.Packets))
+	stale := make([]bool, len(res.Packets))
 	j := 0
 	matched := 0
 	for _, i := range idx {
@@ -503,6 +524,7 @@ func Join(p Pair, grace int64) *Result {
 		if j < len(rx) && rx[j].key == k {
 			pk.RX = rx[j].t
 			late[i] = rx[j].late
+			stale[i] = rx[j].stale
 			matched++
 			j++
 		}
@@ -517,6 +539,10 @@ func Join(p Pair, grace int64) *Result {
 		switch {
 		case pk.RX != 0 && late[i]:
 			pk.Outcome = Late
+			pk.Stale = stale[i]
+			if !pk.Parity && !pk.Stale {
+				res.LateData++
+			}
 		case pk.RX != 0:
 			pk.Outcome = Delivered
 		case pk.Outcome == SendFailed:
@@ -554,7 +580,8 @@ func Join(p Pair, grace int64) *Result {
 
 	// FEC: a block is judged only if every packet it was sent as has a TX record (k and m from its
 	// block-close, or one data packet under fixed k:0; without either, its size is unknown) and
-	// none is unknown. It's repaired if at least k of its packets arrived in time.
+	// none is unknown. It's repaired if at least k of its packets arrived in time; if not, its data
+	// that the receiver forwarded anyway (in time, or late) isn't unrecovered.
 	type agg struct {
 		data, par, got, dataGot, unknown int
 		idx                              [4]uint64 // indices seen
@@ -581,11 +608,11 @@ func Join(p Pair, grace int64) *Result {
 		switch pk.Outcome {
 		case Delivered:
 			a.got++
-			if !pk.Parity {
-				a.dataGot++
-			}
 		case Unknown:
 			a.unknown++
+		}
+		if pk.DataDelivered() {
+			a.dataGot++
 		}
 	}
 	complete := func(seq uint32, a *agg) (k int, ok bool) {
@@ -631,7 +658,7 @@ func Join(p Pair, grace int64) *Result {
 			continue
 		}
 		pk.Judged = true
-		pk.Unrecovered = lostBlk[pk.Seq] && pk.Outcome != Delivered
+		pk.Unrecovered = lostBlk[pk.Seq] && !pk.DataDelivered()
 	}
 	return res
 }

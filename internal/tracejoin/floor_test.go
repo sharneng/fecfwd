@@ -2,7 +2,8 @@ package tracejoin
 
 import "testing"
 
-// blk appends one judged block to ps: outcomes of its data packets, then of its parity. Its
+// blk appends one judged block to ps: outcomes of its data packets, then of its parity
+// ('.' delivered, 'L' late, 'S' late and stale, 'u' unknown, anything else lost). Its
 // packets are all sent at the time len(ps) µs.
 func blk(ps []Packet, seq uint32, data, par string) []Packet {
 	return blkAt(ps, seq, data, par, int64(len(ps)), 0)
@@ -18,11 +19,13 @@ func blkAt(ps []Packet, seq uint32, data, par string, tx, gap int64) []Packet {
 			return Late
 		case 'u':
 			return Unknown
+		case 'S':
+			return Late // stale: see below
 		}
 		return Lost
 	}
 	for i := 0; i < len(data); i++ {
-		ps = append(ps, Packet{Seq: seq, Idx: byte(i), Len: 100, TX: tx, Outcome: out(data[i]), Judged: true})
+		ps = append(ps, Packet{Seq: seq, Idx: byte(i), Len: 100, TX: tx, Outcome: out(data[i]), Stale: data[i] == 'S', Judged: true})
 	}
 	for i := 0; i < len(par); i++ {
 		ps = append(ps, Packet{Seq: seq, Idx: byte(len(data) + i), Parity: true, Len: 120, TX: tx + gap, Outcome: out(par[i])})
@@ -53,9 +56,15 @@ func TestFloorReplay(t *testing.T) {
 		{"next packet lost too: both models lose it", func() []Packet {
 			return blk(blk(nil, 1, "x", "x"), 2, "x"+full[1:], ".")
 		}, 2, 20, BothLost, 1, 1, 0, 1, 120},
-		{"last packet delivered, next lost: both-lost saves, a late data packet counts as lost", func() []Packet {
+		{"last packet delivered, next lost: both-lost saves, a late data packet doesn't count toward repair", func() []Packet {
 			return blk(blk(nil, 1, "Lx.", "."), 2, "x"+full[1:], ".")
 		}, 3, 20, BothLost, 0, 0, 1, 1, 240}, // block 1: 2 of 3 in time, 2 added → saved; block 2: 20 of 20
+		{"N 0: a late data packet was forwarded, so only the lost one is unrecovered", func() []Packet {
+			return blk(nil, 1, "Lx.", "x")
+		}, 0, 20, BothLost, 1, 1, 0, 0, 0},
+		{"N 0: a stale data packet was not forwarded", func() []Packet {
+			return blk(nil, 1, "Sx.", "x")
+		}, 0, 20, BothLost, 1, 2, 0, 0, 0},
 		{"next unknown: prev alone decides", func() []Packet {
 			return blk(blk(nil, 1, "x", "."), 2, "u", "")
 		}, 2, 20, EitherLost, 0, 0, 0, 1, 120},
