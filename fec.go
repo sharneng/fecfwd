@@ -66,8 +66,19 @@ func setMaxPayload(n int) {
 
 // pool hands out packet buffers. Buffers given back with put() become reusable only
 // after release(), i.e. after the pending writes that may still point at them are done.
-// One pool per goroutine: no locking.
-type pool struct{ free, pending [][]byte }
+// With a send queue (-pace), put stamps each buffer with mark, the number of packets queued
+// so far, and releaseTo(n) frees only buffers stamped n or less: every packet that could point
+// at them has been sent. One pool per goroutine: no locking.
+type pool struct {
+	free    [][]byte
+	pending []pend
+	mark    uint64
+}
+
+type pend struct {
+	b    []byte
+	mark uint64
+}
 
 func (p *pool) get() []byte {
 	if n := len(p.free); n > 0 {
@@ -80,10 +91,26 @@ func (p *pool) get() []byte {
 }
 
 var bufsMade atomic.Int64    // packet buffers ever allocated, all pools
-func (p *pool) put(b []byte) { p.pending = append(p.pending, b) }
+func (p *pool) put(b []byte) { p.pending = append(p.pending, pend{b, p.mark}) }
 func (p *pool) release() {
-	p.free = append(p.free, p.pending...)
+	for _, x := range p.pending {
+		p.free = append(p.free, x.b)
+	}
 	p.pending = p.pending[:0]
+}
+
+// releaseTo frees the pending buffers stamped sent or less (stamps only grow: a prefix).
+func (p *pool) releaseTo(sent uint64) {
+	i := 0
+	for i < len(p.pending) && p.pending[i].mark <= sent {
+		p.free = append(p.free, p.pending[i].b)
+		i++
+	}
+	if i > 0 {
+		n := copy(p.pending, p.pending[i:])
+		clear(p.pending[n:])
+		p.pending = p.pending[:n]
+	}
 }
 
 type codecs map[int]reedsolomon.Encoder
