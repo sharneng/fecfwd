@@ -390,6 +390,17 @@ type Result struct {
 	MaxRun                                          int
 	Reports, ReportsRx, Adapts                      int
 	TXGaps, RXGaps                                  int
+	// The sender's side of adaptive FEC, for replays: the loss reports it received, in order,
+	// and when each block closed (µs, by sequence).
+	ReportLog []ReportRx
+	Closes    map[uint32]int64
+}
+
+// ReportRx is a loss report as the sender received it: when (µs), and its counters (shards
+// expected, lost net of late arrivals, data unrecovered; cumulative, mod 2^16).
+type ReportRx struct {
+	At      int64
+	E, L, U uint16
 }
 
 // LossRate is lost / (delivered + late + lost): the line's loss on judged packets.
@@ -420,7 +431,7 @@ type rxPkt struct {
 // Join classifies every packet of p.TX. grace is how long (µs) after a packet's expected arrival
 // the RX end must still have been recording for its absence to count as lost.
 func Join(p Pair, grace int64) *Result {
-	res := &Result{Pair: p, Grace: grace, Runs: map[int]int{}}
+	res := &Result{Pair: p, Grace: grace, Runs: map[int]int{}, Closes: map[uint32]int64{}}
 	// TX packets, block sizes
 	type bk struct{ k, m int }
 	blocks := map[uint32]bk{}
@@ -436,8 +447,12 @@ func Join(p Pair, grace int64) *Result {
 				res.Packets = append(res.Packets, pk)
 			case tf.KBlockClose:
 				blocks[r.Seq] = bk{int(r.Idx), int(r.H0)}
+				res.Closes[r.Seq] = wall(f, r.Time)
 			case tf.KReportRx:
 				res.ReportsRx++
+				b := r.Report()
+				res.ReportLog = append(res.ReportLog, ReportRx{At: wall(f, r.Time),
+					E: uint16(b[0])<<8 | uint16(b[1]), L: uint16(b[2])<<8 | uint16(b[3]), U: uint16(b[4])<<8 | uint16(b[5])})
 			case tf.KAdapt:
 				res.Adapts++
 			case tf.KEvent:

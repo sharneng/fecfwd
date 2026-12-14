@@ -15,10 +15,10 @@ package main
 
 import (
 	"encoding/binary"
-	"math"
 	"sync/atomic"
 	"time"
 
+	fm "github.com/sharneng/fecfwd/internal/fecmodel"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
@@ -28,16 +28,18 @@ const (
 	reportEvery = 100 * time.Millisecond
 	// The default target (-target, in %): at most this share of data lost after repair.
 	defaultTarget = 0.001
-	// The loss estimate rises fast (averaging over about upPkts packets) and falls slowly
-	// (time constant downTau, while reports carry packets).
-	upPkts     = 200
-	downTau    = 10 * time.Second
-	floorDecay = 10 * time.Second
+	floorDecay    = 10 * time.Second
 	// Unrecovered loss is judged over windows of floorWindow data packets (10 lost at the
 	// target), or sooner once floorEvidence are lost.
 	floorWindow   = 10000
 	floorEvidence = 20
-	reportsLost   = 2 * time.Second // no report for this long: send max
+	reportsLost   = fm.ReportsLost // no report for this long: send max
+)
+
+// The loss model (internal/fecmodel, shared with fectrace's replays).
+var (
+	residual = fm.Residual
+	failed   = fm.Failed
 )
 
 // encodeReport writes a report of the decoder's counters into b and returns its length.
@@ -63,13 +65,16 @@ type adapt struct {
 
 	cur  atomic.Int32 // chosen m
 	last atomic.Int64 // unix nanoseconds of the last report: the peer is there
-	tr   *stream      // -trace: adapt records when m changes (nil: off)
+
+	// -shorteps (issue #31): a lower bound on the parity of short blocks, sized for a
+	// failed-block goal at the loss estimate. eps 0: off.
+	eps   float64
+	pfail fm.ShortTable              // the highest random loss at which k:m fails at most eps of blocks
+	short atomic.Pointer[shortTable] // the bound per short block size; nil: no valid estimate
+	tr    *stream                    // -trace: adapt records when m changes (nil: off)
 
 	// decode goroutine only
-	have       bool
-	e0, l0, u0 uint16
-	at0        time.Time // when e0, l0, u0 were taken: the next sample covers the time since
-	est        float64   // loss estimate
+	fb         *fm.Feedback // the report counters and the loss estimate
 	floor      int
 	floorAt    time.Time
 	uAcc, dAcc float64 // unrecovered and data packets in the current window
@@ -88,43 +93,64 @@ func newAdapt(k, min, max int, target float64) *adapt {
 	// Until the first report arrives, target() still sends max (the peer may be an old version).
 	mid := (min + max + 1) / 2
 	a.cur.Store(int32(mid))
-	a.est = a.pmax[mid]
+	a.fb = fm.NewFeedback(a.pmax[mid])
 	return a
 }
 
-// residual is the expected share of data lost after repair in a block of k data and m
-// parity packets, at independent loss p: blocks that lose more than m packets lose j*k/n
-// data packets of k on average.
-func residual(k, m int, p float64) float64 {
-	n := k + m
-	if p <= 0 {
-		return 0
-	}
-	if p >= 1 {
-		return 1
-	}
-	lp, lq := math.Log(p), math.Log1p(-p)
-	ln, _ := math.Lgamma(float64(n + 1))
-	r := 0.0
-	for j := m + 1; j <= n; j++ {
-		lj, _ := math.Lgamma(float64(j + 1))
-		lnj, _ := math.Lgamma(float64(n - j + 1))
-		r += math.Exp(ln-lj-lnj+float64(j)*lp+float64(n-j)*lq) * float64(j) / float64(n)
-	}
-	return r
+func maxLoss(k, m int, target float64) float64 {
+	return fm.MaxLoss(func(p float64) float64 { return fm.Residual(k, m, p) }, target)
 }
 
-func maxLoss(k, m int, target float64) float64 {
-	lo, hi := 0.0, 1.0
-	for i := 0; i < 50; i++ {
-		mid := (lo + hi) / 2
-		if residual(k, m, mid) <= target {
-			lo = mid
-		} else {
-			hi = mid
-		}
+// shortTable is the parity lower bound mε(k) for each short block size k (1 … k-1) at one loss
+// estimate, and when a report last confirmed that estimate. It is published whole, so the
+// encoder reads the bound and its age together.
+type shortTable struct {
+	at int64 // unix nanoseconds of the report that produced or confirmed it
+	m  [maxShards]uint8
+}
+
+// setShortEps turns on the short-block bound (-shorteps) with failed-block goal eps (0: off).
+// Call before the adapt is in use.
+func (a *adapt) setShortEps(eps float64) {
+	a.eps = eps
+	a.pfail = nil
+	if eps <= 0 {
+		return
 	}
-	return lo
+	a.pfail = fm.NewShortTable(a.k, a.max, eps)
+}
+
+// shortMin is mε(k): the fewest parity packets for a block of k data packets to fail at most eps
+// of the time at loss p, or max if none do (best effort).
+func (a *adapt) shortMin(k int, p float64) int { return a.pfail.Min(k, p) }
+
+// shortBound is the lower bound for a short block of k data packets closed at now: mε(k) at the
+// latest valid estimate, or 0 if there is none or no report confirmed it within reportsLost.
+func (a *adapt) shortBound(k int, now time.Time) int {
+	s := a.short.Load()
+	if s == nil || k < 1 || k >= a.k || now.UnixNano()-s.at > int64(reportsLost) {
+		return 0
+	}
+	return int(s.m[k])
+}
+
+// publishShort publishes the bound for every short block size at the loss estimate, as of now.
+func (a *adapt) publishShort(now time.Time) {
+	s := &shortTable{at: now.UnixNano()}
+	for k := 1; k < a.k; k++ {
+		s.m[k] = uint8(a.shortMin(k, a.fb.Est))
+	}
+	a.short.Store(s)
+}
+
+// confirmShort marks the published bound as still current at now: a report arrived, and the
+// estimate it was computed from still stands. No-op without a bound.
+func (a *adapt) confirmShort(now time.Time) {
+	if s := a.short.Load(); s != nil {
+		c := *s
+		c.at = now.UnixNano()
+		a.short.Store(&c)
+	}
 }
 
 // pick returns the smallest m in [min, max] that handles loss p.
@@ -160,34 +186,20 @@ func (a *adapt) count(m, n int) {
 // report takes a report packet from the peer's decoder.
 func (a *adapt) report(b []byte, now time.Time) {
 	e, l, u := binary.BigEndian.Uint16(b[1:3]), binary.BigEndian.Uint16(b[3:5]), binary.BigEndian.Uint16(b[5:7])
-	dt := time.Duration(now.UnixNano() - a.last.Load())
-	stale := dt > reportsLost
 	a.last.Store(now.UnixNano())
-	if !a.have || stale {
-		// First report, or after a gap long enough for the counters to have wrapped.
-		a.have, a.e0, a.l0, a.u0, a.at0 = true, e, l, u, now
+	de, du, sample := a.fb.Report(e, l, u, now)
+	if a.eps > 0 && !a.fb.Valid() {
+		// A baseline (first report, or after a gap) carries no loss sample: no short-block
+		// bound until the next valid delta.
+		a.short.Store(nil)
+	}
+	if !sample {
+		if a.eps > 0 {
+			// The peer is there and the estimate still stands.
+			a.confirmShort(now)
+		}
 		return
 	}
-	de := int(e - a.e0)
-	dl := max(int(int16(l-a.l0)), 0) // net of late arrivals: may go down a little
-	du := max(int(int16(u-a.u0)), 0)
-	if de == 0 {
-		// Nothing accounted since the last sample (accounting is per block); it still shows the
-		// peer is there. The next sample covers this time too: the decay is per time, not report.
-		return
-	}
-	span := now.Sub(a.at0)
-	a.e0, a.l0, a.u0, a.at0 = e, l, u, now
-	if de > 1<<15 || dl > de || du > de {
-		return // implausible: resync
-	}
-	p := float64(dl) / float64(de)
-	if p > a.est {
-		a.est += float64(de) / float64(de+upPkts) * (p - a.est)
-	} else {
-		a.est += -math.Expm1(-float64(span)/float64(downTau)) * (p - a.est)
-	}
-
 	cur := int(a.cur.Load())
 	a.dAcc += float64(de) * float64(a.k) / float64(a.k+cur) // data share of the shards, roughly
 	a.uAcc += float64(du)
@@ -203,8 +215,11 @@ func (a *adapt) report(b []byte, now time.Time) {
 			a.floorAt = now
 		}
 	}
-	m := max(a.pick(a.est), a.floor)
+	m := max(a.pick(a.fb.Est), a.floor)
 	a.cur.Store(int32(m))
+	if a.eps > 0 {
+		a.publishShort(now)
+	}
 	if a.tr != nil && m != cur {
 		a.tr.rec(&tf.Record{Kind: tf.KAdapt, H0: byte(cur), H1: byte(m)}, trc.now())
 	}

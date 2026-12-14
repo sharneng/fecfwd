@@ -44,7 +44,7 @@ const (
 	KTxData     = 0x01 // a data packet handed to the socket (written after the send call returns; Time = the call's start)
 	KTxParity   = 0x02 // a parity packet, likewise
 	KBatch      = 0x03 // one send call: A = packets, Idx = failed (capped at 255), B = duration µs
-	KBlockClose = 0x04 // a block closed: Seq, Idx = data packets k, H0 = parity m (0 included)
+	KBlockClose = 0x04 // a block closed: Seq, Idx = data packets k, H0 = parity m (0 included), H1 = the -shorteps bound mε(k) in force (0: none)
 	KAdapt      = 0x05 // the controller's m changed: H0 = old m, H1 = new m
 	KReportRx   = 0x06 // a loss report received: Report = its 6 counter bytes
 	KRxData     = 0x11 // a received packet whose inner type is data
@@ -110,7 +110,7 @@ type Record struct {
 	Kind    byte
 	Seq     uint32 // packets, block-close: block sequence. Batch, event: A
 	Idx     byte   // packets: index. Block-close: k. Batch: failed. Event: type
-	H0, H1  byte   // packets: inner header [6], [7]. Block-close: H0 = m. Adapt: old, new m
+	H0, H1  byte   // packets: inner header [6], [7]. Block-close: H0 = m, H1 = -shorteps bound. Adapt: old, new m
 	Len     uint16 // packets: inner length (or wire length, see RxUnwrapFailed, RxOversize)
 	Pad     byte   // packets: obfuscation padding (0..15)
 	Outcome byte   // TX packets: OutSent / OutFailed
@@ -214,22 +214,23 @@ func PutReport(kind byte, rep []byte, t uint32) Record {
 
 // Header is the JSON header at the start of every file.
 type Header struct {
-	Version int    `json:"version"`
-	Role    string `json:"role"`      // "client" or "server"
-	Leg     string `json:"leg"`       // stable leg ID (-trace-leg)
-	Dir     string `json:"direction"` // "down" (server to client) or "up"
-	Stream  string `json:"stream"`    // "tx" or "rx"
-	Host    string `json:"host"`
-	BootID  string `json:"boot_id,omitempty"`
-	PID     int    `json:"pid"`
-	Start   string `json:"process_start"`     // RFC 3339, ns
-	FEC     string `json:"fec"`               // -f
-	Target  string `json:"target"`            // -target, %
-	Obfs    bool   `json:"obfs"`              // -k in use
-	Local   string `json:"local"`             // this end's socket address
-	Remote  string `json:"remote"`            // the other end: the server (client), or the client addr:port as seen (server)
-	Session uint64 `json:"session,omitempty"` // server: session number, unique within the process
-	Part    int    `json:"part"`              // 0, 1, ...: files of one stream, in order
+	Version  int    `json:"version"`
+	Role     string `json:"role"`      // "client" or "server"
+	Leg      string `json:"leg"`       // stable leg ID (-trace-leg)
+	Dir      string `json:"direction"` // "down" (server to client) or "up"
+	Stream   string `json:"stream"`    // "tx" or "rx"
+	Host     string `json:"host"`
+	BootID   string `json:"boot_id,omitempty"`
+	PID      int    `json:"pid"`
+	Start    string `json:"process_start"`       // RFC 3339, ns
+	FEC      string `json:"fec"`                 // -f
+	Target   string `json:"target"`              // -target, %
+	ShortEps string `json:"short_eps,omitempty"` // -shorteps, % (issue #31); empty: off
+	Obfs     bool   `json:"obfs"`                // -k in use
+	Local    string `json:"local"`               // this end's socket address
+	Remote   string `json:"remote"`              // the other end: the server (client), or the client addr:port as seen (server)
+	Session  uint64 `json:"session,omitempty"`   // server: session number, unique within the process
+	Part     int    `json:"part"`                // 0, 1, ...: files of one stream, in order
 	// PrevRecords, if not 0: the writer wrote every record of part Part-1, this many, before
 	// creating this file. A copy of that part holding exactly this many whole records proves
 	// recording up to this file's base (gaps and suspensions aside) even if its part-end event

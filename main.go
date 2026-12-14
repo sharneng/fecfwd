@@ -41,20 +41,21 @@ import (
 const batch = 64
 
 var (
-	fClient  = flag.Bool("c", false, "client mode: -l is where local WireGuard sends, -r is the server")
-	fServer  = flag.Bool("s", false, "server mode: -l is the public FEC port, -r is local WireGuard")
-	fListen  = flag.String("l", "", "listen address, host:port")
-	fRemote  = flag.String("r", "", "remote address, host:port")
-	fFEC     = flag.String("f", "20:10", "FEC for what this end sends: k:m (m=0: none), or k:min:max to adapt m to the measured loss")
-	fTarget  = flag.Float64("target", 100*defaultTarget, "with -f k:min:max: aim for at most this % of data lost after repair")
-	fTimeout = flag.Duration("timeout", 4*time.Millisecond, "close a partly filled block after this long")
-	fStats   = flag.Duration("stats", 0, "log counters at this interval (0: never)")
-	fDrop    = flag.Float64("drop", 0, "TEST ONLY: drop this share of received FEC packets")
-	fRcvBuf  = flag.Int("rcvbuf", 4<<20, "socket receive buffer, bytes")
-	fKey     = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format)")
-	fKeyFile = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
-	fMaxPkt  = flag.Int("maxpkt", defaultMaxPayload, "largest UDP payload forwarded, bytes; larger ones are dropped (both ends: the same)")
-	fMinPar  = flag.Int("minpar", -1, "parity floor for a short block that gets parity: at least this many parity packets, capped by max (-1: 2 with -f k:min:max, else 0)")
+	fClient   = flag.Bool("c", false, "client mode: -l is where local WireGuard sends, -r is the server")
+	fServer   = flag.Bool("s", false, "server mode: -l is the public FEC port, -r is local WireGuard")
+	fListen   = flag.String("l", "", "listen address, host:port")
+	fRemote   = flag.String("r", "", "remote address, host:port")
+	fFEC      = flag.String("f", "20:10", "FEC for what this end sends: k:m (m=0: none), or k:min:max to adapt m to the measured loss")
+	fTarget   = flag.Float64("target", 100*defaultTarget, "with -f k:min:max: aim for at most this % of data lost after repair")
+	fTimeout  = flag.Duration("timeout", 4*time.Millisecond, "close a partly filled block after this long")
+	fStats    = flag.Duration("stats", 0, "log counters at this interval (0: never)")
+	fDrop     = flag.Float64("drop", 0, "TEST ONLY: drop this share of received FEC packets")
+	fRcvBuf   = flag.Int("rcvbuf", 4<<20, "socket receive buffer, bytes")
+	fKey      = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format)")
+	fKeyFile  = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
+	fMaxPkt   = flag.Int("maxpkt", defaultMaxPayload, "largest UDP payload forwarded, bytes; larger ones are dropped (both ends: the same)")
+	fShortEps = flag.Float64("shorteps", 0, "with -f k:min:max: give a short block at least the parity for at most this % of such blocks to fail at the measured loss, capped by max (0: off)")
+	fMinPar   = flag.Int("minpar", -1, "parity floor for a short block that gets parity: at least this many parity packets, capped by max (-1: 2 with -f k:min:max, else 0)")
 )
 
 var ob *obfs // nil: no obfuscation
@@ -817,7 +818,9 @@ func adaptFor(k, mmin, mmax int) *adapt {
 	if mmin == mmax {
 		return nil
 	}
-	return newAdapt(k, mmin, mmax, *fTarget/100)
+	a := newAdapt(k, mmin, mmax, *fTarget/100)
+	a.setShortEps(*fShortEps / 100)
+	return a
 }
 
 // parseFEC reads -f: k:m (fixed, min = max = m) or k:min:max.
@@ -861,6 +864,12 @@ func main() {
 	}
 	setMaxPayload(*fMaxPkt)
 	paceSetup()
+	if *fShortEps < 0 || *fShortEps >= 100 {
+		log.Fatalf("-shorteps %v: want a percentage between 0 (off) and 100, e.g. 0.1", *fShortEps)
+	}
+	if *fShortEps > 0 && !adaptive {
+		log.Fatalf("-shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss")
+	}
 	if *fMinPar < -1 || *fMinPar > maxShards {
 		log.Fatalf("-minpar %d: want 0..%d, or -1 for the default", *fMinPar, maxShards)
 	}

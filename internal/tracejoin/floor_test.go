@@ -1,6 +1,9 @@
 package tracejoin
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 // blk appends one judged block to ps: outcomes of its data packets, then of its parity
 // ('.' delivered, 'L' late, 'S' late and stale, 'u' unknown, anything else lost). Its
@@ -244,5 +247,53 @@ func TestParseFEC(t *testing.T) {
 		if _, _, err := ParseFEC(in); err == nil {
 			t.Errorf("%q accepted", in)
 		}
+	}
+}
+
+// -shorteps replay (issue #31): only blocks closed with a valid, fresh estimate get the bound.
+func TestFloorShortEps(t *testing.T) {
+	const ms = 1000 // µs
+	full := "...................."
+	var ps []Packet
+	ps = blkAt(ps, 1, "x", "xx", 40*ms, 0)   // closes before the first loss sample
+	ps = blkAt(ps, 2, "x", "xx", 190*ms, 0)  // fresh estimate: raised to mε(1) = 3
+	ps = blkAt(ps, 3, ".", "..", 2400*ms, 0) // more than ReportsLost after the last report
+	ps = blkAt(ps, 4, full, ".", 2500*ms, 0) // full: never raised
+	r := &Result{Packets: ps, Closes: map[uint32]int64{1: 50 * ms, 2: 200 * ms, 3: 2400 * ms, 4: 2500 * ms}}
+	r.ReportLog = []ReportRx{{At: 0, E: 1000, L: 0}, {At: 100 * ms, E: 2000, L: 170}}
+	s := Setting{BK: 20, Max: 20, N: 2, Eps: 0.001, Est0: 0.17}
+	f := Floor(r, s, BothLost)
+	if f.Raised != 1 || f.ByK[1].Raised != 1 || f.AddedBytes != 120 {
+		t.Fatalf("raised %d (k=1: %d), added %d bytes; want block 2 alone, +1 parity", f.Raised, f.ByK[1].Raised, f.AddedBytes)
+	}
+	if f.ByK[1].Blocks != 3 || f.ByK[1].Estimated != 1 || f.ByK[20].Blocks != 1 || f.ByK[20].Estimated != 0 {
+		t.Fatalf("by k: %+v / %+v", f.ByK[1], f.ByK[20])
+	}
+	// Block 2's added packet sits between a lost parity packet and a delivered one: both-lost
+	// keeps it, so the block is saved. Block 1 stays lost.
+	if f.BlocksLost != 1 || f.Saved != 1 {
+		t.Fatalf("lost %v saved %v, want 1 and 1", f.BlocksLost, f.Saved)
+	}
+	// Expected failure at the estimate (0.17) with 1+3: p⁴.
+	if want := 0.17 * 0.17 * 0.17 * 0.17; math.Abs(f.ByK[1].ExpFailed-want) > 1e-12 {
+		t.Fatalf("expected failed %g, want %g", f.ByK[1].ExpFailed, want)
+	}
+	// Eps 0 is the floor alone.
+	s.Eps = 0
+	if f := Floor(r, s, BothLost); f.Raised != 0 {
+		t.Fatalf("eps 0: raised %d", f.Raised)
+	}
+	// The sum of two replays sums by k.
+	if g := f.Add(f); g.ByK[1].Blocks != 6 || g.ByK[20].Blocks != 2 {
+		t.Fatalf("Add by k: %+v", g.ByK[1])
+	}
+}
+
+func TestStartEstimate(t *testing.T) {
+	if e, err := StartEstimate("20:0:20", "0.1"); err != nil || e < 0.1 || e > 0.3 {
+		t.Fatalf("20:0:20 at 0.1%%: %v %v", e, err)
+	}
+	if e, err := StartEstimate("20:5", "0.1"); err != nil || e != 0 {
+		t.Fatalf("fixed: %v %v", e, err)
 	}
 }
