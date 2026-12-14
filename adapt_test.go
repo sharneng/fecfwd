@@ -490,7 +490,7 @@ func TestAdaptDecayIndependentOfReportRate(t *testing.T) {
 			a.report(reportOf(e, 0, 0), c.now())
 			c.step(every)
 		}
-		return a, a.est
+		return a, a.fb.Est
 	}
 	slow, estSlow := run(time.Second)
 	fast, estFast := run(100 * time.Millisecond)
@@ -518,10 +518,10 @@ func TestAdaptHeartbeatReports(t *testing.T) {
 			t.Fatalf("heartbeats at %d: target %d, want the chosen m", i, m)
 		}
 	}
-	before := a.est
+	before := a.fb.Est
 	a.report(reportOf(100, 0, 0), c.now())
-	if want := before * math.Exp(-0.3); math.Abs(a.est-want) > 1e-12 {
-		t.Fatalf("after 3 s: est %.9f, want %.9f (decay over the whole 3 s)", a.est, want)
+	if want := before * math.Exp(-0.3); math.Abs(a.fb.Est-want) > 1e-12 {
+		t.Fatalf("after 3 s: est %.9f, want %.9f (decay over the whole 3 s)", a.fb.Est, want)
 	}
 }
 

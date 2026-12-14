@@ -176,6 +176,9 @@ func (t *tracer) newStream(role, kind, local, remote string, session uint64) *st
 		FEC: *fFEC, Target: fmt.Sprint(*fTarget), Obfs: ob != nil,
 		Local: local, Remote: remote, Session: session,
 	}}
+	if *fShortEps > 0 {
+		s.hdr.ShortEps = fmt.Sprint(*fShortEps)
+	}
 	t.mu.Lock()
 	if t.closing {
 		t.mu.Unlock()

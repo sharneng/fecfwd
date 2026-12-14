@@ -2,8 +2,12 @@ package tracejoin
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	fm "github.com/sharneng/fecfwd/internal/fecmodel"
 )
 
 // The parity floor's what-if (issue #16): replay a joined trace as if the sender had raised
@@ -160,9 +164,46 @@ func (f ChainFit) pDeliver(add, need int, prevLost bool) float64 {
 // Setting is what the replay applies: the sender's block size and most parity per block (from
 // its -f), the adaptive minimum target Min (k:Min:max; 0: as recorded), the parity floor N, and
 // the sender's -timeout in µs (0: the default, 4 ms), which Min needs to re-form blocks.
+//
+// Eps, if above 0, replays -shorteps (issue #31): a short block that gets parity gets at least
+// mε(k), the parity for at most Eps of such blocks to fail at the loss estimate the sender had
+// when the block closed. The estimate is the sender's own, run over the reports it received
+// (Result.ReportLog) from Est0, the estimate it starts from. Those reports come from the
+// recorded run, so the replay can't show how the extra parity would have changed later reports.
 type Setting struct {
 	BK, Max, Min, N int
 	Timeout         int64
+	Eps, Est0       float64
+}
+
+// KStat is one block size's part of a replay. The Est* fields cover only the blocks that closed
+// with a valid estimate from fresh reports (the cohort): their count and data packets, their
+// replayed failed blocks and unrecovered data, and the loss model's expectation of both at that
+// estimate with the replayed parity (Exp*). Compare Exp* with Est*, not with the totals.
+type KStat struct {
+	Blocks, Raised, Data    int
+	AddedBytes              int64
+	BlocksLost, Unrecovered float64
+
+	Estimated, EstData      int
+	EstBlocksLost, EstUnrec float64
+	ExpFailed, ExpUnrec     float64
+}
+
+func (k KStat) add(o KStat) KStat {
+	k.Blocks += o.Blocks
+	k.Raised += o.Raised
+	k.Data += o.Data
+	k.Estimated += o.Estimated
+	k.EstData += o.EstData
+	k.EstBlocksLost += o.EstBlocksLost
+	k.EstUnrec += o.EstUnrec
+	k.AddedBytes += o.AddedBytes
+	k.BlocksLost += o.BlocksLost
+	k.Unrecovered += o.Unrecovered
+	k.ExpFailed += o.ExpFailed
+	k.ExpUnrec += o.ExpUnrec
+	return k
 }
 
 // FloorResult is one replay of a joined trace.
@@ -183,6 +224,8 @@ type FloorResult struct {
 	// taken as lost (the fallback), and the result is a bound for them, not an estimate.
 	Fit      ChainFit
 	Fallback int
+	// By block size k (index k, 1 … BK).
+	ByK []KStat
 }
 
 // Add sums two replays of the same setting and model (e.g. two sessions of one leg).
@@ -199,6 +242,12 @@ func (f FloorResult) Add(o FloorResult) FloorResult {
 	f.BlocksLost += o.BlocksLost
 	f.Saved += o.Saved
 	f.Fallback += o.Fallback
+	if len(f.ByK) < len(o.ByK) {
+		f.ByK = append(f.ByK, make([]KStat, len(o.ByK)-len(f.ByK))...)
+	}
+	for k := range o.ByK {
+		f.ByK[k] = f.ByK[k].add(o.ByK[k])
+	}
 	return f
 }
 
@@ -247,6 +296,8 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 		first                   int64 // send time of the first packet
 		last                    int   // index in r.Packets of the block's last packet
 		judged                  bool
+		seq                     uint32
+		reformed                bool // a zero-target block replayed under Min: its close is synthetic
 	}
 	per := map[uint32]*blk{}
 	var order []*blk
@@ -254,7 +305,7 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 		pk := &r.Packets[i]
 		a := per[pk.Seq]
 		if a == nil {
-			a = &blk{first: pk.TX}
+			a = &blk{first: pk.TX, seq: pk.Seq}
 			per[pk.Seq] = a
 			order = append(order, a)
 		}
@@ -302,9 +353,11 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 			open.dataBytes += a.dataBytes
 			open.dlen = max(open.dlen, a.dlen)
 			open.last = a.last
+			open.reformed = true
 			continue
 		}
 		c := *a
+		c.reformed = true
 		open = &c
 		blocks = append(blocks, open)
 	}
@@ -316,7 +369,30 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 		win, all = fitChain(r)
 		res.Fit = all.fit()
 	}
-	for _, a := range blocks {
+	// Close times (µs). A recorded block: its block-close record, else the send time of its last
+	// packet. A block re-formed under Min closes as the encoder would close it: at its bk-th data
+	// packet, else at the timeout after its first.
+	closes := make([]int64, len(blocks))
+	for i, a := range blocks {
+		c, ok := r.Closes[a.seq]
+		switch {
+		case a.reformed && a.data >= bk:
+			closes[i] = r.Packets[a.last].TX
+		case a.reformed:
+			closes[i] = a.first + timeout
+		case ok:
+			closes[i] = c
+		default:
+			closes[i] = r.Packets[a.last].TX
+		}
+	}
+	est, fresh := LiveEstimate(r, closes, s.Est0)
+	var tbl fm.ShortTable
+	if s.Eps > 0 {
+		tbl = fm.NewShortTable(bk, mmax, s.Eps)
+	}
+	res.ByK = make([]KStat, bk+1)
+	for i, a := range blocks {
 		k, m := a.data, a.par
 		res.Blocks++
 		res.DataJudged += a.data
@@ -330,8 +406,17 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 		if (m > 0 || s.Min > 0) && k < bk {
 			res.Short++
 			mt = max(mt, min(n, mmax))
+			if tbl != nil && fresh[i] {
+				mt = max(mt, tbl.Min(k, est[i]))
+			}
 		}
 		add := mt - m
+		ks := KStat{Blocks: 1, Data: a.data}
+		if fresh[i] {
+			ks.Estimated = 1
+			ks.ExpFailed = fm.Failed(k, mt, est[i])
+			ks.ExpUnrec = fm.Residual(k, mt, est[i]) * float64(k)
+		}
 		pFail := 0.0 // the replayed block's probability of unrecovered data
 		if a.got < k && a.dataGot < a.data {
 			pFail = 1
@@ -339,6 +424,8 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 		if add > 0 {
 			res.Raised++
 			res.AddedBytes += int64(add * a.parLen)
+			ks.Raised = 1
+			ks.AddedBytes = int64(add * a.parLen)
 			last := &r.Packets[a.last]
 			prev := bad(last.Outcome)
 			if pFail > 0 {
@@ -368,7 +455,62 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 		}
 		res.BlocksLost += pFail
 		res.Unrecovered += pFail * float64(a.data-a.dataGot)
+		ks.BlocksLost = pFail
+		ks.Unrecovered = pFail * float64(a.data-a.dataGot)
+		if fresh[i] {
+			ks.EstData = a.data
+			ks.EstBlocksLost, ks.EstUnrec = ks.BlocksLost, ks.Unrecovered
+		}
+		if k <= bk {
+			res.ByK[k] = res.ByK[k].add(ks)
+		}
 	}
 	res.Saved = float64(recLost) - res.BlocksLost
 	return res
+}
+
+// LiveEstimate runs the sender's loss estimator (fecmodel.Feedback, from est0) over the reports
+// it received, and gives the estimate at each close time and whether it was valid and fresh
+// then: a loss sample since the last baseline, and a report within ReportsLost. That is when
+// the sender would have applied a -shorteps bound.
+func LiveEstimate(r *Result, closes []int64, est0 float64) (est []float64, fresh []bool) {
+	est, fresh = make([]float64, len(closes)), make([]bool, len(closes))
+	idx := make([]int, len(closes))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(a, b int) bool { return closes[idx[a]] < closes[idx[b]] })
+	fb := fm.NewFeedback(est0)
+	j, last := 0, int64(0)
+	for _, i := range idx {
+		for ; j < len(r.ReportLog) && r.ReportLog[j].At <= closes[i]; j++ {
+			rp := r.ReportLog[j]
+			fb.Report(rp.E, rp.L, rp.U, time.UnixMicro(rp.At))
+			last = rp.At
+		}
+		est[i] = fb.Est
+		fresh[i] = fb.Valid() && closes[i]-last <= fm.ReportsLost.Microseconds()
+	}
+	return est, fresh
+}
+
+// StartEstimate is the loss estimate an adaptive sender with -f fec and -target target (%, as in
+// the trace header) starts from: what the parity halfway between min and max (rounded up) is
+// sized for. 0 for fixed FEC.
+func StartEstimate(fec, target string) (float64, error) {
+	f := strings.Split(fec, ":")
+	if len(f) != 3 {
+		return 0, nil
+	}
+	bk, e1 := strconv.Atoi(f[0])
+	lo, e2 := strconv.Atoi(f[1])
+	hi, e3 := strconv.Atoi(f[2])
+	tg, e4 := strconv.ParseFloat(target, 64)
+	for _, e := range []error{e1, e2, e3, e4} {
+		if e != nil {
+			return 0, fmt.Errorf("-f %q -target %q: %v", fec, target, e)
+		}
+	}
+	mid := (lo + hi + 1) / 2
+	return fm.MaxLoss(func(p float64) float64 { return fm.Residual(bk, mid, p) }, tg/100), nil
 }

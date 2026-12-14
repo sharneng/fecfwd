@@ -222,7 +222,7 @@ func (e *encoder) flush(emit func([]byte)) {
 	if k == 0 {
 		return
 	}
-	var m int
+	var m, bound int
 	if e.a == nil {
 		m = parityCount(e.m, k, e.k, e.minpar, e.m)
 	} else {
@@ -234,6 +234,12 @@ func (e *encoder) flush(emit func([]byte)) {
 		}
 		e.a.count(t, k)
 		m = parityCount(t, k, e.bk, e.minpar, e.a.max)
+		if t > 0 && k < e.bk && e.a.eps > 0 {
+			// -shorteps (issue #31): at least mε(k), from a report fresh at close. t stays as
+			// above: the current target, judged stale by the open time.
+			bound = e.a.shortBound(k, e.now())
+			m = max(m, bound)
+		}
 	}
 	if m > 0 {
 		size := e.size
@@ -265,7 +271,7 @@ func (e *encoder) flush(emit func([]byte)) {
 	}
 	if e.tr != nil && (e.a != nil || e.m > 0) {
 		// With fixed -f k:0 every block is one data packet: no record needed.
-		e.tr.rec(&tf.Record{Kind: tf.KBlockClose, Seq: e.seq, Idx: byte(k), H0: byte(m)}, trc.now())
+		e.tr.rec(&tf.Record{Kind: tf.KBlockClose, Seq: e.seq, Idx: byte(k), H0: byte(m), H1: byte(bound)}, trc.now())
 	}
 	for i := 0; i < k; i++ {
 		e.p.put(e.data[i])
