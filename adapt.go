@@ -109,15 +109,23 @@ type shortTable struct {
 	m  [maxShards]uint8
 }
 
-// setShortEps turns on the short-block bound (-shorteps) with failed-block goal eps (0: off).
-// Call before the adapt is in use.
+// setShortEps turns on the short-block bound (-shorteps) with failed-block goal eps (0: off),
+// building its table. Call before the adapt is in use.
 func (a *adapt) setShortEps(eps float64) {
-	a.eps = eps
-	a.pfail = nil
-	if eps <= 0 {
-		return
+	var t fm.ShortTable
+	if eps > 0 {
+		t = fm.NewShortTable(a.k, a.max, eps)
 	}
-	a.pfail = fm.NewShortTable(a.k, a.max, eps)
+	a.useShortTable(eps, t)
+}
+
+// useShortTable turns on the short-block bound with goal eps and its table t, built for this
+// adapt's k and max (fm.NewShortTable). The table is read-only: sessions share one.
+func (a *adapt) useShortTable(eps float64, t fm.ShortTable) {
+	a.eps, a.pfail = 0, nil
+	if eps > 0 {
+		a.eps, a.pfail = eps, t
+	}
 }
 
 // shortMin is mε(k): the fewest parity packets for a block of k data packets to fail at most eps

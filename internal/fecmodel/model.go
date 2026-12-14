@@ -17,6 +17,14 @@ const (
 	ReportsLost = 2 * time.Second
 )
 
+// lgf[i] is ln(i!) for every block size (at most 256 shards).
+var lgf = func() (t [257]float64) {
+	for i := range t {
+		t[i], _ = math.Lgamma(float64(i + 1))
+	}
+	return
+}()
+
 // tail sums P(j of n lost) for j > m at independent loss p, each term weighted by w(j, n).
 func tail(k, m int, p float64, w func(j, n int) float64) float64 {
 	n := k + m
@@ -27,12 +35,9 @@ func tail(k, m int, p float64, w func(j, n int) float64) float64 {
 		return w(n, n)
 	}
 	lp, lq := math.Log(p), math.Log1p(-p)
-	ln, _ := math.Lgamma(float64(n + 1))
 	r := 0.0
 	for j := m + 1; j <= n; j++ {
-		lj, _ := math.Lgamma(float64(j + 1))
-		lnj, _ := math.Lgamma(float64(n - j + 1))
-		r += math.Exp(ln-lj-lnj+float64(j)*lp+float64(n-j)*lq) * w(j, n)
+		r += math.Exp(lgf[n]-lgf[j]-lgf[n-j]+float64(j)*lp+float64(n-j)*lq) * w(j, n)
 	}
 	return r
 }

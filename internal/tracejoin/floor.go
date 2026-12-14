@@ -176,14 +176,18 @@ type Setting struct {
 	Eps, Est0       float64
 }
 
-// KStat is one block size's part of a replay. Estimated blocks closed with a valid estimate
-// from fresh reports; Exp* are the loss model's expectations for them at that estimate, with
-// the replayed parity: failed blocks, and unrecovered data packets.
+// KStat is one block size's part of a replay. The Est* fields cover only the blocks that closed
+// with a valid estimate from fresh reports (the cohort): their count and data packets, their
+// replayed failed blocks and unrecovered data, and the loss model's expectation of both at that
+// estimate with the replayed parity (Exp*). Compare Exp* with Est*, not with the totals.
 type KStat struct {
-	Blocks, Raised, Data, Estimated int
-	AddedBytes                      int64
-	BlocksLost, Unrecovered         float64
-	ExpFailed, ExpUnrec             float64
+	Blocks, Raised, Data    int
+	AddedBytes              int64
+	BlocksLost, Unrecovered float64
+
+	Estimated, EstData      int
+	EstBlocksLost, EstUnrec float64
+	ExpFailed, ExpUnrec     float64
 }
 
 func (k KStat) add(o KStat) KStat {
@@ -191,6 +195,9 @@ func (k KStat) add(o KStat) KStat {
 	k.Raised += o.Raised
 	k.Data += o.Data
 	k.Estimated += o.Estimated
+	k.EstData += o.EstData
+	k.EstBlocksLost += o.EstBlocksLost
+	k.EstUnrec += o.EstUnrec
 	k.AddedBytes += o.AddedBytes
 	k.BlocksLost += o.BlocksLost
 	k.Unrecovered += o.Unrecovered
@@ -290,7 +297,7 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 		last                    int   // index in r.Packets of the block's last packet
 		judged                  bool
 		seq                     uint32
-		reformed                bool // re-formed from zero-target blocks under Min
+		reformed                bool // a zero-target block replayed under Min: its close is synthetic
 	}
 	per := map[uint32]*blk{}
 	var order []*blk
@@ -350,6 +357,7 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 			continue
 		}
 		c := *a
+		c.reformed = true
 		open = &c
 		blocks = append(blocks, open)
 	}
@@ -361,13 +369,20 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 		win, all = fitChain(r)
 		res.Fit = all.fit()
 	}
-	// Close times (µs): the block-close record, or for a block without one (or re-formed under
-	// Min) the send time of its last packet.
+	// Close times (µs). A recorded block: its block-close record, else the send time of its last
+	// packet. A block re-formed under Min closes as the encoder would close it: at its bk-th data
+	// packet, else at the timeout after its first.
 	closes := make([]int64, len(blocks))
 	for i, a := range blocks {
-		if c, ok := r.Closes[a.seq]; ok && !a.reformed {
+		c, ok := r.Closes[a.seq]
+		switch {
+		case a.reformed && a.data >= bk:
+			closes[i] = r.Packets[a.last].TX
+		case a.reformed:
+			closes[i] = a.first + timeout
+		case ok:
 			closes[i] = c
-		} else {
+		default:
 			closes[i] = r.Packets[a.last].TX
 		}
 	}
@@ -442,6 +457,10 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 		res.Unrecovered += pFail * float64(a.data-a.dataGot)
 		ks.BlocksLost = pFail
 		ks.Unrecovered = pFail * float64(a.data-a.dataGot)
+		if fresh[i] {
+			ks.EstData = a.data
+			ks.EstBlocksLost, ks.EstUnrec = ks.BlocksLost, ks.Unrecovered
+		}
 		if k <= bk {
 			res.ByK[k] = res.ByK[k].add(ks)
 		}

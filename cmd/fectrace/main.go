@@ -217,6 +217,48 @@ func pctf(a float64, b int) string {
 	return fmt.Sprintf("%.3f%%", 100*a/float64(b))
 }
 
+// legTotal sums one leg's replays over its sessions, row by row: by setting (block size and
+// max included) and model, not by position, since sessions of one leg can differ in -f and so
+// in which settings they replay.
+type legTotal struct {
+	sessions int
+	keys     []rowKey // in first-seen order
+	rows     map[rowKey]tracejoin.FloorResult
+	seen     map[rowKey]int // sessions that replayed the row
+}
+
+type rowKey struct {
+	tracejoin.Setting
+	Model tracejoin.Model
+}
+
+func (t *legTotal) add(fs []tracejoin.FloorResult) {
+	if t.rows == nil {
+		t.rows, t.seen = map[rowKey]tracejoin.FloorResult{}, map[rowKey]int{}
+	}
+	t.sessions++
+	for _, f := range fs {
+		s := f.Setting
+		s.Est0 = 0 // where the estimator starts depends on -f and -target, not on the setting
+		k := rowKey{s, f.Model}
+		if _, ok := t.rows[k]; !ok {
+			t.keys = append(t.keys, k)
+		}
+		t.rows[k] = t.rows[k].Add(f)
+		t.seen[k]++
+	}
+}
+
+// mixedFEC says whether the leg's sessions replayed more than one block size or max.
+func (t *legTotal) mixedFEC() bool {
+	for _, k := range t.keys {
+		if k.BK != t.keys[0].BK || k.Max != t.keys[0].Max {
+			return true
+		}
+	}
+	return false
+}
+
 // replay lists the settings fectrace floor tries: every minimum target with every floor.
 type replay struct {
 	mins, ns []int
@@ -259,8 +301,7 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 		defer cw.Flush()
 		fmt.Fprintln(cw, "leg,direction,tx_us,seq,idx,parity,len,outcome,rx_us,delay_var_us,fec_judged,unrecovered")
 	}
-	totals := map[string][]tracejoin.FloorResult{}
-	sessions := map[string]int{}
+	totals := map[string]*legTotal{}
 	var legs []string
 	for _, p := range pairs {
 		r := tracejoin.Join(p, grace.Microseconds())
@@ -330,12 +371,9 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 			lk := h.Leg + " " + h.Dir
 			if totals[lk] == nil {
 				legs = append(legs, lk)
-				totals[lk] = make([]tracejoin.FloorResult, len(fs))
+				totals[lk] = &legTotal{}
 			}
-			for i := range fs {
-				totals[lk][i] = totals[lk][i].Add(fs[i])
-			}
-			sessions[lk]++
+			totals[lk].add(fs)
 		}
 		if cw != nil {
 			ref := int64(0)
@@ -357,13 +395,22 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 		}
 	}
 	for _, lk := range legs {
-		fmt.Printf("\n== %s: parity floor replay, total of %d session(s)\n", lk, sessions[lk])
+		lt := totals[lk]
+		fmt.Printf("\n== %s: parity floor replay, total of %d session(s)\n", lk, lt.sessions)
 		floorHeader()
-		for _, f := range totals[lk] {
-			floorRow(f)
+		mixed := lt.mixedFEC()
+		for _, key := range lt.keys {
+			floorRow(lt.rows[key])
+			if n := lt.seen[key]; mixed || n < lt.sessions {
+				fmt.Printf("         ^ -f %d:..:%d, %d of %d sessions\n", key.BK, key.Max, n, lt.sessions)
+			}
 		}
 		if floors.anyEps() {
-			byK(totals[lk])
+			var rows []tracejoin.FloorResult
+			for _, key := range lt.keys {
+				rows = append(rows, lt.rows[key])
+			}
+			byK(rows)
 		}
 	}
 	if len(probs) > 0 {
@@ -450,16 +497,18 @@ func epsStr(e float64) string {
 	return fmt.Sprintf("%g%%", 100*e)
 }
 
-// byK prints the replays by block size, chain model only: failed blocks and unrecovered data as
-// replayed and as the loss model expects at the sender's live estimate, and added bytes.
+// byK prints the replays by block size, chain model only: blocks, raised, failed blocks and
+// unrecovered data as replayed, added bytes; then the same for the blocks that closed with a
+// live estimate (est), next to what the loss model expects for them at that estimate.
 func byK(fs []tracejoin.FloorResult) {
-	fmt.Println("   by block size, chain model. exp: the loss model at the sender's live estimate, over the blocks that had one (est).")
+	fmt.Println("   by block size, chain model. est: blocks with the sender's live estimate at close; exp: the loss model's expectation for them.")
 	for _, f := range fs {
 		if f.Model != tracejoin.Chain && !(f.Min == 0 && f.N == 0 && f.Eps == 0) {
 			continue
 		}
 		fmt.Printf("   min %d N %d eps %s\n", f.Min, f.N, epsStr(f.Eps))
-		fmt.Printf("   %4s %9s %9s %9s %11s %11s %11s %11s %12s\n", "k", "blocks", "est", "raised", "failed", "exp failed", "unrecov", "exp unrec", "added/data")
+		fmt.Printf("   %4s %9s %9s %9s %9s %11s | %9s %9s %10s %9s %10s\n", "k", "blocks", "raised", "failed", "unrecov", "added/data",
+			"est", "failed", "exp failed", "unrecov", "exp unrec")
 		for k, s := range f.ByK {
 			if s.Blocks == 0 {
 				continue
@@ -468,8 +517,10 @@ func byK(fs []tracejoin.FloorResult) {
 			if f.DataBytes > 0 {
 				added = fmt.Sprintf("%.3f%%", 100*float64(s.AddedBytes)/float64(f.DataBytes))
 			}
-			fmt.Printf("   %4d %9d %9d %9d %11s %11s %11s %11s %12s\n", k, s.Blocks, s.Estimated, s.Raised,
-				pctf(s.BlocksLost, s.Blocks), pctf(s.ExpFailed, s.Estimated), pctf(s.Unrecovered, s.Data), pctf(s.ExpUnrec, s.Data), added)
+			fmt.Printf("   %4d %9d %9d %9s %9s %11s | %9d %9s %10s %9s %10s\n", k, s.Blocks, s.Raised,
+				pctf(s.BlocksLost, s.Blocks), pctf(s.Unrecovered, s.Data), added,
+				s.Estimated, pctf(s.EstBlocksLost, s.Estimated), pctf(s.ExpFailed, s.Estimated),
+				pctf(s.EstUnrec, s.EstData), pctf(s.ExpUnrec, s.EstData))
 		}
 	}
 }

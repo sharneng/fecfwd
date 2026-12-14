@@ -297,3 +297,61 @@ func TestStartEstimate(t *testing.T) {
 		t.Fatalf("fixed: %v %v", e, err)
 	}
 }
+
+// Under Min, a re-formed block closes where the encoder would close it: at the timeout after
+// its first packet (short), not at its last data send or the recorded zero-target close. The
+// -eps bound reads the estimate there (PR #32 review).
+func TestFloorShortEpsReformedClose(t *testing.T) {
+	const ms = 1000
+	reports := []ReportRx{{At: 0, E: 1000, L: 0}, {At: 3 * ms, E: 2000, L: 170}} // valid from 3 ms
+	s := Setting{BK: 20, Max: 20, Min: 2, N: 2, Eps: 0.001, Est0: 0.17, Timeout: 4 * ms}
+
+	// Two zero-target singletons at 1 and 2 ms, re-formed into one block of 2 closing at 5 ms.
+	var ps []Packet
+	ps = blkAt(ps, 1, ".", "", 1*ms, 0)
+	ps = blkAt(ps, 2, ".", "", 2*ms, 0)
+	r := &Result{Packets: ps, ReportLog: reports, Closes: map[uint32]int64{1: 1 * ms, 2: 2 * ms}}
+	f := Floor(r, s, BothLost)
+	if f.Blocks != 1 || f.ByK[2].Estimated != 1 || f.ByK[2].Raised != 1 {
+		t.Fatalf("pair: blocks %d, k=2 %+v; want one block of 2 closed at 5 ms with the estimate", f.Blocks, f.ByK[2])
+	}
+	// mε(2) at 17% for 0.1% is 4, above the floor's 2: 4 parity of 102 bytes added.
+	if f.AddedBytes != 4*102 {
+		t.Fatalf("pair: added %d bytes, want %d", f.AddedBytes, 4*102)
+	}
+
+	// A lone zero-target singleton at 2 ms: re-formed as a short block of 1, closing at 6 ms.
+	r = &Result{Packets: blkAt(nil, 1, ".", "", 2*ms, 0), ReportLog: reports, Closes: map[uint32]int64{1: 2 * ms}}
+	if f := Floor(r, s, BothLost); f.ByK[1].Estimated != 1 {
+		t.Fatalf("singleton: %+v, want closed at its timeout with the estimate", f.ByK[1])
+	}
+
+	// A re-formed block that fills to bk closes at its 20th packet, before the report.
+	ps = nil
+	for i := 0; i < 20; i++ {
+		ps = blkAt(ps, uint32(i), ".", "", 100+int64(i), 0)
+	}
+	r = &Result{Packets: ps, ReportLog: reports}
+	if f := Floor(r, s, BothLost); f.Blocks != 1 || f.ByK[20].Blocks != 1 || f.ByK[20].Estimated != 0 {
+		t.Fatalf("full: blocks %d, k=20 %+v; want closed at its last packet, before any estimate", f.Blocks, f.ByK[20])
+	}
+}
+
+// The model's expectation and the replayed losses it is compared with cover the same blocks:
+// those with an estimate (PR #32 review).
+func TestFloorShortEpsCohort(t *testing.T) {
+	const ms = 1000
+	var ps []Packet
+	ps = blkAt(ps, 1, "x", "xx", 40*ms, 0)  // before the estimate: lost, outside the cohort
+	ps = blkAt(ps, 2, ".", "..", 190*ms, 0) // with it: delivered
+	r := &Result{Packets: ps, Closes: map[uint32]int64{1: 50 * ms, 2: 200 * ms},
+		ReportLog: []ReportRx{{At: 0, E: 1000}, {At: 100 * ms, E: 2000, L: 170}}}
+	k := Floor(r, Setting{BK: 20, Max: 20, N: 2, Est0: 0.17}, BothLost).ByK[1]
+	if k.Blocks != 2 || k.Data != 2 || k.BlocksLost != 1 || k.Estimated != 1 || k.EstData != 1 || k.EstBlocksLost != 0 || k.EstUnrec != 0 {
+		t.Fatalf("%+v", k)
+	}
+	// 1 data + 2 parity at 17%: the model expects p³ for the one estimated block.
+	if want := 0.17 * 0.17 * 0.17; math.Abs(k.ExpFailed-want) > 1e-12 || math.Abs(k.ExpUnrec-want) > 1e-12 {
+		t.Fatalf("exp %v %v, want %v", k.ExpFailed, k.ExpUnrec, want)
+	}
+}

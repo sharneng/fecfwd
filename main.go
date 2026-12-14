@@ -34,6 +34,7 @@ import (
 
 	"golang.org/x/net/ipv4"
 
+	fm "github.com/sharneng/fecfwd/internal/fecmodel"
 	"github.com/sharneng/fecfwd/internal/pace"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
@@ -812,14 +813,17 @@ func unmapped(a *net.UDPAddr) netip.AddrPort {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }
 
-var adaptive bool // -f k:min:max with min < max
+var (
+	adaptive bool          // -f k:min:max with min < max
+	shortTbl fm.ShortTable // -shorteps: built once in main, before any session, and shared
+)
 
 func adaptFor(k, mmin, mmax int) *adapt {
 	if mmin == mmax {
 		return nil
 	}
 	a := newAdapt(k, mmin, mmax, *fTarget/100)
-	a.setShortEps(*fShortEps / 100)
+	a.useShortTable(*fShortEps/100, shortTbl)
 	return a
 }
 
@@ -869,6 +873,10 @@ func main() {
 	}
 	if *fShortEps > 0 && !adaptive {
 		log.Fatalf("-shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss")
+	}
+	if *fShortEps > 0 {
+		// Up to about a second for the largest blocks: here, not in a session's first packet.
+		shortTbl = fm.NewShortTable(k, mmax, *fShortEps/100)
 	}
 	if *fMinPar < -1 || *fMinPar > maxShards {
 		log.Fatalf("-minpar %d: want 0..%d, or -1 for the default", *fMinPar, maxShards)
