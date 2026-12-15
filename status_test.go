@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/ipv4"
+
 	"github.com/sharneng/fecfwd/internal/pace"
 )
 
@@ -175,8 +177,18 @@ func TestStatusCountersAcrossSessionChurn(t *testing.T) {
 
 	s1 := open()
 	send(s1, 4)
-	st := waitFor("first session's packets", func(st status) bool { return st.wirePkts-base.wirePkts == 6 })
-	if st.sessions != base.sessions+1 || st.dataPkts-base.dataPkts != 4 || st.dataBytes-base.dataBytes != 40 ||
+	// Read from WireGuard but not encoded: an empty datagram, and one over -maxpkt (counted as
+	// read, at most the read buffer).
+	for _, n := range []int{0, maxPayload + 100} {
+		if _, err := wg.WriteTo(make([]byte, n), s1.local.c.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	over := uint64(min(maxPayload+100, bufSize-hdrLen))
+	st := waitFor("first session's packets", func(st status) bool {
+		return st.wirePkts-base.wirePkts == 6 && st.dataPkts-base.dataPkts == 6
+	})
+	if st.sessions != base.sessions+1 || st.dataBytes-base.dataBytes != 40+over ||
 		st.parityPkts-base.parityPkts != 2 || st.mSum-base.mSum != 4 || st.wireBytes-base.wireBytes != 2*block {
 		t.Fatalf("first session: %+v, base %+v", st, base)
 	}
@@ -190,7 +202,7 @@ func TestStatusCountersAcrossSessionChurn(t *testing.T) {
 	defer reapAll(s2)
 	send(s2, 2)
 	st2 := waitFor("second session's packets", func(st status) bool { return st.wirePkts-after.wirePkts == 3 })
-	if st2.sessions != base.sessions+1 || st2.dataPkts-base.dataPkts != 6 || st2.wireBytes-base.wireBytes != 3*block {
+	if st2.sessions != base.sessions+1 || st2.dataPkts-base.dataPkts != 8 || st2.wireBytes-base.wireBytes != 3*block {
 		t.Fatalf("second session: %+v, base %+v", st2, base)
 	}
 }
@@ -238,4 +250,99 @@ func TestStatusPaceGauges(t *testing.T) {
 	if st := snapshot(now); st.queueBytes != 0 || st.queueAge != 0 {
 		t.Fatalf("after draining: %+v", st)
 	}
+}
+
+// blockSend is a batchWriter whose first call blocks until release is closed.
+type blockSend struct {
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func newBlockSend() *blockSend {
+	return &blockSend{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (b *blockSend) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	return len(ms), nil
+}
+
+// Without -pace, packets pushed are counted before a send call can block, including the
+// writer's implicit flush when its buffer fills mid-batch.
+func TestStatusWireCountedBeforeBlockedSend(t *testing.T) {
+	old := paceCfg
+	paceCfg = nil
+	defer func() { paceCfg = old }()
+	w := newWriter(sock{}, nil)
+	bs := newBlockSend()
+	w.bw = bs
+	s := newSender(w, &pool{})
+	base := snapshot(monoNow())
+	pkt := make([]byte, 100)
+	n := len(w.msgs) + 1 // the last push flushes a full buffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < n+10; i++ {
+			s.push(pkt, nil)
+		}
+		s.send()
+	}()
+	<-bs.entered
+	charge := uint64(pace.Charge(100, 0))
+	if st := snapshot(monoNow()); st.wirePkts-base.wirePkts != uint64(n) || st.wireBytes-base.wireBytes != uint64(n)*charge {
+		t.Errorf("during a blocked implicit flush: %d pkts %d bytes, want %d and %d",
+			st.wirePkts-base.wirePkts, st.wireBytes-base.wireBytes, n, uint64(n)*charge)
+	}
+	close(bs.release)
+	<-done
+	if st := snapshot(monoNow()); st.wirePkts-base.wirePkts != uint64(n+10) {
+		t.Errorf("after: %d pkts, want %d", st.wirePkts-base.wirePkts, n+10)
+	}
+}
+
+// With -pace, the queue left after a release is published before the released packets go to
+// the writer, so a blocked first send shows the backlog and its age.
+func TestStatusQueueBeforeBlockedSend(t *testing.T) {
+	old := paceCfg
+	paceCfg = &pace.Config{Rate: 1e6, Burst: 2000, MaxAge: int64(time.Second), MaxBytes: 1 << 20}
+	defer func() { paceCfg = old }()
+	var now atomic.Int64
+	now.Store(1_000)
+	w := newWriter(sock{}, nil)
+	bs := newBlockSend()
+	w.bw = bs
+	s := newSender(w, &pool{})
+	s.now = now.Load
+	register(s)
+	defer unregister(s)
+	pkt := make([]byte, 1000)
+	charge := pace.Charge(1000, 0)
+	// The same pacer, replayed, says how many are released at once.
+	ref := pace.New(*paceCfg)
+	for i := 0; i < 4; i++ {
+		s.push(pkt, nil)
+		ref.Push(charge, 1_000)
+	}
+	k := ref.Release(1_000)
+	if k == 0 || k == 4 {
+		t.Fatalf("released %d of 4: want a backlog", k)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.send()
+	}()
+	<-bs.entered
+	now.Store(201_000_000)
+	st := snapshot(now.Load())
+	if st.queueBytes != int64((4-k)*charge) || st.queueAge != 201_000_000-1_000 {
+		t.Errorf("during a blocked send: %d bytes, age %d; want %d bytes, age %d",
+			st.queueBytes, st.queueAge, (4-k)*charge, 201_000_000-1_000)
+	}
+	close(bs.release)
+	<-done
 }

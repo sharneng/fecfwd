@@ -172,6 +172,9 @@ type writer struct {
 	enq    []int64
 	clock  func() int64
 	waited func(ns int64)
+	// -status: called before the send calls of every flush, implicit ones (add with a full
+	// buffer) included, so the sender's counts are published before a send can block.
+	beforeFlush func()
 }
 
 // addAt is add for a message queued since at (ns, w.clock).
@@ -245,6 +248,9 @@ func unwire(buf []byte, n int) int {
 }
 
 func (w *writer) flush() {
+	if w.beforeFlush != nil {
+		w.beforeFlush()
+	}
 	var start int64
 	if w.tr != nil {
 		if w.n == 0 {
@@ -355,14 +361,24 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 				continue
 			}
 			if errors.Is(err, net.ErrClosed) {
-				snd.send() // counts what was pushed
-				return     // session reaped
+				snd.publish() // counts what was pushed; sends nothing
+				return        // session reaped
 			}
 			log.Printf("read: %v", err)
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		var dp, db uint64
+		// -status: every datagram read from WireGuard, whether encoded or not (oversize, empty,
+		// no peer yet). A truncated read counts the bytes read, at most the buffer.
+		var rb uint64
+		for i := 0; i < n; i++ {
+			rb += uint64(r.msgs[i].N)
+		}
+		if n > 0 {
+			stc.dataPkts.Add(uint64(n))
+			stc.dataBytes.Add(rb)
+		}
+		var enc uint64
 		for i := 0; i < n; i++ {
 			msg := &r.msgs[i]
 			if onSrc != nil {
@@ -378,14 +394,9 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 			}
 			e.add(r.bufs[i], msg.N, emit)
 			r.take(i)
-			dp++
-			db += uint64(msg.N)
+			enc++
 		}
-		if dp > 0 {
-			ctr.enc.Add(dp)
-			stc.dataPkts.Add(dp)
-			stc.dataBytes.Add(db)
-		}
+		ctr.enc.Add(enc)
 		if e.n > 0 && time.Since(e.opened) >= *fTimeout {
 			e.flush(emit)
 			ctr.flushed.Add(1)

@@ -43,15 +43,15 @@ On Linux the FEC socket also has `IP_RECVERR`, so a packet the qdisc drops fails
 
 - `start`: the process start, Unix ns. `seq` counts writes from 1, and starts over with a new `start` after a restart. `time` is the wall clock of the write, Unix ns.
 - Counters for what this end sends. They cover the whole process and only grow: a reaped session's packets stay counted, as in the stats line.
-  - `data_pkts` and `data_bytes`: packets read from local WireGuard and encoded, and their payload bytes.
-  - `wire_pkts` and `wire_bytes`: FEC packets, data and parity, charged as `-pace` charges them: the inner length, plus `-k`'s largest overhead with `-k`, plus 28 bytes of IPv4/UDP. They are counted when the packet enters the pacer's queue, or goes to the send call without `-pace`. Reports are not included.
+  - `data_pkts` and `data_bytes`: every datagram read from local WireGuard, and its bytes. Datagrams that aren't encoded count too: empty ones, ones over `-maxpkt`, and ones that arrive before a client knows its server. An oversized datagram that is truncated counts the bytes read, at most the read buffer. The stats line's `encoded` counts only the packets encoded.
+  - `wire_pkts` and `wire_bytes`: FEC packets, data and parity, charged as `-pace` charges them: the inner length, plus `-k`'s largest overhead with `-k`, plus 28 bytes of IPv4/UDP. They are counted when the packet enters the pacer's queue, or goes to the writer without `-pace`. The counts are published before any send call that could block, including the writer's flush when its buffer fills mid-batch, and a retried send is not counted twice. Reports are not included.
   - `parity_pkts`: parity packets.
   - `m_sum`: each block's parity count summed over its data packets, so `m_sum / data_pkts` is the mean m per data packet.
   - `escapes` and `excess_bytes`: the pacer's, as in the stats line.
 - Gauges:
   - `sessions`: live encode loops; one on a client.
   - `pace_queue_bytes`: bytes queued in all the pacers.
-  - `pace_queue_age_ns`: the age of the oldest queued packet, 0 when every queue is empty. The queues are read as of each loop's last send call, and the age is measured to the write, so a stalled loop shows a growing age.
+  - `pace_queue_age_ns`: the age of the oldest queued packet, 0 when every queue is empty. Each loop publishes what stays queued after every release, before it hands the released packets to the socket. The age is measured to the write, so a blocked send or a stalled loop shows a growing age.
 
 Between two lines with the same `start`, `Δwire_bytes / Δdata_bytes` is fecfwd's own expansion over WireGuard's datagrams. #30's controller divides wire bytes by the HTB class's bytes instead, so its E also includes WireGuard's overhead.
 

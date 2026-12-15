@@ -105,7 +105,29 @@ func newSender(w *writer, p *pool) *sender {
 		s.pc = pace.New(*paceCfg)
 		w.enq, w.clock, w.waited = make([]int64, len(w.msgs)), s.clock, sendWaited
 	}
+	w.beforeFlush = s.publish
 	return s
+}
+
+// publish adds the wire packets and bytes pushed since the last call to the status counters.
+// It runs before any send call (writer.beforeFlush) and before the pacer releases, so the
+// counters never wait on a blocked socket.
+func (s *sender) publish() {
+	if s.wPkts > 0 {
+		stc.wirePkts.Add(s.wPkts)
+		stc.wireBytes.Add(s.wBytes)
+		s.wPkts, s.wBytes = 0, 0
+	}
+}
+
+// gauges publishes the pacer queue's bytes and oldest packet, from one look at the queue.
+func (s *sender) gauges() {
+	s.qBytes.Store(int64(s.pc.Bytes()))
+	var oldest int64
+	if s.qh < len(s.q) {
+		oldest = s.q[s.qh].at + 1
+	}
+	s.qOldest.Store(oldest)
 }
 
 func (s *sender) clock() int64 { return s.now() }
@@ -129,22 +151,24 @@ func (s *sender) push(b []byte, to net.Addr) {
 
 // send sends what is due, and frees the buffers no queued packet points at.
 func (s *sender) send() {
-	if s.wPkts > 0 {
-		stc.wirePkts.Add(s.wPkts)
-		stc.wireBytes.Add(s.wBytes)
-		s.wPkts, s.wBytes = 0, 0
-	}
+	s.publish()
 	if s.pc == nil {
 		s.w.flush()
 		s.p.release()
 		return
 	}
 	k := s.pc.Release(s.now())
-	for i := 0; i < k; i++ {
-		x := &s.q[s.qh]
+	// What stays queued, published before the writer (whose implicit flushes can block) gets
+	// the released packets.
+	s.qh += k
+	s.gauges()
+	if k > 0 {
+		s.count()
+	}
+	for i := s.qh - k; i < s.qh; i++ {
+		x := &s.q[i]
 		s.w.addAt(x.b, x.to, x.at)
 		*x = qpkt{}
-		s.qh++
 	}
 	s.w.flush()
 	s.sent += uint64(k)
@@ -156,15 +180,7 @@ func (s *sender) send() {
 		clear(s.q[n:])
 		s.q, s.qh = s.q[:n], 0
 	}
-	if k > 0 {
-		s.count()
-	}
-	s.qBytes.Store(int64(s.pc.Bytes()))
-	var oldest int64
-	if s.qh < len(s.q) {
-		oldest = s.q[s.qh].at + 1
-	}
-	s.qOldest.Store(oldest)
+	s.gauges() // after compaction: the same queue, at its new indices
 }
 
 func (s *sender) count() {
