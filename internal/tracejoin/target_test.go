@@ -222,3 +222,17 @@ func TestVariantShortEps(t *testing.T) {
 		t.Errorf("bound with -shorteps 0.5%%: %d, want %d", got, want)
 	}
 }
+
+// Windows don't move when a run excludes an earlier, clean block: they are wall-clock seconds.
+func TestAlignedWindowsIgnoreKeep(t *testing.T) {
+	const base = int64(1_000_000_000_000) // a whole second
+	bs := []RBlock{{K: 20, DataGot: 20, Close: base + 1_000_000}}
+	for _, c := range []int64{1_600_000, 1_700_000, 1_800_000, 2_100_000, 2_200_000} {
+		bs = append(bs, RBlock{K: 20, Close: base + c}) // 20 unrecovered each, 100 in all
+	}
+	kept, excl := []float64{0, 1, 1, 1, 1, 1}, []float64{-1, 1, 1, 1, 1, 1}
+	a, b := WindowStats(AlignedUnrec(bs, kept, 1_000_000)), WindowStats(AlignedUnrec(bs, excl, 1_000_000))
+	if a != b || a.Hundred != 0 || a.Max != 60 {
+		t.Errorf("with the clean block %+v, without %+v; want max 60 (seconds 1 and 2: 60, 40)", a, b)
+	}
+}

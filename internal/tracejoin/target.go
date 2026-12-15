@@ -81,6 +81,20 @@ func WindowUnrec(bs []RBlock, fail []float64, from, win int64, n int) []float64 
 	return out
 }
 
+// AlignedUnrec is WindowUnrec on windows aligned to multiples of win (wall-clock seconds for
+// 1 s), over the span of all of bs's closes: the same windows whichever blocks a run keeps.
+func AlignedUnrec(bs []RBlock, fail []float64, win int64) []float64 {
+	if len(bs) == 0 {
+		return nil
+	}
+	lo, hi := bs[0].Close, bs[0].Close
+	for i := range bs {
+		lo, hi = min(lo, bs[i].Close), max(hi, bs[i].Close)
+	}
+	from := lo - lo%win
+	return WindowUnrec(bs, fail, from, win, int((hi-from)/win+1))
+}
+
 // WinStats describes windows of unrecovered data: how many had any (at least 1 expected), at
 // least 10 and at least 100, the largest, and the 99.9th percentile of the windows with any.
 type WinStats struct {

@@ -147,7 +147,7 @@ fectrace target -tie-shorteps trace/*.bin    # other loss targets (and -shorteps
 
 As in `cap`, the controller must reproduce the recording first. Blocks are compared only where every candidate replayed them without regrouping, and the control's unrecovered data on them must equal the trace's. A block that gets fewer parity shards than recorded keeps its first ones, an exact outcome. Its removed shards come off the wire load where they were sent, except send failures. A block that gets more takes the added shards' outcomes from the loss mappings, and their bytes go at the block's close. The wire span runs to the last send of a compared block.
 
-The main table gives, per setting:
+The main table gives, per setting (windows here and below are aligned to wall-clock 100 ms and seconds, so they are the same in every run):
 - unrecovered data outside the episode minutes (each `-episode` widened to whole minutes), and its share;
 - wire bytes against the control;
 - 1 s windows with at least 100 unrecovered data, by block close, outside the episode minutes;
@@ -164,7 +164,7 @@ Then the detail per setting:
 - runs of consecutive unrecovered data packets in send order (a block not compared ends a run; a modeled block counts as failed at p ≥ 0.5);
 - per `-episode`, the episode's unrecovered data.
 
-Fixed feedback has one more effect here: a looser target would see more unrecovered data in later reports, which would fire the burst floor more often than the replay does. The looser targets' residual loss is therefore if anything overstated.
+All of it is a fixed-feedback estimate: later reports, and so the estimate and the burst floor, are the recorded ones whatever a setting would have changed. A setting that repairs less would see more unrecovered data in later reports; one that repairs more (such as `-shorteps` on a leg recorded without it), less. The replay can't tell which way the closed-loop result would move.
 
 ## Known limits
 
