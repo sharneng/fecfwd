@@ -102,6 +102,7 @@ func (t ShortTable) Min(k int, p float64) int {
 // loss estimate they feed. Not safe for concurrent use.
 type Feedback struct {
 	Est        float64 // the loss estimate
+	P          float64 // the latest loss sample (lost / expected over its span), for replays
 	have       bool
 	valid      bool // a loss sample arrived since the last baseline
 	e0, l0, u0 uint16
@@ -141,6 +142,7 @@ func (f *Feedback) Report(e, l, u uint16, now time.Time) (de, du int, sample boo
 		return 0, 0, false // implausible: resync
 	}
 	p := float64(dl) / float64(de)
+	f.P = p
 	if p > f.Est {
 		f.Est += float64(de) / float64(de+UpPkts) * (p - f.Est)
 	} else {
