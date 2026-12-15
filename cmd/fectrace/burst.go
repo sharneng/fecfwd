@@ -481,8 +481,15 @@ func capsReplay(lb *legBlocks, i int, o burstOpts, caps []int, rec [][]int64, wf
 	}
 	ct := cs[ctl].t
 	unrec := func(t tracejoin.CapTally, mp tracejoin.Mapping) float64 { return t.In[mp].Unrec + t.Out[mp].Unrec }
-	fmt.Printf("   2b controller with other maxima from %s, compared on the %d blocks (%d judged data, %.0f unrecovered recorded, %s of wire) every candidate replayed; excluded %d blocks (%d data), %d of them regrouped by some candidate\n",
-		clock(l.check.Sync), kb, kd, unrec(ct, tracejoin.Pessimistic), mbytes(legWire), xb, xd, regrouped)
+	recU, _ := tracejoin.RecordedUnrec(lb.bs, keep)
+	fmt.Printf("   2b controller with other maxima from %s, compared on the %d blocks (%d judged data, %s of wire) every candidate replayed; excluded %d blocks (%d data), %d of them regrouped by some candidate\n",
+		clock(l.check.Sync), kb, kd, mbytes(legWire), xb, xd, regrouped)
+	fmt.Printf("     unrecovered data on those blocks: %d recorded in the trace, %.1f/%.1f/%.1f by the replayed control (max %d)\n",
+		recU, unrec(ct, 0), unrec(ct, 1), unrec(ct, 2), l.cfg.Max)
+	if kd == 0 || legWire == 0 {
+		fmt.Println("     INSUFFICIENT COVERAGE: no blocks every candidate replayed without regrouping; no cap decision for this leg")
+		return
+	}
 	all := func(mine []int64) []int64 {
 		out := append([]int64(nil), mine...)
 		for j := range rec {
@@ -532,19 +539,9 @@ func capsReplay(lb *legBlocks, i int, o burstOpts, caps []int, rec [][]int64, wf
 		fmt.Printf("       wire load, both legs (the other as recorded): %s\n", rateLine(both))
 		data := float64(ct.In[2].Data + ct.Out[2].Data)
 		cu, nu := unrec(ct, tracejoin.Pessimistic), unrec(t, tracejoin.Pessimistic)
-		gain := material(cu, nu, data)
-		gainOpt := material(unrec(ct, tracejoin.ChainEpisode), unrec(t, tracejoin.ChainEpisode), data)
-		bytesOK := float64(wire) <= gateBytes*float64(legWire)
-		p999OK := p999 <= gateP999
-		legOK := new500 == 0
-		allOK := float64(all300) <= gateAllX*float64(recAll300)
-		v := "FAIL"
-		switch {
-		case gain && bytesOK && p999OK && legOK && allOK:
-			v = "PASS"
-		case !gain && gainOpt && bytesOK && p999OK && legOK && allOK:
-			v = "INCONCLUSIVE"
-		}
+		g := gateInput{ctl: cu, cand: nu, ctlOpt: unrec(ct, tracejoin.ChainEpisode), candOpt: unrec(t, tracejoin.ChainEpisode),
+			data: data, wire: wire, legWire: legWire, p999: p999, new500: new500, all300: all300, recAll300: recAll300}
+		v, gain, bytesOK, p999OK, legOK, allOK := g.verdict()
 		fmt.Printf("       gates vs max %d: gain %.1f (%.1f%%, %.3f points) %s; added wire %s (%.2f%%) %s; 1 s p99.9 %s %s; 100 ms windows newly above 500M %d %s; both legs 1 s above 300M %d s (recorded %d) %s: %s\n",
 			l.cfg.Max, cu-nu, 100*(cu-nu)/max(cu, 1), 100*(cu-nu)/max(data, 1), okStr(gain),
 			mbytes(wire), 100*float64(wire)/float64(max(legWire, 1)), okStr(bytesOK), mbps(p999), okStr(p999OK), new500, okStr(legOK), all300, recAll300, okStr(allOK), v)
@@ -552,6 +549,39 @@ func capsReplay(lb *legBlocks, i int, o burstOpts, caps []int, rec [][]int64, wf
 }
 
 func mbytes(b int64) string { return fmt.Sprintf("%.1fMB", float64(b)/1e6) }
+
+// gateInput is one candidate's figures against the control, on the compared blocks.
+type gateInput struct {
+	ctl, cand, ctlOpt, candOpt float64 // unrecovered data: pessimistic, chain-episode
+	data                       float64 // judged data compared
+	wire, legWire              int64   // added wire bytes; the compared blocks' recorded wire bytes
+	p999                       float64 // this leg's 1 s p99.9 with the candidate
+	new500, all300, recAll300  int
+}
+
+// verdict applies #33's gates: PASS, FAIL, INCONCLUSIVE (a gain under chain-episode only), or
+// INSUFFICIENT COVERAGE when nothing was compared.
+func (g gateInput) verdict() (v string, gain, bytesOK, p999OK, legOK, allOK bool) {
+	if g.data <= 0 || g.legWire <= 0 {
+		return "INSUFFICIENT COVERAGE", false, false, false, false, false
+	}
+	gain = material(g.ctl, g.cand, g.data)
+	gainOpt := material(g.ctlOpt, g.candOpt, g.data)
+	bytesOK = float64(g.wire) <= gateBytes*float64(g.legWire)
+	p999OK = g.p999 <= gateP999
+	legOK = g.new500 == 0
+	allOK = float64(g.all300) <= gateAllX*float64(g.recAll300)
+	cost := bytesOK && p999OK && legOK && allOK
+	switch {
+	case gain && cost:
+		v = "PASS"
+	case !gain && gainOpt && cost:
+		v = "INCONCLUSIVE"
+	default:
+		v = "FAIL"
+	}
+	return
+}
 
 func okStr(ok bool) string {
 	if ok {

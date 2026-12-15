@@ -662,6 +662,21 @@ func TallyCap(bs []RBlock, run *CapRun, keep []bool, eps []Episode, m *LossModel
 	return res
 }
 
+// RecordedUnrec is the recorded outcome of the kept blocks: unrecovered data of those that
+// failed, and judged data, as the trace has them (not as a replayed control gives them).
+func RecordedUnrec(bs []RBlock, keep []bool) (unrec, data int) {
+	for i := range bs {
+		if !keep[i] {
+			continue
+		}
+		data += bs[i].K
+		if bs[i].Failed() {
+			unrec += bs[i].Unrec()
+		}
+	}
+	return
+}
+
 // ValidParity checks a parity count for blocks of bk under an adaptive setting min:max as a
 // candidate: at least 1 and min, and k+m at most 255 shards.
 func ValidParity(bk, min, m int) error {

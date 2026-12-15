@@ -346,3 +346,32 @@ func TestEligibleStopsAtEpisodeEnd(t *testing.T) {
 		t.Errorf("eligible %d just before the end", tm.Eligible)
 	}
 }
+
+func TestRecordedUnrecIsTheTrace(t *testing.T) {
+	// Block 1 failed as recorded with 2 parity (3 data lost). A replayed control that gives it 3
+	// parity, the third modeled, must not change what the trace recorded.
+	r := synth(3, 4, 2, func(b, i int) bool { return b == 1 && i < 3 })
+	bs, _ := Blocks(r)
+	lm := NewLossModel(r, nil)
+	ctl := CapRun{MC: []int{2, 3, 2}}
+	keep := []bool{true, true, true}
+	recU, data := RecordedUnrec(bs, keep)
+	ct := TallyCap(bs, &ctl, keep, nil, lm, 0, 0)
+	if recU != 3 || data != 12 {
+		t.Errorf("recorded %d of %d", recU, data)
+	}
+	if ct.Out[Pessimistic].Unrec != 3 || ct.Out[Pessimistic].AddedBytes == 0 {
+		t.Fatalf("control %+v", ct.Out[Pessimistic])
+	}
+	// With the block's added shard modeled as delivered, the control differs from the trace.
+	ctl.MC[1] = 4
+	ok := *lm
+	ok.all = chainCount{lN: 1000, dN: 1000}
+	ct = TallyCap(bs, &ctl, keep, nil, &ok, 0, 0)
+	if ct.Out[Chain60].Unrec == float64(recU) {
+		t.Errorf("replayed control %v equals recorded %d", ct.Out[Chain60].Unrec, recU)
+	}
+	if u, _ := RecordedUnrec(bs, []bool{true, false, true}); u != 0 {
+		t.Errorf("recorded with the failed block excluded: %d", u)
+	}
+}
