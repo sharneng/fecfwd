@@ -241,7 +241,9 @@ func (e *encoder) flush(emit func([]byte)) {
 			m = max(m, bound)
 		}
 	}
+	stc.mSum.Add(uint64(k * m))
 	if m > 0 {
+		stc.parityPkts.Add(uint64(m))
 		size := e.size
 		sh := e.tmp[:k+m]
 		for i := 0; i < k; i++ {

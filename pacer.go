@@ -90,6 +90,10 @@ type sender struct {
 	qh        int
 	enq, sent uint64
 	last      pace.Stats // counters already added to sctr
+	// -status: wire packets and bytes pushed since the last send (added to stc there), and the
+	// queue's gauges as of the last send.
+	wPkts, wBytes   uint64
+	qBytes, qOldest atomic.Int64 // queued bytes; oldest queued packet's time + 1 (0: empty)
 }
 
 func newSender(w *writer, p *pool) *sender {
@@ -110,6 +114,8 @@ func (s *sender) clock() int64 { return s.now() }
 // pace.Charge: the inner length (a TX trace's Len) plus -k's largest overhead and IPv4/UDP
 // headers; fectrace pace charges the same from a trace.
 func (s *sender) push(b []byte, to net.Addr) {
+	s.wPkts++
+	s.wBytes += uint64(pace.Charge(len(b), s.wrapOvh))
 	if s.pc == nil {
 		s.w.add(b, to)
 		return
@@ -123,6 +129,11 @@ func (s *sender) push(b []byte, to net.Addr) {
 
 // send sends what is due, and frees the buffers no queued packet points at.
 func (s *sender) send() {
+	if s.wPkts > 0 {
+		stc.wirePkts.Add(s.wPkts)
+		stc.wireBytes.Add(s.wBytes)
+		s.wPkts, s.wBytes = 0, 0
+	}
 	if s.pc == nil {
 		s.w.flush()
 		s.p.release()
@@ -148,6 +159,12 @@ func (s *sender) send() {
 	if k > 0 {
 		s.count()
 	}
+	s.qBytes.Store(int64(s.pc.Bytes()))
+	var oldest int64
+	if s.qh < len(s.q) {
+		oldest = s.q[s.qh].at + 1
+	}
+	s.qOldest.Store(oldest)
 }
 
 func (s *sender) count() {

@@ -1,0 +1,174 @@
+package main
+
+import (
+	"flag"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// -status FILE (issue #30): a status line for the hub's shaper controller, rewritten every
+// statusEvery. Written to a temp file in FILE's directory and renamed over FILE, so a reader
+// sees a whole line or the previous one. The writer only reads atomics, so a slow reader or a
+// slow disk can't hold up packet handling.
+var fStatus = flag.String("status", "", "every 100 ms, write counters as one key=value line to this file (temp file + rename; empty: off)")
+
+const statusEvery = 100 * time.Millisecond
+
+// Status counters, process-wide and cumulative: every session's encode loop adds to them, so
+// they stay monotonic when sessions are reaped.
+var stc struct {
+	dataPkts, dataBytes atomic.Uint64 // read from local WireGuard and encoded
+	wirePkts, wireBytes atomic.Uint64 // FEC packets, charged as the pacer charges them (pace.Charge)
+	parityPkts, mSum    atomic.Uint64 // parity packets; Σ over data packets of their block's m
+}
+
+// Live encode loops, for the gauges: one per session on a server, one on a client.
+var senders struct {
+	sync.Mutex
+	set map[*sender]struct{}
+}
+
+func register(s *sender) {
+	senders.Lock()
+	if senders.set == nil {
+		senders.set = map[*sender]struct{}{}
+	}
+	senders.set[s] = struct{}{}
+	senders.Unlock()
+}
+
+func unregister(s *sender) {
+	senders.Lock()
+	delete(senders.set, s)
+	senders.Unlock()
+}
+
+// status is what one line holds.
+type status struct {
+	start, seq, time                         int64
+	dataPkts, dataBytes, wirePkts, wireBytes uint64
+	parityPkts, mSum, escapes, excessBytes   uint64
+	sessions                                 int
+	queueBytes                               int64
+	queueAge                                 int64 // ns; 0: every queue empty
+}
+
+// snapshot reads the counters and gauges. now is the monotonic clock (monoNow) for the queue age.
+func snapshot(now int64) status {
+	st := status{
+		dataPkts: stc.dataPkts.Load(), dataBytes: stc.dataBytes.Load(),
+		wirePkts: stc.wirePkts.Load(), wireBytes: stc.wireBytes.Load(),
+		parityPkts: stc.parityPkts.Load(), mSum: stc.mSum.Load(),
+		escapes: sctr.escapes.Load(), excessBytes: sctr.excessBytes.Load(),
+	}
+	senders.Lock()
+	st.sessions = len(senders.set)
+	for s := range senders.set {
+		st.queueBytes += s.qBytes.Load()
+		if at := s.qOldest.Load(); at > 0 {
+			st.queueAge = max(st.queueAge, now-(at-1))
+		}
+	}
+	senders.Unlock()
+	return st
+}
+
+func (s *status) line() []byte {
+	b := make([]byte, 0, 400)
+	kv := func(k string, v int64) {
+		if len(b) > 0 {
+			b = append(b, ' ')
+		}
+		b = append(b, k...)
+		b = append(b, '=')
+		b = strconv.AppendInt(b, v, 10)
+	}
+	ku := func(k string, v uint64) {
+		b = append(b, ' ')
+		b = append(b, k...)
+		b = append(b, '=')
+		b = strconv.AppendUint(b, v, 10)
+	}
+	kv("start", s.start)
+	kv("seq", s.seq)
+	kv("time", s.time)
+	ku("data_pkts", s.dataPkts)
+	ku("data_bytes", s.dataBytes)
+	ku("wire_pkts", s.wirePkts)
+	ku("wire_bytes", s.wireBytes)
+	ku("parity_pkts", s.parityPkts)
+	ku("m_sum", s.mSum)
+	ku("escapes", s.escapes)
+	ku("excess_bytes", s.excessBytes)
+	kv("sessions", int64(s.sessions))
+	kv("pace_queue_bytes", s.queueBytes)
+	kv("pace_queue_age_ns", s.queueAge)
+	return append(b, '\n')
+}
+
+// statusWriter writes path's lines; start identifies the process (its start, ns).
+type statusWriter struct {
+	path, dir, base string
+	start, seq      int64
+	failing         bool // the last write failed (logged once until one succeeds)
+}
+
+func newStatusWriter(path string, start time.Time) *statusWriter {
+	return &statusWriter{path: path, dir: filepath.Dir(path), base: filepath.Base(path), start: start.UnixNano()}
+}
+
+// write writes one line: st with start, the next seq and the wall clock filled in.
+func (w *statusWriter) write(st status, now time.Time) error {
+	w.seq++
+	st.start, st.seq, st.time = w.start, w.seq, now.UnixNano()
+	err := w.replace(st.line())
+	if err != nil && !w.failing {
+		log.Printf("status %s: %v", w.path, err)
+	}
+	w.failing = err != nil
+	return err
+}
+
+func (w *statusWriter) replace(b []byte) error {
+	f, err := os.CreateTemp(w.dir, "."+w.base+".*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Chmod(0o644)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, w.path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
+}
+
+// statusStart checks -status and starts its writer.
+func statusStart() {
+	if *fStatus == "" {
+		return
+	}
+	w := newStatusWriter(*fStatus, time.Now())
+	if err := w.write(snapshot(monoNow()), time.Now()); err != nil {
+		log.Fatalf("-status %s: %v", *fStatus, err)
+	}
+	log.Printf("status: %s every %v", *fStatus, statusEvery)
+	go func() {
+		for range time.Tick(statusEvery) {
+			w.write(snapshot(monoNow()), time.Now())
+		}
+	}()
+}

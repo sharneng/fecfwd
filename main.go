@@ -326,6 +326,8 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 	w := newWriter(dst, ob)
 	w.trace(tx)
 	snd := newSender(w, p)
+	register(snd)
+	defer unregister(snd)
 	var addr net.Addr
 	emit := func(b []byte) { snd.push(b, addr) }
 	var deadline time.Time // the read deadline set: the block timeout, or the next queued send
@@ -353,12 +355,14 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 				continue
 			}
 			if errors.Is(err, net.ErrClosed) {
-				return // session reaped
+				snd.send() // counts what was pushed
+				return     // session reaped
 			}
 			log.Printf("read: %v", err)
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
+		var dp, db uint64
 		for i := 0; i < n; i++ {
 			msg := &r.msgs[i]
 			if onSrc != nil {
@@ -374,7 +378,13 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 			}
 			e.add(r.bufs[i], msg.N, emit)
 			r.take(i)
-			ctr.enc.Add(1)
+			dp++
+			db += uint64(msg.N)
+		}
+		if dp > 0 {
+			ctr.enc.Add(dp)
+			stc.dataPkts.Add(dp)
+			stc.dataBytes.Add(db)
 		}
 		if e.n > 0 && time.Since(e.opened) >= *fTimeout {
 			e.flush(emit)
@@ -907,6 +917,7 @@ func main() {
 		startDebug()
 	}
 	traceStart()
+	statusStart()
 	if trc != nil {
 		// Close the trace files cleanly (close events, buffers written) on SIGTERM or SIGINT.
 		sig := make(chan os.Signal, 1)

@@ -37,6 +37,24 @@ fecfwd -c -l 127.0.0.1:LOCAL_PORT -r HUB_IP:FEC_PORT -f 20:1
 
 On Linux the FEC socket also has `IP_RECVERR`, so a packet the qdisc drops fails its send with `ENOBUFS` (counted, and the packet dropped) instead of vanishing. On an unconnected socket that also queues every ICMP error the socket gets, charged to its receive buffer, and leaves it pending for the next send or receive call: fecfwd drains the queue whenever a call reports one, and sends again a packet whose send failed with an ICMP error class (it was for an earlier packet).
 
+### Status file: `-status FILE`
+
+`-status FILE` (issue #30) rewrites `FILE` every 100 ms with one `key=value` line for a shaper controller to poll. The line goes to a temp file in `FILE`'s directory and is renamed over `FILE`, so a reader sees a whole line, either the new one or the previous one. A goroutine writes it from atomics, so a slow reader or disk doesn't hold up packets. fecfwd exits if the first write fails; after that, a failed write is logged once until one succeeds.
+
+- `start`: the process start, Unix ns. `seq` counts writes from 1, and starts over with a new `start` after a restart. `time` is the wall clock of the write, Unix ns.
+- Counters for what this end sends. They cover the whole process and only grow: a reaped session's packets stay counted, as in the stats line.
+  - `data_pkts` and `data_bytes`: packets read from local WireGuard and encoded, and their payload bytes.
+  - `wire_pkts` and `wire_bytes`: FEC packets, data and parity, charged as `-pace` charges them: the inner length, plus `-k`'s largest overhead with `-k`, plus 28 bytes of IPv4/UDP. They are counted when the packet enters the pacer's queue, or goes to the send call without `-pace`. Reports are not included.
+  - `parity_pkts`: parity packets.
+  - `m_sum`: each block's parity count summed over its data packets, so `m_sum / data_pkts` is the mean m per data packet.
+  - `escapes` and `excess_bytes`: the pacer's, as in the stats line.
+- Gauges:
+  - `sessions`: live encode loops; one on a client.
+  - `pace_queue_bytes`: bytes queued in all the pacers.
+  - `pace_queue_age_ns`: the age of the oldest queued packet, 0 when every queue is empty. The queues are read as of each loop's last send call, and the age is measured to the write, so a stalled loop shows a growing age.
+
+Between two lines with the same `start`, `Δwire_bytes / Δdata_bytes` is fecfwd's own expansion over WireGuard's datagrams. #30's controller divides wire bytes by the HTB class's bytes instead, so its E also includes WireGuard's overhead.
+
 ### Adaptive FEC: `-f k:min:max`
 
 `-f 20:5:10` lets this end pick m per block between 5 and 10 from the loss the other end measures; `20:10` is the same as `20:10:10` (fixed). Design and reasoning: [issue #1](https://github.com/sharneng/fecfwd/issues/1).
