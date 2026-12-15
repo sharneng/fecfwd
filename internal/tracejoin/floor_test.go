@@ -252,7 +252,7 @@ func TestParseFEC(t *testing.T) {
 
 // -shorteps replay (issue #31): only blocks closed with a valid, fresh estimate get the bound.
 func TestFloorShortEps(t *testing.T) {
-	const ms = 1000 // µs
+
 	full := "...................."
 	var ps []Packet
 	ps = blkAt(ps, 1, "x", "xx", 40*ms, 0)   // closes before the first loss sample
@@ -302,7 +302,7 @@ func TestStartEstimate(t *testing.T) {
 // its first packet (short), not at its last data send or the recorded zero-target close. The
 // -eps bound reads the estimate there (PR #32 review).
 func TestFloorShortEpsReformedClose(t *testing.T) {
-	const ms = 1000
+
 	reports := []ReportRx{{At: 0, E: 1000, L: 0}, {At: 3 * ms, E: 2000, L: 170}} // valid from 3 ms
 	s := Setting{BK: 20, Max: 20, Min: 2, N: 2, Eps: 0.001, Est0: 0.17, Timeout: 4 * ms}
 
@@ -340,7 +340,7 @@ func TestFloorShortEpsReformedClose(t *testing.T) {
 // The model's expectation and the replayed losses it is compared with cover the same blocks:
 // those with an estimate (PR #32 review).
 func TestFloorShortEpsCohort(t *testing.T) {
-	const ms = 1000
+
 	var ps []Packet
 	ps = blkAt(ps, 1, "x", "xx", 40*ms, 0)  // before the estimate: lost, outside the cohort
 	ps = blkAt(ps, 2, ".", "..", 190*ms, 0) // with it: delivered

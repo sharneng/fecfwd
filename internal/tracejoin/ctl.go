@@ -29,6 +29,22 @@ type CtlConfig struct {
 	BK, Min, Max, MinPar int
 	Target, Eps          float64
 	Rise                 Rise
+	// Rec, if set, is the recorded setting when this one is a what-if (issue #36). A seeded
+	// replay takes the estimate the recorded controller is seeded with (it doesn't depend on the
+	// setting) and picks its own m from it. A replay from the session's start doesn't use it.
+	Rec *CtlConfig
+}
+
+// Variant is c with the loss target, the -shorteps goal (shares; eps 0: off) and max
+// overridden: the target sizes parity from the estimate and sets the burst floor's threshold.
+// A seeded replay of it starts from c's seed estimate.
+func (c CtlConfig) Variant(target, eps float64, mmax int) CtlConfig {
+	v := c
+	if c.Rec == nil {
+		v.Rec = &c
+	}
+	v.Target, v.Eps, v.Max = target, eps, mmax
+	return v
 }
 
 // Rise is a what-if rule (issue #33): a loss sample covering at least MinShards expected shards
@@ -91,10 +107,7 @@ type Ctl struct {
 // NewCtl is the controller as fecfwd starts it: at the parity halfway between min and max,
 // with the loss estimate that parity is sized for.
 func NewCtl(c CtlConfig) *Ctl {
-	a := &Ctl{cfg: c, pmax: make([]float64, c.Max+1), floor: c.Min}
-	for m := 0; m <= c.Max; m++ {
-		a.pmax[m] = fm.MaxLoss(func(p float64) float64 { return fm.Residual(c.BK, m, p) }, c.Target)
-	}
+	a := &Ctl{cfg: c, pmax: lossTable(c.BK, c.Max, c.Target), floor: c.Min}
 	if c.Eps > 0 {
 		a.tbl = fm.NewShortTable(c.BK, c.Max, c.Eps)
 	}
@@ -107,18 +120,40 @@ func NewCtl(c CtlConfig) *Ctl {
 // Seed starts a controller mid-session, when the trace doesn't begin at the session's start: at
 // parity cur, with the estimate halfway into the loss range that parity covers, and the floor at
 // min. The rest of the state is unknown; a warm-up has to show it no longer matters.
+// With a recorded setting (CtlConfig.Rec), the estimate is the recorded controller's, and m is
+// picked from it.
 func (a *Ctl) Seed(cur int) {
-	cur = min(max(cur, a.cfg.Min), a.cfg.Max)
+	if r := a.cfg.Rec; r != nil {
+		a.fb.Est = seedEst(*r, lossTable(r.BK, r.Max, r.Target), cur)
+		a.Cur = a.pick(a.fb.Est)
+		return
+	}
+	a.Cur = min(max(cur, a.cfg.Min), a.cfg.Max)
+	a.fb.Est = seedEst(a.cfg, a.pmax, cur)
+}
+
+// seedEst is the estimate a controller with setting c and loss table pmax is seeded with at
+// parity cur: halfway into the loss range cur covers, or above max's by as much again.
+func seedEst(c CtlConfig, pmax []float64, cur int) float64 {
+	cur = min(max(cur, c.Min), c.Max)
 	lo := 0.0
-	if cur > a.cfg.Min {
-		lo = a.pmax[cur-1]
+	if cur > c.Min {
+		lo = pmax[cur-1]
 	}
-	hi := a.pmax[cur]
-	if cur == a.cfg.Max {
-		hi = min(1, 2*a.pmax[cur]-lo)
+	hi := pmax[cur]
+	if cur == c.Max {
+		hi = min(1, 2*pmax[cur]-lo)
 	}
-	a.Cur = cur
-	a.fb.Est = (lo + hi) / 2
+	return (lo + hi) / 2
+}
+
+// lossTable is, per m, the largest loss at which a full block keeps residual loss within target.
+func lossTable(bk, mmax int, target float64) []float64 {
+	p := make([]float64, mmax+1)
+	for m := range p {
+		p[m] = fm.MaxLoss(func(x float64) float64 { return fm.Residual(bk, m, x) }, target)
+	}
+	return p
 }
 
 // Est is the loss estimate.
@@ -271,6 +306,19 @@ func (c *CtlRun) CurAt(t int64) int {
 	i := c.at(t)
 	if i < 0 {
 		return -1
+	}
+	return int(c.cur[i])
+}
+
+// TargetAt is the controller's target for a block opened at open and closed at close (as Block
+// reads it): max if no report came within ReportsLost of open; -1 before the first report.
+func (c *CtlRun) TargetAt(open, close int64) int {
+	i := c.at(close)
+	switch {
+	case i < 0:
+		return -1
+	case open-c.Samples[i].At > fm.ReportsLost.Microseconds():
+		return c.Cfg.Max
 	}
 	return int(c.cur[i])
 }
