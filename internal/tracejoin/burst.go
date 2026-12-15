@@ -1,0 +1,663 @@
+package tracejoin
+
+import (
+	"fmt"
+	"math"
+	"math/bits"
+	"sort"
+	"strings"
+	"time"
+
+	fm "github.com/sharneng/fecfwd/internal/fecmodel"
+)
+
+// Replays of loss episodes (issue #33): how fast parity reaches max after a loss step, and what
+// a higher max would recover. They take the recorded blocks as they were formed, and give each
+// a candidate parity count mc:
+//   - mc at or above the recorded m: every recorded shard keeps its outcome, and the added shards'
+//     outcomes come from a loss mapping (the chain model, fitted three ways);
+//   - mc below it: the block keeps its data and only its first mc parity shards, and repair is
+//     recomputed from those that arrived in time.
+//
+// Late data stays delivered (#25); a shard counts toward repair only if it arrived in time.
+// Every result is a fixed-feedback estimate: better repair would change later reports'
+// unrecovered counts, and so the controller's burst floor, which a replay over the recorded
+// reports can't follow.
+
+// Episode is a span of interest, in wall µs.
+type Episode struct{ From, To int64 }
+
+// ParseEpisode reads FROM/TO: RFC 3339 times, or TO as a time of day (15:04:05) on FROM's date
+// and in its zone.
+func ParseEpisode(s string) (Episode, error) {
+	a, b, ok := strings.Cut(s, "/")
+	if !ok {
+		return Episode{}, fmt.Errorf("episode %q: want FROM/TO", s)
+	}
+	from, err := time.Parse(time.RFC3339, a)
+	if err != nil {
+		return Episode{}, fmt.Errorf("episode %q: %v", s, err)
+	}
+	to, err := time.Parse(time.RFC3339, b)
+	if err != nil {
+		tod, e2 := time.Parse("15:04:05", b)
+		if e2 != nil {
+			return Episode{}, fmt.Errorf("episode %q: %v", s, err)
+		}
+		to = time.Date(from.Year(), from.Month(), from.Day(), tod.Hour(), tod.Minute(), tod.Second(), 0, from.Location())
+	}
+	if !to.After(from) {
+		return Episode{}, fmt.Errorf("episode %q: TO before FROM", s)
+	}
+	return Episode{from.UnixMicro(), to.UnixMicro()}, nil
+}
+
+func (e Episode) has(t int64) bool { return t >= e.From && t < e.To }
+
+// Minutes widens e to whole minutes.
+func (e Episode) Minutes() Episode {
+	const min = 60_000_000
+	return Episode{e.From - e.From%min, (e.To + min - 1) / min * min}
+}
+
+// RBlock is one judged block as recorded, for replays.
+type RBlock struct {
+	Seq             uint32
+	K, M, Bound     int   // data packets, parity, -shorteps bound (recorded)
+	Open, Close     int64 // first data packet sent; block-close record
+	DataIn, DataGot int   // data packets in time for repair; forwarded (in time or late)
+	ParIn           uint64
+	ParLen, ParWire int // one parity shard: inner bytes, wire bytes
+	Last            int // r.Packets index of the block's last packet
+}
+
+// Got is the shards in time for repair if the block kept its data and first m parity shards.
+func (b *RBlock) Got(m int) int {
+	mask := uint64(math.MaxUint64)
+	if m < 64 {
+		mask = 1<<m - 1
+	}
+	return b.DataIn + bits.OnesCount64(b.ParIn&mask)
+}
+
+// Unrec is the block's data packets not forwarded: unrecovered if repair fails.
+func (b *RBlock) Unrec() int { return b.K - b.DataGot }
+
+// Failed says whether the recorded block lost data after repair.
+func (b *RBlock) Failed() bool { return b.Got(b.M) < b.K && b.DataGot < b.K }
+
+// Blocks gives r's judged blocks that have a close record, in close order, with the mean wire
+// overhead of a packet (wire bytes minus inner bytes) over r.
+func Blocks(r *Result) ([]RBlock, float64) {
+	cl := make(map[uint32]BlockClose, len(r.CloseLog))
+	for _, c := range r.CloseLog {
+		cl[c.Seq] = c
+	}
+	idx := map[uint32]int{}
+	var bs []RBlock
+	judged := map[uint32]bool{}
+	var ovh float64
+	var n int
+	for i := range r.Packets {
+		p := &r.Packets[i]
+		if p.Wire > 0 {
+			ovh += float64(int(p.Wire) - int(p.Len))
+			n++
+		}
+		c, ok := cl[p.Seq]
+		if !ok {
+			continue
+		}
+		j, ok := idx[p.Seq]
+		if !ok {
+			j = len(bs)
+			idx[p.Seq] = j
+			bs = append(bs, RBlock{Seq: p.Seq, K: int(c.K), M: int(c.M), Bound: int(c.Bound), Open: p.TX, Close: c.At})
+		}
+		b := &bs[j]
+		b.Last = i
+		if p.Parity {
+			b.ParLen = int(p.Len)
+			b.ParWire = int(p.Wire)
+			if p.Outcome == Delivered && int(p.Idx) >= b.K && int(p.Idx)-b.K < 64 {
+				b.ParIn |= 1 << (int(p.Idx) - b.K)
+			}
+			continue
+		}
+		if p.Judged {
+			judged[p.Seq] = true
+		}
+		b.Open = min(b.Open, p.TX)
+		b.ParLen = max(b.ParLen, int(p.Len)+2) // a shard: the largest payload and its length
+		if p.Outcome == Delivered {
+			b.DataIn++
+		}
+		if p.DataDelivered() {
+			b.DataGot++
+		}
+	}
+	if n > 0 {
+		ovh /= float64(n)
+	}
+	out := bs[:0]
+	for _, b := range bs {
+		if !judged[b.Seq] {
+			continue
+		}
+		if b.ParWire == 0 {
+			b.ParWire = b.ParLen + int(math.Round(ovh))
+		}
+		out = append(out, b)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Close < out[j].Close })
+	return out, ovh
+}
+
+// Mapping is how a replay gives outcomes to shards that weren't sent.
+type Mapping int
+
+const (
+	// Chain60: the chain fitted per 60 s window, with the pair-wide fit as fallback (Floor's).
+	Chain60 Mapping = iota
+	// ChainEpisode: inside an episode, the chain fitted over that episode's packets; else Chain60.
+	ChainEpisode
+	// Pessimistic: each transition probability the highest of the fits available for the block
+	// (its 60 s window, the pair, its episode).
+	Pessimistic
+)
+
+var Mappings = []Mapping{Chain60, ChainEpisode, Pessimistic}
+
+func (m Mapping) String() string { return [...]string{"chain-60s", "chain-episode", "pessimistic"}[m] }
+
+// LossModel gives the outcome of added shards in a joined trace.
+type LossModel struct {
+	r   *Result
+	win map[int64]chainCount
+	all chainCount
+	eps []Episode
+	ep  []chainCount // per episode
+}
+
+// NewLossModel fits the chain over r, per window, pair-wide and per episode.
+func NewLossModel(r *Result, eps []Episode) *LossModel {
+	m := &LossModel{r: r, eps: eps, ep: make([]chainCount, len(eps))}
+	m.win, m.all = fitChain(r)
+	judged := func(o Outcome) bool { return o == Delivered || o == Late || o == Lost }
+	for e, ep := range eps {
+		i := sort.Search(len(r.Packets), func(i int) bool { return r.Packets[i].TX >= ep.From })
+		c := chainCount{}
+		for ; i+1 < len(r.Packets) && r.Packets[i+1].TX < ep.To; i++ {
+			a, b := &r.Packets[i], &r.Packets[i+1]
+			if b.TX-a.TX > chainGap || !judged(a.Outcome) || !judged(b.Outcome) {
+				continue
+			}
+			if a.Outcome == Delivered {
+				c.dN++
+				if b.Outcome != Delivered {
+					c.dl++
+				}
+			} else {
+				c.lN++
+				if b.Outcome != Delivered {
+					c.ll++
+				}
+			}
+		}
+		m.ep[e] = c
+	}
+	return m
+}
+
+// EpisodeFit is the chain fitted over episode e's packets.
+func (m *LossModel) EpisodeFit(e int) ChainFit { return m.ep[e].fit() }
+
+// Fit is the pair-wide chain fit.
+func (m *LossModel) Fit() ChainFit { return m.all.fit() }
+
+func (m *LossModel) episode(t int64) int {
+	for e, ep := range m.eps {
+		if ep.has(t) {
+			return e
+		}
+	}
+	return -1
+}
+
+// deliver is the probability that at least need of add shards sent after block b's last packet
+// arrive, under mapping mp; ok is false if the fits had too few transitions (the fallback: the
+// added shards count as lost).
+func (m *LossModel) deliver(b *RBlock, add, need int, mp Mapping) (float64, bool) {
+	last := &m.r.Packets[b.Last]
+	prev := last.Outcome != Delivered
+	t := last.TX
+	// The fits that apply, most specific first: the block's episode (ChainEpisode, Pessimistic),
+	// its 60 s window, the pair.
+	var fits []ChainFit
+	if e := m.episode(t); e >= 0 && mp != Chain60 {
+		fits = append(fits, m.ep[e].fit())
+	}
+	fits = append(fits, m.win[t-t%chainWindow].fit(), m.all.fit())
+	var f ChainFit
+	okL, okD := false, false
+	for _, c := range fits {
+		if c.LostN >= chainMinState && (!okL || mp == Pessimistic && c.AfterLost > f.AfterLost) {
+			f.AfterLost, okL = c.AfterLost, true
+		}
+		if c.OKN >= chainMinState && (!okD || mp == Pessimistic && c.AfterOK > f.AfterOK) {
+			f.AfterOK, okD = c.AfterOK, true
+		}
+	}
+	ok := okD
+	if prev {
+		ok = okL
+	}
+	if add > 1 {
+		ok = okL && okD
+	}
+	if !ok {
+		return 0, false
+	}
+	return f.pDeliver(add, need, prev), true
+}
+
+// PFail is the probability that block b, given mc parity shards, loses data after repair, under
+// mapping mp; fallback says the added shards had no fit and were taken as lost.
+func (m *LossModel) PFail(b *RBlock, mc int, mp Mapping) (p float64, fallback bool) {
+	if b.DataGot >= b.K {
+		return 0, false
+	}
+	got := b.Got(min(mc, b.M))
+	if got >= b.K {
+		return 0, false
+	}
+	if mc <= b.M {
+		return 1, false
+	}
+	d, ok := m.deliver(b, mc-b.M, b.K-got, mp)
+	if !ok {
+		return 1, true
+	}
+	return 1 - d, false
+}
+
+// Bins counts judged packets (delivered, late, lost) and lost ones per 10 ms, from From.
+type Bins struct {
+	From      int64
+	n, lost   []int32
+	cn, clost []int64 // prefix sums
+}
+
+const binUS = 10_000
+
+// LossBins bins r's judged packets.
+func LossBins(r *Result) *Bins {
+	b := &Bins{}
+	if len(r.Packets) == 0 {
+		return b
+	}
+	b.From = r.Packets[0].TX - r.Packets[0].TX%binUS
+	nb := int((r.Packets[len(r.Packets)-1].TX-b.From)/binUS) + 1
+	b.n, b.lost = make([]int32, nb), make([]int32, nb)
+	for i := range r.Packets {
+		p := &r.Packets[i]
+		if p.Outcome != Delivered && p.Outcome != Late && p.Outcome != Lost {
+			continue
+		}
+		j := (p.TX - b.From) / binUS
+		b.n[j]++
+		if p.Outcome == Lost {
+			b.lost[j]++
+		}
+	}
+	b.cn, b.clost = make([]int64, nb+1), make([]int64, nb+1)
+	for j := 0; j < nb; j++ {
+		b.cn[j+1] = b.cn[j] + int64(b.n[j])
+		b.clost[j+1] = b.clost[j] + int64(b.lost[j])
+	}
+	return b
+}
+
+// Loss is the loss over [from, to): rate and judged packets.
+func (b *Bins) Loss(from, to int64) (float64, int) {
+	i := max(0, min(int((from-b.From)/binUS), len(b.n)))
+	j := max(0, min(int((to-b.From)/binUS), len(b.n)))
+	if from < b.From {
+		i = 0
+	}
+	n := b.cn[j] - b.cn[i]
+	if n == 0 {
+		return 0, 0
+	}
+	return float64(b.clost[j]-b.clost[i]) / float64(n), int(n)
+}
+
+// OnsetRule: the first 1 s whose loss is at least Rise above the preceding Base span's and at
+// least Ratio times it, over at least Pkts judged packets.
+type OnsetRule struct {
+	Rise, Ratio float64
+	Base        int64 // µs
+	Pkts        int
+}
+
+// Onset searches ep, from Lead µs before it, for the loss step; 0 if none.
+func (b *Bins) Onset(ep Episode, lead int64, o OnsetRule) int64 {
+	for t := ep.From - lead; t < ep.To; t += 1_000_000 {
+		l, n := b.Loss(t, t+1_000_000)
+		if n < o.Pkts {
+			continue
+		}
+		base, bn := b.Loss(t-o.Base, t)
+		if bn == 0 {
+			continue
+		}
+		if l >= base+o.Rise && l >= o.Ratio*base {
+			return t
+		}
+	}
+	return 0
+}
+
+// Timing is replay 1's three timestamps for one episode (µs; 0: none), and how the recorded
+// unrecovered data of blocks closed from the onset to the episode's end falls around them.
+type Timing struct {
+	Ep                     Episode
+	Onset, Eligible, AtMax int64
+	// AtMaxBefore: the controller's m was already max just before Eligible. Never: full blocks
+	// closed from Eligible to the episode's end, none at max; NoFull: none closed at all.
+	AtMaxBefore, Never, NoFull bool
+	EligibleDe                 int
+	EligibleP, EstThen         float64
+	// The first loss sample after the onset above the estimate, of any size.
+	FirstSample   int64
+	FirstSampleDe int
+	FirstSampleP  float64
+	OnsetPkts     int
+	// Unrecovered data (recorded) of blocks closed in [Onset, Eligible), [Eligible, AtMax) and
+	// [AtMax, end); with no AtMax, the second runs to the end. Data: judged data in the span.
+	UnrecFeedback, UnrecController, UnrecAfter int
+	Data                                       int
+}
+
+// EpisodeTiming finds the timestamps: the onset (OnsetRule), the first report after it whose
+// sample covers at least minShards expected shards and is above the estimate then, and the first
+// full block closed at max after that, from the recorded controller run.
+func EpisodeTiming(bs []RBlock, run *CtlRun, bins *Bins, ep Episode, lead int64, o OnsetRule, minShards int) Timing {
+	tm := Timing{Ep: ep, Onset: bins.Onset(ep, lead, o)}
+	if tm.Onset == 0 {
+		return tm
+	}
+	_, tm.OnsetPkts = bins.Loss(tm.Onset, tm.Onset+1_000_000)
+	for _, s := range run.Samples {
+		if s.At >= tm.Onset && s.Sample && s.P > s.EstBefore && tm.FirstSample == 0 && s.At < ep.To {
+			tm.FirstSample, tm.FirstSampleDe, tm.FirstSampleP = s.At, s.De, s.P
+		}
+		if s.At >= tm.Onset && s.Sample && s.De >= minShards && s.P > s.EstBefore {
+			tm.Eligible, tm.EligibleDe, tm.EligibleP, tm.EstThen = s.At, s.De, s.P, s.EstBefore
+			break
+		}
+		if s.At >= ep.To {
+			break
+		}
+	}
+	bk, mx := run.Cfg.BK, run.Cfg.Max
+	if tm.Eligible != 0 {
+		tm.AtMaxBefore = run.CurAt(tm.Eligible-1) == mx
+		full := false
+		for i := range bs {
+			b := &bs[i]
+			if b.K != bk || b.Close < tm.Eligible || b.Close >= ep.To {
+				continue
+			}
+			full = true
+			if b.M == mx {
+				tm.AtMax = b.Close
+				break
+			}
+		}
+		tm.Never = full && tm.AtMax == 0
+		tm.NoFull = !full
+	}
+	for i := range bs {
+		b := &bs[i]
+		if b.Close < tm.Onset || b.Close >= ep.To {
+			continue
+		}
+		tm.Data += b.K
+		if !b.Failed() {
+			continue
+		}
+		switch {
+		case tm.Eligible == 0 || b.Close < tm.Eligible:
+			tm.UnrecFeedback += b.Unrec()
+		case tm.AtMax == 0 || b.Close < tm.AtMax:
+			tm.UnrecController += b.Unrec()
+		default:
+			tm.UnrecAfter += b.Unrec()
+		}
+	}
+	return tm
+}
+
+// Outcome of giving a set of blocks candidate parity counts, under one mapping.
+type Tally struct {
+	Blocks, Data          int
+	Failed, Unrec         float64
+	AddedBytes, AddedWire int64 // parity added (negative: removed), inner and wire bytes
+	Fallback              int
+}
+
+func (t *Tally) add(b *RBlock, mc int, m *LossModel, mp Mapping) {
+	p, fb := m.PFail(b, mc, mp)
+	t.Blocks++
+	t.Data += b.K
+	t.Failed += p
+	t.Unrec += p * float64(b.Unrec())
+	t.AddedBytes += int64((mc - b.M) * b.ParLen)
+	t.AddedWire += int64((mc - b.M) * b.ParWire)
+	if fb {
+		t.Fallback++
+	}
+}
+
+// Recorded tallies blocks as recorded.
+func (t *Tally) addRecorded(b *RBlock) {
+	t.Blocks++
+	t.Data += b.K
+	if b.Failed() {
+		t.Failed++
+		t.Unrec += float64(b.Unrec())
+	}
+}
+
+// BestCase is replay 1's bound on any faster rise: every block that got parity and closed from
+// Eligible to the episode's end gets the parity of a target at max. Rec is those blocks as
+// recorded; Best[mapping] as replayed.
+func BestCase(bs []RBlock, tm Timing, cfg CtlConfig, m *LossModel) (rec Tally, best [3]Tally) {
+	if tm.Eligible == 0 {
+		return
+	}
+	for i := range bs {
+		b := &bs[i]
+		if b.Close < tm.Eligible || b.Close >= tm.Ep.To || b.M == 0 {
+			continue
+		}
+		rec.addRecorded(b)
+		mc := max(b.M, ParityCount(cfg.Max, b.K, cfg.BK, cfg.MinPar, cfg.Max))
+		for _, mp := range Mappings {
+			best[mp].add(b, mc, m, mp)
+		}
+	}
+	return
+}
+
+// Bucket is one 5 % band of local loss (a block's ±0.5 s) in the forced-parity curve: full
+// blocks, recorded, and per candidate parity and mapping; IID is the random-loss expectation of
+// failed blocks at each block's local loss.
+type Bucket struct {
+	Rec  Tally
+	Cand [][3]Tally // per candidate m
+	IID  []float64
+}
+
+// Forced is replay 2a: every full block closed in the episodes' minutes gets each candidate
+// parity count, by local loss band (index: ⌊loss·20⌋).
+func Forced(bs []RBlock, eps []Episode, cands []int, bins *Bins, bk int, m *LossModel) []Bucket {
+	out := make([]Bucket, 20)
+	for i := range out {
+		out[i].Cand = make([][3]Tally, len(cands))
+		out[i].IID = make([]float64, len(cands))
+	}
+	for i := range bs {
+		b := &bs[i]
+		if b.K != bk {
+			continue
+		}
+		in := false
+		for _, e := range eps {
+			if e.Minutes().has(b.Close) {
+				in = true
+			}
+		}
+		if !in {
+			continue
+		}
+		l, _ := bins.Loss(b.Close-500_000, b.Close+500_000)
+		bu := &out[min(int(l*20), 19)]
+		bu.Rec.addRecorded(b)
+		for c, mc := range cands {
+			for _, mp := range Mappings {
+				bu.Cand[c][mp].add(b, mc, m, mp)
+			}
+			bu.IID[c] += fm.Failed(bk, mc, l)
+		}
+	}
+	return out
+}
+
+// CapResult is replay 2b for one candidate controller over one leg: blocks opened from the sync
+// point, in and outside the episodes, per mapping; blocks whose zero-target decision changed
+// (they'd be grouped differently) are excluded and counted.
+type CapResult struct {
+	Cfg                  CtlConfig
+	In, Out              [3]Tally
+	ExclBlocks, ExclData int
+	RoseIn, RoseOut      int // Rise rule firings in and outside the episodes
+	Reports, AtMax       int // reports from the sync point, and those after which m was max
+	// Wire byte change per 10 ms bin from WireFrom (each block's change at its close).
+	WireFrom int64
+	Wire     []int64
+}
+
+// Cap replays the controller with cfg over r's reports and gives every block opened from sync
+// the parity it would have got.
+func Cap(r *Result, bs []RBlock, cfg CtlConfig, seed int, sync int64, eps []Episode, m *LossModel, wireFrom int64, nbins int) CapResult {
+	run := RunCtl(r, cfg, seed)
+	res := CapResult{Cfg: cfg, WireFrom: wireFrom, Wire: make([]int64, nbins)}
+	inEp := func(t int64) bool {
+		for _, e := range eps {
+			if e.has(t) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, s := range run.Samples {
+		if s.At < sync {
+			continue
+		}
+		res.Reports++
+		if s.New == cfg.Max {
+			res.AtMax++
+		}
+		if s.Rose {
+			if inEp(s.At) {
+				res.RoseIn++
+			} else {
+				res.RoseOut++
+			}
+		}
+	}
+	for i := range bs {
+		b := &bs[i]
+		if b.Open < sync {
+			continue
+		}
+		mc, _, noPar, ok := run.Block(b.K, b.Open, b.Close)
+		if !ok {
+			continue
+		}
+		if noPar != (b.M == 0) {
+			res.ExclBlocks++
+			res.ExclData += b.K
+			continue
+		}
+		t := &res.Out
+		if inEp(b.Close) {
+			t = &res.In
+		}
+		for _, mp := range Mappings {
+			t[mp].add(b, mc, m, mp)
+		}
+		if j := (b.Close - wireFrom) / binUS; mc != b.M && j >= 0 && j < int64(nbins) {
+			res.Wire[j] += int64((mc - b.M) * b.ParWire)
+		}
+	}
+	return res
+}
+
+// WireBins is a leg's recorded wire bytes per 10 ms from From, over its TX packets.
+func WireBins(r *Result, from int64, n int) []int64 {
+	w := make([]int64, n)
+	for i := range r.Packets {
+		p := &r.Packets[i]
+		if p.Outcome == SendFailed {
+			continue
+		}
+		if j := (p.TX - from) / binUS; j >= 0 && j < int64(n) {
+			w[j] += int64(p.Wire)
+		}
+	}
+	return w
+}
+
+// RateStats is the offered wire rate over windows of Win 10 ms bins: the highest, the 99.9th
+// percentile, and the time above each limit (bit/s), in windows.
+type RateStats struct {
+	Win       int
+	Max, P999 float64
+	Above     []int
+	Limits    []float64
+}
+
+// Rates aggregates bins (bytes per 10 ms) into windows of win bins.
+func Rates(bins []int64, win int, limits ...float64) RateStats {
+	rs := RateStats{Win: win, Limits: limits, Above: make([]int, len(limits))}
+	var r []float64
+	for i := 0; i+win <= len(bins); i += win {
+		var s int64
+		for _, v := range bins[i : i+win] {
+			s += v
+		}
+		rate := float64(s) * 8 / (float64(win) * binUS / 1e6)
+		r = append(r, rate)
+		for j, l := range limits {
+			if rate > l {
+				rs.Above[j]++
+			}
+		}
+	}
+	if len(r) == 0 {
+		return rs
+	}
+	sort.Float64s(r)
+	rs.Max = r[len(r)-1]
+	rs.P999 = r[min(len(r)-1, int(math.Ceil(0.999*float64(len(r))))-1)]
+	return rs
+}
+
+// BinsFor returns the 10 ms bin start and count covering [from, to).
+func BinsFor(from, to int64) (int64, int) {
+	from -= from % binUS
+	return from, int((to-from)/binUS) + 1
+}

@@ -352,6 +352,7 @@ type Packet struct {
 	Idx     byte
 	Parity  bool
 	Len     uint16 // inner length
+	Wire    uint16 // bytes on the wire: UDP payload (with -k: salt, padding, length byte) + IPv4 and UDP headers
 	TX      int64  // wall µs at the sender
 	RX      int64  // wall µs at the receiver, first arrival (0: none)
 	Outcome Outcome
@@ -394,6 +395,27 @@ type Result struct {
 	// and when each block closed (µs, by sequence).
 	ReportLog []ReportRx
 	Closes    map[uint32]int64
+	// The controller's recorded decisions, for checking a replay of it (issue #33): its m changes
+	// (KAdapt) and every block close with its k, m and -shorteps bound, in record order.
+	AdaptLog []AdaptRx
+	CloseLog []BlockClose
+}
+
+// IPUDP is the IPv4 and UDP header bytes a datagram adds on the wire.
+const IPUDP = 28
+
+// AdaptRx is a recorded change of the controller's m: when (µs), from Old to New.
+type AdaptRx struct {
+	At       int64
+	Old, New byte
+}
+
+// BlockClose is a recorded block close: when (µs), the block's sequence, its data packets K,
+// parity M and the -shorteps bound in force (0: none).
+type BlockClose struct {
+	At          int64
+	Seq         uint32
+	K, M, Bound byte
 }
 
 // ReportRx is a loss report as the sender received it: when (µs), and its counters (shards
@@ -440,7 +462,8 @@ func Join(p Pair, grace int64) *Result {
 		for _, r := range f.Records {
 			switch r.Kind {
 			case tf.KTxData, tf.KTxParity:
-				pk := Packet{Seq: r.Seq, Idx: r.Idx, Parity: r.Kind == tf.KTxParity, Len: r.Len, TX: wall(f, r.Time)}
+				pk := Packet{Seq: r.Seq, Idx: r.Idx, Parity: r.Kind == tf.KTxParity, Len: r.Len,
+					Wire: uint16(p.TX.Header.WireLen(&r) + IPUDP), TX: wall(f, r.Time)}
 				if r.Outcome == tf.OutFailed {
 					pk.Outcome = SendFailed
 				}
@@ -448,6 +471,7 @@ func Join(p Pair, grace int64) *Result {
 			case tf.KBlockClose:
 				blocks[r.Seq] = bk{int(r.Idx), int(r.H0)}
 				res.Closes[r.Seq] = wall(f, r.Time)
+				res.CloseLog = append(res.CloseLog, BlockClose{At: wall(f, r.Time), Seq: r.Seq, K: r.Idx, M: r.H0, Bound: r.H1})
 			case tf.KReportRx:
 				res.ReportsRx++
 				b := r.Report()
@@ -455,6 +479,7 @@ func Join(p Pair, grace int64) *Result {
 					E: uint16(b[0])<<8 | uint16(b[1]), L: uint16(b[2])<<8 | uint16(b[3]), U: uint16(b[4])<<8 | uint16(b[5])})
 			case tf.KAdapt:
 				res.Adapts++
+				res.AdaptLog = append(res.AdaptLog, AdaptRx{At: wall(f, r.Time), Old: r.H0, New: r.H1})
 			case tf.KEvent:
 				if _, _, ok := r.Hole(); ok {
 					res.TXGaps++

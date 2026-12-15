@@ -1,0 +1,91 @@
+package main
+
+import (
+	"encoding/binary"
+	"math/rand"
+	"testing"
+	"time"
+
+	"github.com/sharneng/fecfwd/internal/tracejoin"
+)
+
+// fectrace's controller replay (internal/tracejoin, issue #33) must decide as adapt does on the
+// same reports: m, the estimate, the stale-report target and the -shorteps bound.
+func TestCtlReplayMatchesAdapt(t *testing.T) {
+	for _, tc := range []struct {
+		fec       [3]int
+		minpar    int
+		eps, loss float64
+		seed      int64
+	}{
+		{[3]int{20, 0, 20}, 2, 0, 0.17, 1},
+		{[3]int{20, 0, 20}, 2, 0.001, 0.17, 2},
+		{[3]int{20, 0, 40}, 2, 0.001, 0.05, 3},
+		{[3]int{20, 2, 30}, 3, 0, 0.3, 4},
+		{[3]int{10, 0, 10}, 2, 0.002, 0.12, 5},
+	} {
+		rng := rand.New(rand.NewSource(tc.seed))
+		bk, lo, hi := tc.fec[0], tc.fec[1], tc.fec[2]
+		a := newAdapt(bk, lo, hi, defaultTarget)
+		a.setShortEps(tc.eps)
+		cfg := tracejoin.CtlConfig{BK: bk, Min: lo, Max: hi, MinPar: tc.minpar, Target: defaultTarget, Eps: tc.eps}
+		c := tracejoin.NewCtl(cfg)
+		var e, l, u uint16
+		now := time.Unix(1_800_000_000, 0)
+		b := make([]byte, reportLen)
+		for i := 0; i < 20000; i++ {
+			step := 100 * time.Millisecond
+			switch r := rng.Intn(1000); {
+			case r < 3:
+				step = 3 * time.Second // a report gap: the next is a baseline
+			case r < 30:
+				step = time.Duration(rng.Intn(2000)) * time.Millisecond
+			}
+			now = now.Add(step)
+			loss := tc.loss
+			if i%3000 > 2800 {
+				loss = 0.5 // an episode
+			}
+			n := rng.Intn(400)
+			if rng.Intn(10) == 0 {
+				n = 0
+			}
+			lost := 0
+			for j := 0; j < n; j++ {
+				if rng.Float64() < loss {
+					lost++
+				}
+			}
+			e += uint16(n)
+			l += uint16(lost)
+			if loss > tc.loss || rng.Intn(500) == 0 {
+				u += uint16(rng.Intn(1 + lost/4)) // bursts: the floor rises, then decays
+			}
+			b[0] = tReport
+			binary.BigEndian.PutUint16(b[1:3], e)
+			binary.BigEndian.PutUint16(b[3:5], l)
+			binary.BigEndian.PutUint16(b[5:7], u)
+			a.report(b, now)
+			c.Report(tracejoin.ReportRx{At: now.UnixMicro(), E: e, L: l, U: u})
+			if got, want := c.Cur, int(a.cur.Load()); got != want {
+				t.Fatalf("%v report %d: m %d, adapt %d", tc.fec, i, got, want)
+			}
+			if c.Est() != a.fb.Est {
+				t.Fatalf("%v report %d: est %v, adapt %v", tc.fec, i, c.Est(), a.fb.Est)
+			}
+			later := now.Add(time.Duration(rng.Intn(3000)) * time.Millisecond)
+			open := now.Add(-time.Duration(rng.Intn(3000)) * time.Millisecond)
+			if got, want := c.Target(open.UnixMicro()), a.target(open); got != want {
+				t.Fatalf("%v report %d: target %d, adapt %d", tc.fec, i, got, want)
+			}
+			for k := 1; k < bk; k++ {
+				if got, want := c.ShortBound(k, later.UnixMicro()), a.shortBound(k, later); got != want {
+					t.Fatalf("%v report %d k %d: bound %d, adapt %d", tc.fec, i, k, got, want)
+				}
+				if got, want := tracejoin.ParityCount(hi/2, k, bk, tc.minpar, hi), parityCount(hi/2, k, bk, tc.minpar, hi); got != want {
+					t.Fatalf("parityCount %d, %d", got, want)
+				}
+			}
+		}
+	}
+}

@@ -16,6 +16,14 @@
 // the loss estimate the sender had at their close, from the reports it recorded. Those reports
 // come from the recorded run: the replay can't show how extra parity would have changed them.
 // With any -eps above 0, the per-leg totals add a table by block size.
+//
+//	fectrace ctl [flags] FILE...        join, then replay the adaptive controller over the recorded reports and check it
+//	fectrace rise [flags] FILE...       per -episode: onset, first eligible loss sample, first full block at max (#33)
+//	fectrace cap [flags] FILE...        forced parity in the episodes, the controller with other maxima, and the wire load (#33)
+//
+// ctl, rise and cap take -minpar (the sender's; not in the header), -warm and -quiet (when a
+// mid-session replay counts as in step). rise and cap take -episode FROM/TO (repeatable) and
+// -min-shards; rise the -onset-* rule; cap -forced, -caps and -rise. See the README.
 package main
 
 import (
@@ -38,7 +46,7 @@ func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(s string) error { *m = append(*m, s); return nil }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats|floor|pace [flags] FILE...")
+	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats|floor|pace|ctl|rise|cap [flags] FILE...")
 	os.Exit(2)
 }
 
@@ -65,6 +73,20 @@ func main() {
 	limit, spoke := &rateFlag{}, &rateFlag{}
 	fs.Var(limit, "limit", "pace: count 10 ms bins above this rate, bit/s (default: the ceiling)")
 	fs.Var(spoke, "spoke", "pace: with several legs, the rate of the link they share, bit/s: report time above it")
+	minpar := fs.Int("minpar", 2, "ctl, rise, cap: the sender's -minpar (not in the trace header)")
+	quiet := fs.Duration("quiet", 10*time.Minute, "ctl, rise, cap: a mid-session replay is in step once its m matched the recording for this long")
+	warm := fs.Duration("warm", 2*time.Minute, "ctl, rise, cap: a trace that starts mid-session is checked and replayed from this long after its first report")
+	var episodes multi
+	fs.Var(&episodes, "episode", "rise, cap: a loss episode, FROM/TO (RFC 3339, or TO as 15:04:05 on FROM's date); repeatable")
+	onsetRise := fs.Float64("onset-rise", 10, "rise: an onset's 1 s loss is at least this many points above the span before")
+	onsetRatio := fs.Float64("onset-ratio", 1.5, "rise: ... and at least this many times it")
+	onsetBase := fs.Duration("onset-base", time.Minute, "rise: the span before an onset it is compared with")
+	onsetPkts := fs.Int("onset-pkts", 10, "rise: an onset's 1 s has at least this many judged packets")
+	onsetLead := fs.Duration("onset-lead", 30*time.Second, "rise: search for the onset from this long before an episode")
+	minShards := fs.Int("min-shards", 100, "rise, cap: an eligible loss sample covers at least this many expected shards (and the -rise rule's samples)")
+	caps := fs.String("caps", "20,25,30,40", "cap: controller maxima to replay, comma-separated (the recorded one is the control)")
+	forced := fs.String("forced", "20,25,30,40", "cap: parity counts to force on full blocks in the episodes' minutes")
+	riseAbove := fs.Float64("rise", 0, "cap: also replay each max with a faster rise: a sample of at least -min-shards shards this many points above the estimate sets it (0: off)")
 	fs.Parse(args)
 	files := fs.Args()
 	if len(files) == 0 {
@@ -101,6 +123,42 @@ func main() {
 			eps = append(eps, v/100)
 		}
 		err = join(files, pairs, *grace, *csv, false, *window, &replay{mins: list("min", *mins), ns: list("n", *floors), eps: eps, timeout: timeout.Microseconds()})
+	case "ctl":
+		var ls []*legRun
+		ls, err = joinCtl(files, pairs, *grace, *minpar, *warm, *quiet)
+		for _, l := range ls {
+			fmt.Printf("== %s\n", l.name())
+			printCheck(l)
+		}
+	case "rise", "cap":
+		o := burstOpts{lead: onsetLead.Microseconds(), minShards: *minShards, rise: *riseAbove / 100,
+			onset: tracejoin.OnsetRule{Rise: *onsetRise / 100, Ratio: *onsetRatio, Base: onsetBase.Microseconds(), Pkts: *onsetPkts}}
+		for _, e := range episodes {
+			ep, e2 := tracejoin.ParseEpisode(e)
+			if e2 != nil {
+				fmt.Fprintln(os.Stderr, "fectrace:", e2)
+				os.Exit(2)
+			}
+			o.episodes = append(o.episodes, ep)
+		}
+		ints := func(name, v string) []int {
+			var out []int
+			for _, f := range strings.Split(v, ",") {
+				n, e := strconv.Atoi(strings.TrimSpace(f))
+				if e != nil || n < 1 || n > 200 {
+					fmt.Fprintf(os.Stderr, "fectrace: -%s %q\n", name, v)
+					os.Exit(2)
+				}
+				out = append(out, n)
+			}
+			return out
+		}
+		o.caps, o.forced = ints("caps", *caps), ints("forced", *forced)
+		if cmd == "rise" {
+			err = rise(files, pairs, *grace, *minpar, *warm, *quiet, o)
+		} else {
+			err = capReplay(files, pairs, *grace, *minpar, *warm, *quiet, o)
+		}
 	case "pace":
 		if !limit.set {
 			limit.v = paceRate.v
