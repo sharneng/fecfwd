@@ -20,10 +20,12 @@
 //	fectrace ctl [flags] FILE...        join, then replay the adaptive controller over the recorded reports and check it
 //	fectrace rise [flags] FILE...       per -episode: onset, first eligible loss sample, first full block at max (#33)
 //	fectrace cap [flags] FILE...        forced parity in the episodes, the controller with other maxima, and the wire load (#33)
+//	fectrace target [flags] FILE...     the controller with other loss targets: residual loss, wire, by block size, windows, runs (#36)
 //
 // ctl, rise and cap take -minpar (the sender's; not in the header), -warm and -quiet (when a
 // mid-session replay counts as in step). rise and cap take -episode FROM/TO (repeatable) and
-// -min-shards; rise the -onset-* rule; cap -forced, -caps and -rise. See the README.
+// -min-shards; rise the -onset-* rule; cap -forced, -caps and -rise. target takes -targets and
+// -maxes, and -episode for per-episode totals. See the README.
 package main
 
 import (
@@ -46,7 +48,7 @@ func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(s string) error { *m = append(*m, s); return nil }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats|floor|pace|ctl|rise|cap [flags] FILE...")
+	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats|floor|pace|ctl|rise|cap|target [flags] FILE...")
 	os.Exit(2)
 }
 
@@ -86,6 +88,8 @@ func main() {
 	minShards := fs.Int("min-shards", 100, "rise, cap: an eligible loss sample covers at least this many expected shards (and the -rise rule's samples)")
 	caps := fs.String("caps", "20,25,30,40", "cap: controller maxima to replay, comma-separated (the recorded one, the control, is always replayed; each leg skips any below its min or with bk+m above 255)")
 	forced := fs.String("forced", "20,25,30,40", "cap: parity counts to force on full blocks in the episodes' minutes")
+	targets := fs.String("targets", "0.1,0.3,0.5,1,2", "target: loss targets to replay, % (the recorded one, the control, is always replayed)")
+	maxes := fs.String("maxes", "", "target: maxima to replay each target with, comma-separated (empty: the recorded max)")
 	riseAbove := fs.Float64("rise", 0, "cap: also replay each max with a faster rise: a sample of at least -min-shards shards this many points above the estimate sets it (0: off)")
 	fs.Parse(args)
 	files := fs.Args()
@@ -130,7 +134,7 @@ func main() {
 			fmt.Printf("== %s\n", l.name())
 			printCheck(l)
 		}
-	case "rise", "cap":
+	case "rise", "cap", "target":
 		o := burstOpts{lead: onsetLead.Microseconds(), minShards: *minShards, rise: *riseAbove / 100,
 			onset: tracejoin.OnsetRule{Rise: *onsetRise / 100, Ratio: *onsetRatio, Base: onsetBase.Microseconds(), Pkts: *onsetPkts}}
 		for _, e := range episodes {
@@ -154,9 +158,25 @@ func main() {
 			return out
 		}
 		o.caps, o.forced = ints("caps", *caps), ints("forced", *forced)
-		if cmd == "rise" {
+		switch cmd {
+		case "rise":
 			err = rise(files, pairs, *grace, *minpar, *warm, *quiet, o)
-		} else {
+		case "target":
+			var tg []float64
+			for _, f := range strings.Split(*targets, ",") {
+				v, e := strconv.ParseFloat(strings.TrimSpace(f), 64)
+				if e != nil || v <= 0 || v >= 100 {
+					fmt.Fprintf(os.Stderr, "fectrace: -targets %q\n", *targets)
+					os.Exit(2)
+				}
+				tg = append(tg, v/100)
+			}
+			var mx []int
+			if *maxes != "" {
+				mx = ints("maxes", *maxes)
+			}
+			err = targetReplay(files, pairs, *grace, *minpar, *warm, *quiet, o, tg, mx)
+		default:
 			err = capReplay(files, pairs, *grace, *minpar, *warm, *quiet, o)
 		}
 	case "pace":

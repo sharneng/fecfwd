@@ -29,6 +29,20 @@ type CtlConfig struct {
 	BK, Min, Max, MinPar int
 	Target, Eps          float64
 	Rise                 Rise
+	// SeedTarget, if set, is the recorded target when Target is a what-if (issue #36): a seeded
+	// replay takes the estimate the recorded controller would be seeded with, which doesn't
+	// depend on the target, and picks its m from it with Target.
+	SeedTarget float64
+}
+
+// WithTarget is c with target overridden (a share): it sizes parity from the estimate and sets
+// the burst floor's threshold. A seeded replay keeps the recorded target's seed estimate.
+func (c CtlConfig) WithTarget(target float64) CtlConfig {
+	if c.SeedTarget == 0 {
+		c.SeedTarget = c.Target
+	}
+	c.Target = target
+	return c
 }
 
 // Rise is a what-if rule (issue #33): a loss sample covering at least MinShards expected shards
@@ -91,10 +105,7 @@ type Ctl struct {
 // NewCtl is the controller as fecfwd starts it: at the parity halfway between min and max,
 // with the loss estimate that parity is sized for.
 func NewCtl(c CtlConfig) *Ctl {
-	a := &Ctl{cfg: c, pmax: make([]float64, c.Max+1), floor: c.Min}
-	for m := 0; m <= c.Max; m++ {
-		a.pmax[m] = fm.MaxLoss(func(p float64) float64 { return fm.Residual(c.BK, m, p) }, c.Target)
-	}
+	a := &Ctl{cfg: c, pmax: lossTable(c.BK, c.Max, c.Target), floor: c.Min}
 	if c.Eps > 0 {
 		a.tbl = fm.NewShortTable(c.BK, c.Max, c.Eps)
 	}
@@ -109,16 +120,32 @@ func NewCtl(c CtlConfig) *Ctl {
 // min. The rest of the state is unknown; a warm-up has to show it no longer matters.
 func (a *Ctl) Seed(cur int) {
 	cur = min(max(cur, a.cfg.Min), a.cfg.Max)
+	pmax := a.pmax
+	if t := a.cfg.SeedTarget; t > 0 && t != a.cfg.Target {
+		pmax = lossTable(a.cfg.BK, a.cfg.Max, t)
+	}
 	lo := 0.0
 	if cur > a.cfg.Min {
-		lo = a.pmax[cur-1]
+		lo = pmax[cur-1]
 	}
-	hi := a.pmax[cur]
+	hi := pmax[cur]
 	if cur == a.cfg.Max {
-		hi = min(1, 2*a.pmax[cur]-lo)
+		hi = min(1, 2*pmax[cur]-lo)
 	}
 	a.Cur = cur
 	a.fb.Est = (lo + hi) / 2
+	if t := a.cfg.SeedTarget; t > 0 && t != a.cfg.Target {
+		a.Cur = a.pick(a.fb.Est)
+	}
+}
+
+// lossTable is, per m, the largest loss at which a full block keeps residual loss within target.
+func lossTable(bk, mmax int, target float64) []float64 {
+	p := make([]float64, mmax+1)
+	for m := range p {
+		p[m] = fm.MaxLoss(func(x float64) float64 { return fm.Residual(bk, m, x) }, target)
+	}
+	return p
 }
 
 // Est is the loss estimate.

@@ -562,6 +562,8 @@ type CapRun struct {
 	MC              []int // NotReplayed, Regrouped, or the block's parity count
 	RoseIn, RoseOut int   // Rise rule firings in and outside the episodes
 	Reports, AtMax  int   // reports from the sync point, and those after which m was max
+	// From the sync point to the last report: µs in all, and µs with m at max.
+	SpanUS, AtMaxUS int64
 }
 
 const (
@@ -583,9 +585,16 @@ func inEpisodes(eps []Episode, t int64) bool {
 func RunCap(r *Result, bs []RBlock, cfg CtlConfig, seed int, sync int64, eps []Episode) CapRun {
 	run := RunCtl(r, cfg, seed)
 	res := CapRun{Cfg: cfg, MC: make([]int, len(bs))}
-	for _, s := range run.Samples {
+	for i, s := range run.Samples {
 		if s.At < sync {
 			continue
+		}
+		if i+1 < len(run.Samples) {
+			d := run.Samples[i+1].At - s.At
+			res.SpanUS += d
+			if s.New == cfg.Max {
+				res.AtMaxUS += d
+			}
 		}
 		res.Reports++
 		if s.New == cfg.Max {
