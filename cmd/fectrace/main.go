@@ -24,8 +24,8 @@
 //
 // ctl, rise and cap take -minpar (the sender's; not in the header), -warm and -quiet (when a
 // mid-session replay counts as in step). rise and cap take -episode FROM/TO (repeatable) and
-// -min-shards; rise the -onset-* rule; cap -forced, -caps and -rise. target takes -targets and
-// -maxes, and -episode for per-episode totals. See the README.
+// -min-shards; rise the -onset-* rule; cap -forced, -caps and -rise. target takes -targets,
+// -maxes, -tie-shorteps, and -episode for per-episode totals. See the README.
 package main
 
 import (
@@ -90,6 +90,7 @@ func main() {
 	forced := fs.String("forced", "20,25,30,40", "cap: parity counts to force on full blocks in the episodes' minutes")
 	targets := fs.String("targets", "0.1,0.3,0.5,1,2", "target: loss targets to replay, % (the recorded one, the control, is always replayed)")
 	maxes := fs.String("maxes", "", "target: maxima to replay each target with, comma-separated (empty: the recorded max)")
+	tie := fs.Bool("tie-shorteps", false, "target: set each setting's -shorteps to its target (default: keep the recorded -shorteps)")
 	riseAbove := fs.Float64("rise", 0, "cap: also replay each max with a faster rise: a sample of at least -min-shards shards this many points above the estimate sets it (0: off)")
 	fs.Parse(args)
 	files := fs.Args()
@@ -175,7 +176,7 @@ func main() {
 			if *maxes != "" {
 				mx = ints("maxes", *maxes)
 			}
-			err = targetReplay(files, pairs, *grace, *minpar, *warm, *quiet, o, tg, mx)
+			err = targetReplay(files, pairs, *grace, *minpar, *warm, *quiet, o, tg, mx, *tie)
 		default:
 			err = capReplay(files, pairs, *grace, *minpar, *warm, *quiet, o)
 		}

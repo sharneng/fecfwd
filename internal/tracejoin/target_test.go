@@ -1,6 +1,10 @@
 package tracejoin
 
-import "testing"
+import (
+	"testing"
+
+	fm "github.com/sharneng/fecfwd/internal/fecmodel"
+)
 
 const ms = 1000 // µs
 
@@ -9,7 +13,7 @@ var sweepCfg = CtlConfig{BK: 20, Min: 0, Max: 20, MinPar: 2, Target: 0.001}
 // The override sets the target where the estimate becomes m. Seeded alike, both follow the same
 // estimate (it doesn't depend on the target); unseeded, each starts at its own target's table.
 func TestTargetOverrideEstimateToM(t *testing.T) {
-	strict, loose := NewCtl(sweepCfg), NewCtl(sweepCfg.Variant(0.02, 20))
+	strict, loose := NewCtl(sweepCfg), NewCtl(sweepCfg.Variant(0.02, 0, 20))
 	strict.Seed(10)
 	loose.Seed(10)
 	at := int64(0)
@@ -42,7 +46,7 @@ func TestTargetOverrideEstimateToM(t *testing.T) {
 // The override sets the burst floor's threshold too: unrecovered data above 0.1 % of the data
 // accounted, but below 2 %, raises the strict floor only.
 func TestTargetOverrideFloor(t *testing.T) {
-	strict, loose := NewCtl(sweepCfg), NewCtl(sweepCfg.Variant(0.02, 20))
+	strict, loose := NewCtl(sweepCfg), NewCtl(sweepCfg.Variant(0.02, 0, 20))
 	cur := strict.Cur
 	if loose.Cur != NewCtl(CtlConfig{BK: 20, Max: 20, Target: 0.02}).Cur {
 		t.Fatal("start")
@@ -65,7 +69,7 @@ func TestTargetOverrideFloor(t *testing.T) {
 // A seeded what-if starts from the recorded controller's seed estimate, whatever its target and
 // max, and picks its own m from it.
 func TestSeedVariantKeepsEstimate(t *testing.T) {
-	rec, loose := NewCtl(sweepCfg), NewCtl(sweepCfg.Variant(0.02, 20))
+	rec, loose := NewCtl(sweepCfg), NewCtl(sweepCfg.Variant(0.02, 0, 20))
 	rec.Seed(15)
 	loose.Seed(15)
 	if rec.Est() != loose.Est() || rec.Cur != 15 {
@@ -75,7 +79,7 @@ func TestSeedVariantKeepsEstimate(t *testing.T) {
 		t.Errorf("loose m %d, want pick %d below 15", loose.Cur, loose.pick(loose.Est()))
 	}
 	// The recorded setting as a what-if seeds as the recorded controller does.
-	same := NewCtl(sweepCfg.Variant(0.001, 20))
+	same := NewCtl(sweepCfg.Variant(0.001, 0, 20))
 	same.Seed(15)
 	if same.Cur != 15 || same.Est() != rec.Est() {
 		t.Errorf("same setting: m %d est %v", same.Cur, same.Est())
@@ -85,7 +89,7 @@ func TestSeedVariantKeepsEstimate(t *testing.T) {
 	// recorded max, with the recorded (saturated) estimate, not a midpoint below it.
 	rec.Seed(20)
 	for _, mx := range []int{15, 25} {
-		v := NewCtl(sweepCfg.Variant(0.001, mx))
+		v := NewCtl(sweepCfg.Variant(0.001, 0, mx))
 		v.Seed(20)
 		if v.Est() != rec.Est() || v.Cur != v.pick(rec.Est()) {
 			t.Errorf("max %d: estimate %v (recorded %v), m %d (pick %d)", mx, v.Est(), rec.Est(), v.Cur, v.pick(rec.Est()))
@@ -200,5 +204,21 @@ func TestTallyCapWireBins(t *testing.T) {
 	bs, _ = Blocks(r)
 	if got := TallyCap(bs, &CapRun{MC: []int{1}}, keep, nil, lm, 0, n); got.Wire[102*ms/binUS] != 0 {
 		t.Errorf("send failure removed: %v", got.Wire)
+	}
+}
+
+// Variant's -shorteps goal sets the short-block bound: none with 0, as fecfwd's table with eps.
+func TestVariantShortEps(t *testing.T) {
+	off, on := NewCtl(sweepCfg.Variant(0.005, 0, 20)), NewCtl(sweepCfg.Variant(0.005, 0.005, 20))
+	for _, a := range []*Ctl{off, on} {
+		a.Report(ReportRx{At: 0})
+		a.Report(ReportRx{At: 100 * ms, E: 1000, L: 50})
+	}
+	if off.ShortBound(5, 100*ms) != 0 {
+		t.Errorf("bound without -shorteps: %d", off.ShortBound(5, 100*ms))
+	}
+	want := fm.NewShortTable(20, 20, 0.005).Min(5, on.Est())
+	if got := on.ShortBound(5, 100*ms); got != want || got == 0 {
+		t.Errorf("bound with -shorteps 0.5%%: %d, want %d", got, want)
 	}
 }

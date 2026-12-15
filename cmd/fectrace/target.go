@@ -9,20 +9,32 @@ import (
 
 // sweepCand is one setting of the target sweep (issue #36).
 type sweepCand struct {
-	max    int
-	target float64 // a share
-	run    tracejoin.CapRun
-	t      tracejoin.CapTally
-	fail   [3][]float64 // per block, by mapping
+	max         int
+	target, eps float64 // shares; eps 0: no -shorteps
+	run         tracejoin.CapRun
+	t           tracejoin.CapTally
+	fail        [3][]float64 // per block, by mapping
 }
 
-func (c *sweepCand) name() string { return fmt.Sprintf("target %g%% max %d", 100*c.target, c.max) }
+func (c *sweepCand) name() string {
+	return fmt.Sprintf("target %g%% shorteps %s max %d", 100*c.target, epsName(c.eps), c.max)
+}
 
-func (c *sweepCand) short() string { return fmt.Sprintf("%g%%/%d", 100*c.target, c.max) }
+// short is target/shorteps/max.
+func (c *sweepCand) short() string {
+	return fmt.Sprintf("%g%%/%s/%d", 100*c.target, epsName(c.eps), c.max)
+}
+
+func epsName(e float64) string {
+	if e <= 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%g%%", 100*e)
+}
 
 // targetReplay is #36 part 1.1: the controller with other loss targets (and maxima), each leg
 // with its recorded settings, compared on the blocks every candidate replayed.
-func targetReplay(files, explicit []string, grace time.Duration, minpar int, warm, quiet time.Duration, o burstOpts, targets []float64, maxes []int) error {
+func targetReplay(files, explicit []string, grace time.Duration, minpar int, warm, quiet time.Duration, o burstOpts, targets []float64, maxes []int, tie bool) error {
 	ls, err := joinCtl(files, explicit, grace, minpar, warm, quiet)
 	if err != nil {
 		return err
@@ -30,19 +42,24 @@ func targetReplay(files, explicit []string, grace time.Duration, minpar int, war
 	fmt.Println("Target sweep (issue #36): the controller with other loss targets, every leg and span with its recorded settings;", fixedFeedNote+".")
 	fmt.Println("A looser target sends less parity than recorded: those blocks' outcomes are exact (the trace says which parity arrived). Blocks given more parity than recorded are modeled, and counted.")
 	fmt.Println("Also fixed feedback: a looser target would raise later reports' unrecovered counts, so the burst floor would fire more often than replayed; residual loss of the looser targets is if anything overstated.")
+	if tie {
+		fmt.Println("Each setting sets -shorteps to its target (-tie-shorteps); the control is the leg as recorded.")
+	} else {
+		fmt.Println("Each setting keeps the leg's recorded -shorteps.")
+	}
 	for _, l := range ls {
 		fmt.Printf("\n== %s\n", l.name())
 		lb := prepare(l, o.episodes)
 		if !lb.ok {
 			continue
 		}
-		sweepLeg(lb, o, targets, maxes)
+		sweepLeg(lb, o, targets, maxes, tie)
 	}
 	fmt.Println("\n(unrecovered data: pessimistic mapping unless shown chain-60s/chain-episode/pessimistic; all fixed-feedback estimates)")
 	return nil
 }
 
-func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int) {
+func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bool) {
 	l := lb.legRun
 	if len(maxes) == 0 {
 		maxes = []int{l.cfg.Max}
@@ -55,19 +72,22 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int) {
 			continue
 		}
 		for _, tg := range targets {
-			cfg := l.cfg
-			if mx == l.cfg.Max && tg == l.cfg.Target {
+			cfg, eps := l.cfg, l.cfg.Eps
+			if tie {
+				eps = tg
+			}
+			if mx == l.cfg.Max && tg == l.cfg.Target && eps == l.cfg.Eps {
 				ctl = len(cs)
 			} else {
-				cfg = cfg.Variant(tg, mx)
+				cfg = cfg.Variant(tg, eps, mx)
 			}
-			cs = append(cs, &sweepCand{max: mx, target: tg, run: tracejoin.RunCap(l.r, lb.bs, cfg, l.seed, l.check.Sync, o.episodes)})
+			cs = append(cs, &sweepCand{max: mx, target: tg, eps: eps, run: tracejoin.RunCap(l.r, lb.bs, cfg, l.seed, l.check.Sync, o.episodes)})
 		}
 	}
 	if ctl < 0 {
 		cfg := l.cfg
 		ctl = len(cs)
-		cs = append(cs, &sweepCand{max: cfg.Max, target: cfg.Target, run: tracejoin.RunCap(l.r, lb.bs, cfg, l.seed, l.check.Sync, o.episodes)})
+		cs = append(cs, &sweepCand{max: cfg.Max, target: cfg.Target, eps: cfg.Eps, run: tracejoin.RunCap(l.r, lb.bs, cfg, l.seed, l.check.Sync, o.episodes)})
 	}
 	runs := make([]*tracejoin.CapRun, len(cs))
 	for i, c := range cs {
@@ -114,6 +134,7 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int) {
 	fmt.Printf("   replica check: the control (recorded settings) replays %.1f unrecovered on these blocks against %d recorded (pessimistic; exact where parity is as recorded)\n",
 		unrec(ct, tracejoin.Pessimistic), recU)
 	fmt.Printf("   recorded wire load: %s\n", rateLine(rec))
+	mainTable(lb, o, cs, ctl, keep, legWire, from, to)
 
 	// The curve.
 	fmt.Println("   the curve (P: pessimistic):")
@@ -212,5 +233,60 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int) {
 			}
 		}
 		fmt.Println(line)
+	}
+}
+
+// mainTable is #36's main figure: unrecovered data outside the episode minutes (each -episode
+// widened to whole minutes), with the episode minutes on their own.
+func mainTable(lb *legBlocks, o burstOpts, cs []*sweepCand, ctl int, keep []bool, legWire, from, to int64) {
+	var mins []tracejoin.Episode
+	for _, ep := range o.episodes {
+		mins = append(mins, ep.Minutes())
+	}
+	inEp := func(t int64) bool {
+		for _, e := range mins {
+			if t >= e.From && t < e.To {
+				return true
+			}
+		}
+		return false
+	}
+	var dOut, dIn int
+	for j := range lb.bs {
+		if keep[j] {
+			if inEp(lb.bs[j].Close) {
+				dIn += lb.bs[j].K
+			} else {
+				dOut += lb.bs[j].K
+			}
+		}
+	}
+	wire := func(c *sweepCand) int64 { return legWire + c.t.In[2].AddedWire + c.t.Out[2].AddedWire }
+	n := int((to + 1 - from + 999_999) / 1_000_000)
+	fmt.Printf("   main table (pessimistic): outside the episode minutes %d data, in them %d; 1 s windows by block close, outside the episode minutes\n", dOut, dIn)
+	fmt.Println("     setting (target/shorteps/max)  | unrecovered outside episodes (share) | wire vs control | 1 s windows >= 100 lost | episode minutes: unrecovered (share)")
+	for i, c := range cs {
+		out := make([]float64, len(c.fail[2]))
+		var uOut, uIn float64
+		for j, p := range c.fail[2] {
+			out[j] = p
+			if p < 0 {
+				continue
+			}
+			u := p * float64(lb.bs[j].Unrec())
+			if inEp(lb.bs[j].Close) {
+				out[j] = -1
+				uIn += u
+			} else {
+				uOut += u
+			}
+		}
+		w := tracejoin.WindowStats(tracejoin.WindowUnrec(lb.bs, out, from, 1_000_000, n))
+		mark := ""
+		if i == ctl {
+			mark = " (control: as recorded)"
+		}
+		fmt.Printf("     %-30s | %10.0f (%s) | %+14.1f%% | %23d | %8.0f (%s)%s\n", c.short(), uOut, pctF(uOut, float64(dOut)),
+			100*(float64(wire(c))/float64(wire(cs[ctl]))-1), w.Hundred, uIn, pctF(uIn, float64(dIn)), mark)
 	}
 }

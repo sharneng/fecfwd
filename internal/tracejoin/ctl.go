@@ -35,15 +35,15 @@ type CtlConfig struct {
 	Rec *CtlConfig
 }
 
-// Variant is c with the loss target (a share) and max overridden: the target sizes parity from
-// the estimate and sets the burst floor's threshold. A seeded replay of it starts from c's seed
-// estimate.
-func (c CtlConfig) Variant(target float64, mmax int) CtlConfig {
+// Variant is c with the loss target, the -shorteps goal (shares; eps 0: off) and max
+// overridden: the target sizes parity from the estimate and sets the burst floor's threshold.
+// A seeded replay of it starts from c's seed estimate.
+func (c CtlConfig) Variant(target, eps float64, mmax int) CtlConfig {
 	v := c
 	if c.Rec == nil {
 		v.Rec = &c
 	}
-	v.Target, v.Max = target, mmax
+	v.Target, v.Eps, v.Max = target, eps, mmax
 	return v
 }
 
