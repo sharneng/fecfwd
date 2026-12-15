@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -90,6 +91,13 @@ type sender struct {
 	qh        int
 	enq, sent uint64
 	last      pace.Stats // counters already added to sctr
+	// -status: wire packets and bytes pushed since the last send (added to stc there), and the
+	// queue's gauges as of the last send.
+	wPkts, wBytes uint64
+	qmu           sync.Mutex // guards the queue sample below, for the status writer
+	qBytes        int64      // queued bytes
+	qOld          int64      // oldest queued packet's time (valid when qAny)
+	qAny          bool       // something is queued
 }
 
 func newSender(w *writer, p *pool) *sender {
@@ -101,7 +109,40 @@ func newSender(w *writer, p *pool) *sender {
 		s.pc = pace.New(*paceCfg)
 		w.enq, w.clock, w.waited = make([]int64, len(w.msgs)), s.clock, sendWaited
 	}
+	w.beforeFlush = s.publish
 	return s
+}
+
+// publish adds the wire packets and bytes pushed since the last call to the status counters.
+// It runs before any send call (writer.beforeFlush) and before the pacer releases, so the
+// counters never wait on a blocked socket.
+func (s *sender) publish() {
+	if s.wPkts > 0 {
+		stc.wirePkts.Add(s.wPkts)
+		stc.wireBytes.Add(s.wBytes)
+		s.wPkts, s.wBytes = 0, 0
+	}
+}
+
+// gauges publishes the pacer queue's bytes and oldest packet as one sample: both from one look
+// at the queue, stored together under qmu (held for the copy only, never across I/O).
+func (s *sender) gauges() {
+	b, any := int64(s.pc.Bytes()), s.qh < len(s.q)
+	var old int64
+	if any {
+		old = s.q[s.qh].at
+	}
+	s.qmu.Lock()
+	s.qBytes, s.qOld, s.qAny = b, old, any
+	s.qmu.Unlock()
+}
+
+// queue reads the sample gauges published: queued bytes, and whether anything is queued and
+// since when.
+func (s *sender) queue() (bytes, oldest int64, any bool) {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+	return s.qBytes, s.qOld, s.qAny
 }
 
 func (s *sender) clock() int64 { return s.now() }
@@ -111,9 +152,15 @@ func (s *sender) clock() int64 { return s.now() }
 // headers; fectrace pace charges the same from a trace.
 func (s *sender) push(b []byte, to net.Addr) {
 	if s.pc == nil {
+		// Charged once the writer holds it: a flush add makes for a full buffer publishes
+		// that buffer's packets only, not this one still waiting outside it.
 		s.w.add(b, to)
+		s.wPkts++
+		s.wBytes += uint64(pace.Charge(len(b), s.wrapOvh))
 		return
 	}
+	s.wPkts++
+	s.wBytes += uint64(pace.Charge(len(b), s.wrapOvh))
 	now := s.now()
 	s.enq++
 	s.p.mark = s.enq // buffers put from now on may be pointed at by this packet
@@ -123,17 +170,24 @@ func (s *sender) push(b []byte, to net.Addr) {
 
 // send sends what is due, and frees the buffers no queued packet points at.
 func (s *sender) send() {
+	s.publish()
 	if s.pc == nil {
 		s.w.flush()
 		s.p.release()
 		return
 	}
 	k := s.pc.Release(s.now())
-	for i := 0; i < k; i++ {
-		x := &s.q[s.qh]
+	// What stays queued, published before the writer (whose implicit flushes can block) gets
+	// the released packets.
+	s.qh += k
+	s.gauges()
+	if k > 0 {
+		s.count()
+	}
+	for i := s.qh - k; i < s.qh; i++ {
+		x := &s.q[i]
 		s.w.addAt(x.b, x.to, x.at)
 		*x = qpkt{}
-		s.qh++
 	}
 	s.w.flush()
 	s.sent += uint64(k)
@@ -145,9 +199,7 @@ func (s *sender) send() {
 		clear(s.q[n:])
 		s.q, s.qh = s.q[:n], 0
 	}
-	if k > 0 {
-		s.count()
-	}
+	s.gauges() // after compaction: the same queue, at its new indices
 }
 
 func (s *sender) count() {
