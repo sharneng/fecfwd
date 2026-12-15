@@ -18,6 +18,8 @@ type sweepCand struct {
 
 func (c *sweepCand) name() string { return fmt.Sprintf("target %g%% max %d", 100*c.target, c.max) }
 
+func (c *sweepCand) short() string { return fmt.Sprintf("%g%%/%d", 100*c.target, c.max) }
+
 // targetReplay is #36 part 1.1: the controller with other loss targets (and maxima), each leg
 // with its recorded settings, compared on the blocks every candidate replayed.
 func targetReplay(files, explicit []string, grace time.Duration, minpar int, warm, quiet time.Duration, o burstOpts, targets []float64, maxes []int) error {
@@ -54,12 +56,10 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int) {
 		}
 		for _, tg := range targets {
 			cfg := l.cfg
-			cfg.Max = mx
-			if tg != l.cfg.Target {
-				cfg = cfg.WithTarget(tg)
-			}
 			if mx == l.cfg.Max && tg == l.cfg.Target {
 				ctl = len(cs)
+			} else {
+				cfg = cfg.Variant(tg, mx)
 			}
 			cs = append(cs, &sweepCand{max: mx, target: tg, run: tracejoin.RunCap(l.r, lb.bs, cfg, l.seed, l.check.Sync, o.episodes)})
 		}
@@ -74,6 +74,8 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int) {
 		runs[i] = &c.run
 	}
 	keep := tracejoin.Common(len(lb.bs), runs...)
+	// The wire span: from the first kept block's open to the last send of a kept block (its
+	// parity can go after its close).
 	var kb, kd int
 	var legWire, from, to int64
 	for j := range lb.bs {
@@ -87,7 +89,10 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int) {
 		if from == 0 || b.Open < from {
 			from = b.Open
 		}
-		to = max(to, b.Close)
+		to = max(to, b.Close, l.r.Packets[b.Last].TX)
+		for _, p := range b.Pars {
+			to = max(to, l.r.Packets[p].TX)
+		}
 	}
 	recU, _ := tracejoin.RecordedUnrec(lb.bs, keep)
 	fmt.Printf("   compared on %d blocks (%d judged data, %s of wire, closes %s to %s) every candidate replayed; %d recorded unrecovered (%s)\n",
@@ -112,13 +117,15 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int) {
 
 	// The curve.
 	fmt.Println("   the curve (P: pessimistic):")
-	fmt.Println("     setting               parity/data  m at max: time  data |  unrecovered P (share)    chain-60s/episode/P   |  wire          vs recorded | 1 s p99.9  100 ms max | modeled blocks")
+	fmt.Println("     target at max: time from report to report (max after the report, or no report for 2 s), and data in blocks whose target was max")
+	fmt.Println("     modeled: blocks whose outcome depends on shards never sent (given more parity than recorded, short of k without them); fallback: of those, taken as failed for want of a fit (pessimistic)")
+	fmt.Println("     setting               parity/data  target at max: time  data |  unrecovered P (share)    chain-60s/episode/P   |  wire          vs recorded | 1 s p99.9  100 ms max | modeled (fallback)")
 	for i, c := range cs {
 		var par, atMaxData int
 		for j := range lb.bs {
 			if keep[j] {
 				par += c.run.MC[j]
-				if c.run.MC[j] == c.max {
+				if c.run.Tgt[j] == c.max {
 					atMaxData += lb.bs[j].K
 				}
 			}
@@ -134,10 +141,11 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int) {
 		if i == ctl {
 			mark = " (control)"
 		}
-		fmt.Printf("     %-21s %10.3f  %13.1f%% %5.1f%% | %10.1f (%s) %8.1f/%.1f/%.1f | %s %+6.1f%%       | %8s %10s | %d%s\n",
+		fmt.Printf("     %-21s %10.3f  %18.1f%% %5.1f%% | %10.1f (%s) %8.1f/%.1f/%.1f | %s %+6.1f%%       | %8s %10s | %d (%d)%s\n",
 			c.name(), float64(par)/float64(kd), 100*float64(c.run.AtMaxUS)/float64(max(c.run.SpanUS, 1)), 100*float64(atMaxData)/float64(kd),
 			u, pctF(u, float64(kd)), unrec(c, 0), unrec(c, 1), u,
-			mbytes(legWire+added), 100*float64(added)/float64(legWire), mbps(r1.P999), mbps(r100.Max), tracejoin.Modeled(c.fail[2]), mark)
+			mbytes(legWire+added), 100*float64(added)/float64(legWire), mbps(r1.P999), mbps(r100.Max),
+			tracejoin.Modeled(lb.bs, &c.run, keep), c.t.In[2].Fallback+c.t.Out[2].Fallback, mark)
 	}
 
 	// By block size.
@@ -161,8 +169,7 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int) {
 		line := fmt.Sprintf("     k %-6s %9d data", band, d)
 		for i, c := range cs {
 			r := rows[i][j]
-			line += fmt.Sprintf(" | %g%%: %.0f (%s) %.2f", 100*c.target, r.Unrec, pctF(r.Unrec, float64(r.Data)), float64(r.Parity)/float64(r.Data))
-			_ = c
+			line += fmt.Sprintf(" | %s: %.0f (%s) %.2f", c.short(), r.Unrec, pctF(r.Unrec, float64(r.Data)), float64(r.Parity)/float64(r.Data))
 		}
 		fmt.Println(line)
 	}
@@ -201,7 +208,7 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int) {
 						u += c.fail[2][j] * float64(b.Unrec())
 					}
 				}
-				line += fmt.Sprintf(" | %g%%/%d: %.0f (%s)", 100*c.target, c.max, u, pctF(u, float64(d)))
+				line += fmt.Sprintf(" | %s: %.0f (%s)", c.short(), u, pctF(u, float64(d)))
 			}
 		}
 		fmt.Println(line)

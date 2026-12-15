@@ -67,9 +67,22 @@ type RBlock struct {
 	Open, Close     int64 // first data packet sent; block-close record
 	DataIn, DataGot int   // data packets in time for repair; forwarded (in time or late)
 	ParIn           Shards
-	ParLen, ParWire int   // one parity shard: inner bytes, wire bytes
-	Wire            int64 // the block's recorded wire bytes
-	Last            int   // r.Packets index of the block's last packet
+	ParLen, ParWire int     // one parity shard: inner bytes, wire bytes
+	Wire            int64   // the block's recorded wire bytes
+	Last            int     // r.Packets index of the block's last packet
+	Pars            []int32 // r.Packets indices of its parity packets, in send order
+}
+
+// removed calls f with the send time and wire and inner bytes of each recorded parity packet
+// block b would not send with mc parity (it keeps the first mc ordinals); send failures put
+// nothing on the wire and are left out.
+func (b *RBlock) removed(r *Result, mc int, f func(tx int64, wire, inner int)) {
+	for _, j := range b.Pars {
+		p := &r.Packets[j]
+		if int(p.Idx)-b.K >= mc && p.Outcome != SendFailed {
+			f(p.TX, int(p.Wire), int(p.Len))
+		}
+	}
 }
 
 // Shards is a set of parity ordinals (0 … 255): which of a block's parity shards arrived in time.
@@ -134,6 +147,7 @@ func Blocks(r *Result) ([]RBlock, float64) {
 			b.Wire += int64(p.Wire)
 		}
 		if p.Parity {
+			b.Pars = append(b.Pars, int32(i))
 			b.ParLen = int(p.Len)
 			b.ParWire = int(p.Wire)
 			if p.Outcome == Delivered && int(p.Idx) >= b.K {
@@ -473,8 +487,15 @@ func (t *Tally) add(b *RBlock, mc int, m *LossModel, mp Mapping) {
 	t.Data += b.K
 	t.Failed += p
 	t.Unrec += p * float64(b.Unrec())
-	t.AddedBytes += int64((mc - b.M) * b.ParLen)
-	t.AddedWire += int64((mc - b.M) * b.ParWire)
+	if mc > b.M {
+		t.AddedBytes += int64((mc - b.M) * b.ParLen)
+		t.AddedWire += int64((mc - b.M) * b.ParWire)
+	} else if mc < b.M {
+		b.removed(m.r, mc, func(_ int64, wire, inner int) {
+			t.AddedBytes -= int64(inner)
+			t.AddedWire -= int64(wire)
+		})
+	}
 	if fb {
 		t.Fallback++
 	}
@@ -562,8 +583,10 @@ type CapRun struct {
 	MC              []int // NotReplayed, Regrouped, or the block's parity count
 	RoseIn, RoseOut int   // Rise rule firings in and outside the episodes
 	Reports, AtMax  int   // reports from the sync point, and those after which m was max
-	// From the sync point to the last report: µs in all, and µs with m at max.
+	// From the sync point to the last report: µs in all, and µs with the target at max (m at
+	// max after a report, or no report for ReportsLost).
 	SpanUS, AtMaxUS int64
+	Tgt             []int // per block the controller replayed: its target (CtlRun.TargetAt)
 }
 
 const (
@@ -584,7 +607,8 @@ func inEpisodes(eps []Episode, t int64) bool {
 // sync the parity it would have got.
 func RunCap(r *Result, bs []RBlock, cfg CtlConfig, seed int, sync int64, eps []Episode) CapRun {
 	run := RunCtl(r, cfg, seed)
-	res := CapRun{Cfg: cfg, MC: make([]int, len(bs))}
+	res := CapRun{Cfg: cfg, MC: make([]int, len(bs)), Tgt: make([]int, len(bs))}
+	lost := fm.ReportsLost.Microseconds()
 	for i, s := range run.Samples {
 		if s.At < sync {
 			continue
@@ -594,6 +618,8 @@ func RunCap(r *Result, bs []RBlock, cfg CtlConfig, seed int, sync int64, eps []E
 			res.SpanUS += d
 			if s.New == cfg.Max {
 				res.AtMaxUS += d
+			} else if d > lost {
+				res.AtMaxUS += d - lost
 			}
 		}
 		res.Reports++
@@ -610,10 +636,11 @@ func RunCap(r *Result, bs []RBlock, cfg CtlConfig, seed int, sync int64, eps []E
 	}
 	for i := range bs {
 		b := &bs[i]
-		res.MC[i] = NotReplayed
+		res.MC[i], res.Tgt[i] = NotReplayed, -1
 		if b.Open < sync {
 			continue
 		}
+		res.Tgt[i] = run.TargetAt(b.Open, b.Close)
 		mc, _, noPar, ok := run.Block(b.K, b.Open, b.Close)
 		switch {
 		case !ok:
@@ -664,8 +691,18 @@ func TallyCap(bs []RBlock, run *CapRun, keep []bool, eps []Episode, m *LossModel
 		for _, mp := range Mappings {
 			t[mp].add(b, mc, m, mp)
 		}
-		if j := (b.Close - wireFrom) / binUS; mc != b.M && j >= 0 && j < int64(nbins) {
-			res.Wire[j] += int64((mc - b.M) * b.ParWire)
+		bin := func(t int64, d int) {
+			if j := (t - wireFrom) / binUS; j >= 0 && j < int64(nbins) {
+				res.Wire[j] += int64(d)
+			}
+		}
+		switch {
+		case mc > b.M:
+			// Added shards are put at the block's close: the earliest the encoder could send them.
+			bin(b.Close, (mc-b.M)*b.ParWire)
+		case mc < b.M:
+			// Removed ones come off where the recorded ones were sent.
+			b.removed(m.r, mc, func(tx int64, wire, _ int) { bin(tx, -wire) })
 		}
 	}
 	return res

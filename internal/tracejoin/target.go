@@ -21,12 +21,14 @@ func Fails(bs []RBlock, run *CapRun, keep []bool, m *LossModel, mp Mapping) []fl
 	return out
 }
 
-// Modeled counts the kept blocks whose outcome is a probability, not a recorded fact: given
-// more parity than recorded, still short of k without the added shards.
-func Modeled(fail []float64) int {
+// Modeled counts the kept blocks whose outcome depends on parity shards that were never sent:
+// given more parity than recorded, and short of k without the added shards. (Under a mapping
+// without a fit, such a block is taken as failed: its probability is 1, still modeled.)
+func Modeled(bs []RBlock, run *CapRun, keep []bool) int {
 	n := 0
-	for _, p := range fail {
-		if p > 0 && p < 1 {
+	for i := range bs {
+		b := &bs[i]
+		if keep[i] && run.MC[i] > b.M && b.DataGot < b.K && b.Got(b.M) < b.K {
 			n++
 		}
 	}
