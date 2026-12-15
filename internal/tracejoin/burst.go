@@ -66,19 +66,33 @@ type RBlock struct {
 	K, M, Bound     int   // data packets, parity, -shorteps bound (recorded)
 	Open, Close     int64 // first data packet sent; block-close record
 	DataIn, DataGot int   // data packets in time for repair; forwarded (in time or late)
-	ParIn           uint64
-	ParLen, ParWire int // one parity shard: inner bytes, wire bytes
-	Last            int // r.Packets index of the block's last packet
+	ParIn           Shards
+	ParLen, ParWire int   // one parity shard: inner bytes, wire bytes
+	Wire            int64 // the block's recorded wire bytes
+	Last            int   // r.Packets index of the block's last packet
+}
+
+// Shards is a set of parity ordinals (0 … 255): which of a block's parity shards arrived in time.
+type Shards [4]uint64
+
+func (s *Shards) Set(j int) { s[j>>6] |= 1 << (j & 63) }
+
+// Count is how many of the ordinals below m are in s.
+func (s *Shards) Count(m int) int {
+	n := 0
+	for w := 0; w < 4 && m > 0; w++ {
+		mask := uint64(math.MaxUint64)
+		if m < 64 {
+			mask = 1<<m - 1
+		}
+		n += bits.OnesCount64(s[w] & mask)
+		m -= 64
+	}
+	return n
 }
 
 // Got is the shards in time for repair if the block kept its data and first m parity shards.
-func (b *RBlock) Got(m int) int {
-	mask := uint64(math.MaxUint64)
-	if m < 64 {
-		mask = 1<<m - 1
-	}
-	return b.DataIn + bits.OnesCount64(b.ParIn&mask)
-}
+func (b *RBlock) Got(m int) int { return b.DataIn + b.ParIn.Count(m) }
 
 // Unrec is the block's data packets not forwarded: unrecovered if repair fails.
 func (b *RBlock) Unrec() int { return b.K - b.DataGot }
@@ -116,11 +130,14 @@ func Blocks(r *Result) ([]RBlock, float64) {
 		}
 		b := &bs[j]
 		b.Last = i
+		if p.Outcome != SendFailed {
+			b.Wire += int64(p.Wire)
+		}
 		if p.Parity {
 			b.ParLen = int(p.Len)
 			b.ParWire = int(p.Wire)
-			if p.Outcome == Delivered && int(p.Idx) >= b.K && int(p.Idx)-b.K < 64 {
-				b.ParIn |= 1 << (int(p.Idx) - b.K)
+			if p.Outcome == Delivered && int(p.Idx) >= b.K {
+				b.ParIn.Set(int(p.Idx) - b.K)
 			}
 			continue
 		}
@@ -389,14 +406,17 @@ func EpisodeTiming(bs []RBlock, run *CtlRun, bins *Bins, ep Episode, lead int64,
 	}
 	_, tm.OnsetPkts = bins.Loss(tm.Onset, tm.Onset+1_000_000)
 	for _, s := range run.Samples {
-		if s.At >= tm.Onset && s.Sample && s.P > s.EstBefore && tm.FirstSample == 0 && s.At < ep.To {
-			tm.FirstSample, tm.FirstSampleDe, tm.FirstSampleP = s.At, s.De, s.P
-		}
-		if s.At >= tm.Onset && s.Sample && s.De >= minShards && s.P > s.EstBefore {
-			tm.Eligible, tm.EligibleDe, tm.EligibleP, tm.EstThen = s.At, s.De, s.P, s.EstBefore
+		if s.At >= ep.To {
 			break
 		}
-		if s.At >= ep.To {
+		if s.At < tm.Onset || !s.Sample || s.P <= s.EstBefore {
+			continue
+		}
+		if tm.FirstSample == 0 {
+			tm.FirstSample, tm.FirstSampleDe, tm.FirstSampleP = s.At, s.De, s.P
+		}
+		if s.De >= minShards {
+			tm.Eligible, tm.EligibleDe, tm.EligibleP, tm.EstThen = s.At, s.De, s.P, s.EstBefore
 			break
 		}
 	}
@@ -535,33 +555,34 @@ func Forced(bs []RBlock, eps []Episode, cands []int, bins *Bins, bk int, m *Loss
 	return out
 }
 
-// CapResult is replay 2b for one candidate controller over one leg: blocks opened from the sync
-// point, in and outside the episodes, per mapping; blocks whose zero-target decision changed
-// (they'd be grouped differently) are excluded and counted.
-type CapResult struct {
-	Cfg                  CtlConfig
-	In, Out              [3]Tally
-	ExclBlocks, ExclData int
-	RoseIn, RoseOut      int // Rise rule firings in and outside the episodes
-	Reports, AtMax       int // reports from the sync point, and those after which m was max
-	// Wire byte change per 10 ms bin from WireFrom (each block's change at its close).
-	WireFrom int64
-	Wire     []int64
+// CapRun is one candidate controller replayed over a leg for replay 2b: the parity it gives
+// each block (MC, by index into the blocks), and how its m behaved from the sync point.
+type CapRun struct {
+	Cfg             CtlConfig
+	MC              []int // NotReplayed, Regrouped, or the block's parity count
+	RoseIn, RoseOut int   // Rise rule firings in and outside the episodes
+	Reports, AtMax  int   // reports from the sync point, and those after which m was max
 }
 
-// Cap replays the controller with cfg over r's reports and gives every block opened from sync
-// the parity it would have got.
-func Cap(r *Result, bs []RBlock, cfg CtlConfig, seed int, sync int64, eps []Episode, m *LossModel, wireFrom int64, nbins int) CapResult {
-	run := RunCtl(r, cfg, seed)
-	res := CapResult{Cfg: cfg, WireFrom: wireFrom, Wire: make([]int64, nbins)}
-	inEp := func(t int64) bool {
-		for _, e := range eps {
-			if e.has(t) {
-				return true
-			}
+const (
+	NotReplayed = -1 // opened before the sync point, or no controller state for it
+	Regrouped   = -2 // the zero-target decision changed: the block would have been formed differently
+)
+
+func inEpisodes(eps []Episode, t int64) bool {
+	for _, e := range eps {
+		if e.has(t) {
+			return true
 		}
-		return false
 	}
+	return false
+}
+
+// RunCap replays the controller with cfg over r's reports and gives every block opened from
+// sync the parity it would have got.
+func RunCap(r *Result, bs []RBlock, cfg CtlConfig, seed int, sync int64, eps []Episode) CapRun {
+	run := RunCtl(r, cfg, seed)
+	res := CapRun{Cfg: cfg, MC: make([]int, len(bs))}
 	for _, s := range run.Samples {
 		if s.At < sync {
 			continue
@@ -571,7 +592,7 @@ func Cap(r *Result, bs []RBlock, cfg CtlConfig, seed int, sync int64, eps []Epis
 			res.AtMax++
 		}
 		if s.Rose {
-			if inEp(s.At) {
+			if inEpisodes(eps, s.At) {
 				res.RoseIn++
 			} else {
 				res.RoseOut++
@@ -580,20 +601,55 @@ func Cap(r *Result, bs []RBlock, cfg CtlConfig, seed int, sync int64, eps []Epis
 	}
 	for i := range bs {
 		b := &bs[i]
+		res.MC[i] = NotReplayed
 		if b.Open < sync {
 			continue
 		}
 		mc, _, noPar, ok := run.Block(b.K, b.Open, b.Close)
-		if !ok {
+		switch {
+		case !ok:
+		case noPar != (b.M == 0):
+			res.MC[i] = Regrouped
+		default:
+			res.MC[i] = mc
+		}
+	}
+	return res
+}
+
+// Common says which blocks every run replayed without regrouping: the blocks candidates and
+// control are compared on.
+func Common(n int, runs ...*CapRun) []bool {
+	keep := make([]bool, n)
+	for i := range keep {
+		keep[i] = true
+		for _, r := range runs {
+			if r.MC[i] < 0 {
+				keep[i] = false
+				break
+			}
+		}
+	}
+	return keep
+}
+
+// CapTally is a run's outcome over the kept blocks, in the episodes and outside, per mapping,
+// with its wire byte change per 10 ms bin from wireFrom (each block's change at its close).
+// Blocks not kept keep their recorded traffic.
+type CapTally struct {
+	In, Out [3]Tally
+	Wire    []int64
+}
+
+func TallyCap(bs []RBlock, run *CapRun, keep []bool, eps []Episode, m *LossModel, wireFrom int64, nbins int) CapTally {
+	res := CapTally{Wire: make([]int64, nbins)}
+	for i := range bs {
+		if !keep[i] {
 			continue
 		}
-		if noPar != (b.M == 0) {
-			res.ExclBlocks++
-			res.ExclData += b.K
-			continue
-		}
+		b, mc := &bs[i], run.MC[i]
 		t := &res.Out
-		if inEp(b.Close) {
+		if inEpisodes(eps, b.Close) {
 			t = &res.In
 		}
 		for _, mp := range Mappings {
@@ -604,6 +660,15 @@ func Cap(r *Result, bs []RBlock, cfg CtlConfig, seed int, sync int64, eps []Epis
 		}
 	}
 	return res
+}
+
+// ValidParity checks a parity count for blocks of bk under an adaptive setting min:max as a
+// candidate: at least 1 and min, and k+m at most 255 shards.
+func ValidParity(bk, min, m int) error {
+	if m < 1 || m < min || bk+m > 255 {
+		return fmt.Errorf("parity %d: want %d ≤ m ≤ %d (blocks of %d, at most 255 shards)", m, max(1, min), 255-bk, bk)
+	}
+	return nil
 }
 
 // WireBins is a leg's recorded wire bytes per 10 ms from From, over its TX packets.
@@ -654,6 +719,23 @@ func Rates(bins []int64, win int, limits ...float64) RateStats {
 	rs.Max = r[len(r)-1]
 	rs.P999 = r[min(len(r)-1, int(math.Ceil(0.999*float64(len(r))))-1)]
 	return rs
+}
+
+// NewlyAbove counts windows of win 10 ms bins in which cand is above limit and rec is not.
+func NewlyAbove(rec, cand []int64, win int, limit float64) int {
+	n := 0
+	for i := 0; i+win <= len(rec) && i+win <= len(cand); i += win {
+		var a, b int64
+		for j := i; j < i+win; j++ {
+			a += rec[j]
+			b += cand[j]
+		}
+		scale := 8 / (float64(win) * binUS / 1e6)
+		if float64(b)*scale > limit && float64(a)*scale <= limit {
+			n++
+		}
+	}
+	return n
 }
 
 // BinsFor returns the 10 ms bin start and count covering [from, to).

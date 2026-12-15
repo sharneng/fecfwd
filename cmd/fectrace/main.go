@@ -84,7 +84,7 @@ func main() {
 	onsetPkts := fs.Int("onset-pkts", 10, "rise: an onset's 1 s has at least this many judged packets")
 	onsetLead := fs.Duration("onset-lead", 30*time.Second, "rise: search for the onset from this long before an episode")
 	minShards := fs.Int("min-shards", 100, "rise, cap: an eligible loss sample covers at least this many expected shards (and the -rise rule's samples)")
-	caps := fs.String("caps", "20,25,30,40", "cap: controller maxima to replay, comma-separated (the recorded one is the control)")
+	caps := fs.String("caps", "20,25,30,40", "cap: controller maxima to replay, comma-separated (the recorded one, the control, is always replayed; each leg skips any below its min or with bk+m above 255)")
 	forced := fs.String("forced", "20,25,30,40", "cap: parity counts to force on full blocks in the episodes' minutes")
 	riseAbove := fs.Float64("rise", 0, "cap: also replay each max with a faster rise: a sample of at least -min-shards shards this many points above the estimate sets it (0: off)")
 	fs.Parse(args)
@@ -145,7 +145,7 @@ func main() {
 			var out []int
 			for _, f := range strings.Split(v, ",") {
 				n, e := strconv.Atoi(strings.TrimSpace(f))
-				if e != nil || n < 1 || n > 200 {
+				if e != nil || n < 1 || n > 254 { // each leg checks its own bk+m ≤ 255
 					fmt.Fprintf(os.Stderr, "fectrace: -%s %q\n", name, v)
 					os.Exit(2)
 				}

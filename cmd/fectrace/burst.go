@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
@@ -80,12 +81,13 @@ func printCheck(l *legRun) {
 	fmt.Printf("   controller replay (-f %s -target %s%% -minpar %d -shorteps %s; %s):\n", l.h.FEC, l.h.Target, l.cfg.MinPar, orDash(l.h.ShortEps), start)
 	ok := "VALIDATED"
 	if !c.Validated(validShare) {
-		ok = fmt.Sprintf("NOT VALIDATED (below %.1f%%)", 100*validShare)
+		ok = fmt.Sprintf("NOT VALIDATED (reports, recorded m changes, block-close m or applicable bounds below %.1f%%)", 100*validShare)
 	}
 	fmt.Printf("     %s\n", ok)
 	fmt.Printf("     m after each report: %d of %d match (%s); KAdapt changes made at the same report: %d of %d (%s)\n",
 		c.ReportsMatch, c.Reports, pc(c.ReportsMatch, c.Reports), c.ChangesMatch, c.Changes, pc(c.ChangesMatch, c.Changes))
-	fmt.Printf("     block closes: m %d of %d (%s), -shorteps bound %d (%s)", c.CloseM, c.Closes, pc(c.CloseM, c.Closes), c.CloseBound, pc(c.CloseBound, c.Closes))
+	fmt.Printf("     block closes: m %d of %d (%s), -shorteps bound %d (%s); where a bound applies (either side above 0): %d of %d (%s)",
+		c.CloseM, c.Closes, pc(c.CloseM, c.Closes), c.CloseBound, pc(c.CloseBound, c.Closes), c.BoundMatch, c.BoundN, pc(c.BoundMatch, c.BoundN))
 	if c.FirstMismatch != 0 {
 		fmt.Printf("; mismatches from %s to %s", clock(c.FirstMismatch), clock(c.LastMismatch))
 	}
@@ -299,23 +301,6 @@ func capReplay(files, explicit []string, grace time.Duration, minpar int, warm, 
 	for i, l := range ls {
 		rec[i] = tracejoin.WireBins(l.r, wf, nb)
 	}
-	sum := func(a, b []int64) []int64 {
-		out := make([]int64, len(a))
-		for i := range a {
-			out[i] = a[i] + b[i]
-		}
-		return out
-	}
-	combined := func(skip int, mine []int64) []int64 {
-		out := append([]int64(nil), mine...)
-		for j := range ls {
-			if j != skip {
-				out = sum(out, rec[j])
-			}
-		}
-		return out
-	}
-	recAll := combined(-1, make([]int64, nb))
 	for i, lb := range lbs {
 		l := lb.legRun
 		fmt.Printf("\n== %s\n", l.name())
@@ -323,138 +308,250 @@ func capReplay(files, explicit []string, grace time.Duration, minpar int, warm, 
 			fmt.Println("   skipped: not validated")
 			continue
 		}
-		// 2a
 		bk := l.cfg.BK
-		fmt.Printf("   2a forced parity on full blocks (k %d) closed in the episodes' minutes, by local loss (±0.5 s); failed blocks, recorded and per candidate m under each mapping, with the iid expectation:\n", bk)
-		bu := tracejoin.Forced(lb.bs, o.episodes, o.forced, lb.bins, bk, lb.lm)
-		hdr := "     loss    blocks  recorded"
-		for _, m := range o.forced {
-			hdr += fmt.Sprintf(" | m %-2d chain60 episode pessim   iid", m)
-		}
-		fmt.Println(hdr)
-		var tot struct {
-			rec tracejoin.Tally
-			c   [][3]tracejoin.Tally
-			iid []float64
-		}
-		tot.c, tot.iid = make([][3]tracejoin.Tally, len(o.forced)), make([]float64, len(o.forced))
-		for j, b := range bu {
-			if b.Rec.Blocks == 0 {
-				continue
-			}
-			line := fmt.Sprintf("     %2d-%3d%% %6d %9.0f", 5*j, 5*j+5, b.Rec.Blocks, b.Rec.Failed)
-			tot.rec.Blocks += b.Rec.Blocks
-			tot.rec.Failed += b.Rec.Failed
-			tot.rec.Unrec += b.Rec.Unrec
-			for c := range o.forced {
-				line += fmt.Sprintf(" |      %7.1f %7.1f %6.1f %5.1f", b.Cand[c][0].Failed, b.Cand[c][1].Failed, b.Cand[c][2].Failed, b.IID[c])
-				for mp := range b.Cand[c] {
-					tot.c[c][mp].Failed += b.Cand[c][mp].Failed
-					tot.c[c][mp].Unrec += b.Cand[c][mp].Unrec
-					tot.c[c][mp].Fallback += b.Cand[c][mp].Fallback
+		valid := func(ms []int, min int) []int {
+			var out []int
+			for _, m := range ms {
+				if err := tracejoin.ValidParity(bk, min, m); err != nil {
+					fmt.Printf("   skipped %v\n", err)
+					continue
 				}
-				tot.iid[c] += b.IID[c]
+				out = append(out, m)
 			}
-			fmt.Println(line)
+			return out
 		}
-		line := fmt.Sprintf("     all     %6d %9.0f", tot.rec.Blocks, tot.rec.Failed)
-		for c := range o.forced {
-			line += fmt.Sprintf(" |      %7.1f %7.1f %6.1f %5.1f", tot.c[c][0].Failed, tot.c[c][1].Failed, tot.c[c][2].Failed, tot.iid[c])
-		}
-		fmt.Println(line)
-		fmt.Printf("     unrecovered data: recorded %.0f;", tot.rec.Unrec)
-		for c, m := range o.forced {
-			fmt.Printf(" m %d: %.1f/%.1f/%.1f (fallback %d)", m, tot.c[c][0].Unrec, tot.c[c][1].Unrec, tot.c[c][2].Unrec, tot.c[c][2].Fallback)
-		}
-		fmt.Println()
+		forced := valid(o.forced, 0)
+		forcedReplay(lb, o.episodes, forced)
 
-		// 2b
-		sync := l.check.Sync
-		var legWire int64
-		for j := range rec[i] {
-			if t := wf + int64(j)*10_000; t >= lb.from && t <= lb.to {
-				legWire += rec[i][j]
-			}
+		caps := valid(o.caps, l.cfg.Min)
+		hasCtl := false
+		for _, mx := range caps {
+			hasCtl = hasCtl || mx == l.cfg.Max
 		}
-		fmt.Printf("   2b controller with other maxima, blocks opened from %s (%d judged data, %.0f unrecovered recorded); in the episodes / outside; unrecovered data per mapping:\n", clock(sync), lb.data, lb.unrec)
-		type cand struct {
-			name string
-			res  tracejoin.CapResult
+		if !hasCtl {
+			caps = append([]int{l.cfg.Max}, caps...)
 		}
-		var cands []cand
-		rises := []float64{0}
-		if o.rise > 0 {
-			rises = append(rises, o.rise)
-		}
-		for _, mx := range o.caps {
-			for _, rr := range rises {
-				cfg := l.cfg
-				cfg.Max = mx
-				name := fmt.Sprintf("max %d", mx)
-				if rr > 0 {
-					cfg.Rise = tracejoin.Rise{MinShards: o.minShards, Above: rr}
-					name += " rise " + cfg.Rise.String()
-				}
-				cands = append(cands, cand{name, tracejoin.Cap(l.r, lb.bs, cfg, l.seed, sync, o.episodes, lb.lm, wf, nb)})
-			}
-		}
-		var ctl *tracejoin.CapResult
-		for c := range cands {
-			if cands[c].res.Cfg.Max == l.cfg.Max && cands[c].res.Cfg.Rise.Above == 0 {
-				ctl = &cands[c].res
-			}
-		}
-		recRates := []tracejoin.RateStats{tracejoin.Rates(rec[i], 1, gateLeg), tracejoin.Rates(rec[i], 10, gateLeg), tracejoin.Rates(rec[i], 100, gateLeg)}
-		recAllR := tracejoin.Rates(recAll, 100, gateAll)
-		recAll100 := tracejoin.Rates(recAll, 10, gateAll)
-		fmt.Printf("     recorded wire load: 10 ms max %s p99.9 %s, %d above 500M; 100 ms max %s p99.9 %s, %d above 500M; 1 s max %s p99.9 %s; both legs above 300M: %d of 100 ms, %d s\n",
-			mbps(recRates[0].Max), mbps(recRates[0].P999), recRates[0].Above[0], mbps(recRates[1].Max), mbps(recRates[1].P999), recRates[1].Above[0], mbps(recRates[2].Max), mbps(recRates[2].P999), recAll100.Above[0], recAllR.Above[0])
-		for _, c := range cands {
-			r := c.res
-			unrec := func(mp tracejoin.Mapping) float64 { return r.In[mp].Unrec + r.Out[mp].Unrec }
-			wire := r.In[0].AddedWire + r.Out[0].AddedWire
-			fmt.Printf("     %-22s in %7.1f/%7.1f/%7.1f  out %7.1f/%7.1f/%7.1f  total %s (pessimistic); wire %+.2f%% of the leg's; excluded %d blocks (%d data); at max after %.2f%% of reports",
-				c.name, r.In[0].Unrec, r.In[1].Unrec, r.In[2].Unrec, r.Out[0].Unrec, r.Out[1].Unrec, r.Out[2].Unrec,
-				pctF(unrec(tracejoin.Pessimistic), float64(r.In[2].Data+r.Out[2].Data)), 100*float64(wire)/float64(max(legWire, 1)), r.ExclBlocks, r.ExclData, 100*float64(r.AtMax)/float64(max(r.Reports, 1)))
-			if r.Cfg.Rise.Above > 0 {
-				fmt.Printf("; rise fired %d in, %d outside the episodes", r.RoseIn, r.RoseOut)
-			}
-			fmt.Println()
-			if ctl == nil || r.Cfg.Max == l.cfg.Max && r.Cfg.Rise.Above == 0 {
-				continue
-			}
-			mine := sum(rec[i], r.Wire)
-			rs := []tracejoin.RateStats{tracejoin.Rates(mine, 10, gateLeg), tracejoin.Rates(mine, 100, gateP999)}
-			all := tracejoin.Rates(combined(i, mine), 100, gateAll)
-			r10 := tracejoin.Rates(mine, 1, gateLeg)
-			fmt.Printf("       wire load: 10 ms max %s p99.9 %s, %d above 500M; 100 ms max %s p99.9 %s; 1 s max %s p99.9 %s\n",
-				mbps(r10.Max), mbps(r10.P999), r10.Above[0], mbps(rs[0].Max), mbps(rs[0].P999), mbps(rs[1].Max), mbps(rs[1].P999))
-			cu := func(mp tracejoin.Mapping) float64 { return ctl.In[mp].Unrec + ctl.Out[mp].Unrec }
-			data := float64(ctl.In[2].Data + ctl.Out[2].Data)
-			gain := material(cu(tracejoin.Pessimistic), unrec(tracejoin.Pessimistic), data)
-			gainOpt := material(cu(tracejoin.ChainEpisode), unrec(tracejoin.ChainEpisode), data)
-			bytesOK := float64(wire) <= gateBytes*float64(legWire)
-			p999OK := rs[1].P999 <= gateP999
-			legOK := rs[0].Above[0] <= recRates[1].Above[0]
-			allOK := float64(all.Above[0]) <= gateAllX*float64(recAllR.Above[0])
-			v := "FAIL"
-			switch {
-			case gain && bytesOK && p999OK && legOK && allOK:
-				v = "PASS"
-			case !gain && gainOpt && bytesOK && p999OK && legOK && allOK:
-				v = "INCONCLUSIVE"
-			}
-			fmt.Printf("       gates vs max %d: gain %.1f (%.1f%%, %.3f points) %s; added wire %s; 1 s p99.9 %s %s; 100 ms above 500M %d (recorded %d) %s; both legs 1 s above 300M %d s (recorded %d) %s: %s\n",
-				l.cfg.Max, cu(2)-unrec(2), 100*(cu(2)-unrec(2))/max(cu(2), 1), 100*(cu(2)-unrec(2))/max(data, 1), okStr(gain),
-				okStr(bytesOK), mbps(rs[1].P999), okStr(p999OK), rs[0].Above[0], recRates[1].Above[0], okStr(legOK), all.Above[0], recAllR.Above[0], okStr(allOK), v)
-		}
-		if ctl != nil {
-			fmt.Printf("     (control: max %d replayed, %.0f unrecovered against %.0f recorded over the same blocks)\n", l.cfg.Max, ctl.In[0].Unrec+ctl.Out[0].Unrec, lb.unrec)
-		}
+		capsReplay(lb, i, o, caps, rec, wf, nb)
 	}
-	fmt.Println("\n(unrecovered data shown chain-60s/chain-episode/pessimistic; gates use the pessimistic mapping, against the replayed control; a gain only under chain-episode is INCONCLUSIVE)")
+	fmt.Println("\n(unrecovered data shown chain-60s/chain-episode/pessimistic; gates use the pessimistic mapping, against the replayed recorded max (the control) on the same blocks; a gain only under chain-episode is INCONCLUSIVE)")
 	return nil
 }
+
+// forcedReplay prints replay 2a for one leg.
+func forcedReplay(lb *legBlocks, eps []tracejoin.Episode, forced []int) {
+	bk := lb.cfg.BK
+	fmt.Printf("   2a forced parity on full blocks (k %d) closed in the episodes' minutes, by local loss (±0.5 s); failed blocks, recorded and per candidate m under each mapping, with the iid expectation:\n", bk)
+	bu := tracejoin.Forced(lb.bs, eps, forced, lb.bins, bk, lb.lm)
+	hdr := "     loss    blocks  recorded"
+	for _, m := range forced {
+		hdr += fmt.Sprintf(" | m %-3d chain60 episode pessim   iid", m)
+	}
+	fmt.Println(hdr)
+	var tot tracejoin.Bucket
+	tot.Cand, tot.IID = make([][3]tracejoin.Tally, len(forced)), make([]float64, len(forced))
+	addT := func(a *tracejoin.Tally, b tracejoin.Tally) {
+		a.Blocks += b.Blocks
+		a.Data += b.Data
+		a.Failed += b.Failed
+		a.Unrec += b.Unrec
+		a.AddedBytes += b.AddedBytes
+		a.AddedWire += b.AddedWire
+		a.Fallback += b.Fallback
+	}
+	band := func(j int) string {
+		if j < 0 {
+			return "all    "
+		}
+		return fmt.Sprintf("%2d-%3d%%", 5*j, 5*j+5)
+	}
+	var used []int
+	for j, b := range bu {
+		if b.Rec.Blocks == 0 {
+			continue
+		}
+		used = append(used, j)
+		addT(&tot.Rec, b.Rec)
+		for c := range forced {
+			for mp := range b.Cand[c] {
+				addT(&tot.Cand[c][mp], b.Cand[c][mp])
+			}
+			tot.IID[c] += b.IID[c]
+		}
+	}
+	rows := append(used, -1)
+	get := func(j int) tracejoin.Bucket {
+		if j < 0 {
+			return tot
+		}
+		return bu[j]
+	}
+	for _, j := range rows {
+		b := get(j)
+		line := fmt.Sprintf("     %s %6d %9.0f", band(j), b.Rec.Blocks, b.Rec.Failed)
+		for c := range forced {
+			line += fmt.Sprintf(" |       %7.1f %7.1f %6.1f %5.1f", b.Cand[c][0].Failed, b.Cand[c][1].Failed, b.Cand[c][2].Failed, b.IID[c])
+		}
+		fmt.Println(line)
+	}
+	fmt.Println("     unrecovered data, recorded and per candidate m (chain60/episode/pessimistic), with the parity bytes added (inner):")
+	for _, j := range rows {
+		b := get(j)
+		line := fmt.Sprintf("     %s %6d data %6.0f", band(j), b.Rec.Data, b.Rec.Unrec)
+		for c, m := range forced {
+			t := b.Cand[c]
+			line += fmt.Sprintf(" | m %d %.1f/%.1f/%.1f %+.1fMB", m, t[0].Unrec, t[1].Unrec, t[2].Unrec, float64(t[2].AddedBytes)/1e6)
+		}
+		fmt.Println(line)
+	}
+	fb := 0
+	for c := range forced {
+		fb += tot.Cand[c][2].Fallback
+	}
+	fmt.Printf("     fallback (added shards taken as lost, no fit): %d block-candidates\n", fb)
+}
+
+func rateLine(bins []int64) string {
+	var s []string
+	for _, w := range []struct {
+		n    int
+		name string
+	}{{1, "10 ms"}, {10, "100 ms"}, {100, "1 s"}} {
+		r := tracejoin.Rates(bins, w.n)
+		s = append(s, fmt.Sprintf("%s max %s p99.9 %s", w.name, mbps(r.Max), mbps(r.P999)))
+	}
+	return strings.Join(s, "; ")
+}
+
+// capsReplay prints replay 2b for leg i: every candidate and the control are compared on the
+// blocks all of them replayed without regrouping.
+func capsReplay(lb *legBlocks, i int, o burstOpts, caps []int, rec [][]int64, wf int64, nb int) {
+	l := lb.legRun
+	rises := []float64{0}
+	if o.rise > 0 {
+		rises = append(rises, o.rise)
+	}
+	type cand struct {
+		name string
+		run  tracejoin.CapRun
+		t    tracejoin.CapTally
+	}
+	var cs []cand
+	ctl := -1
+	for _, mx := range caps {
+		for _, rr := range rises {
+			cfg := l.cfg
+			cfg.Max = mx
+			name := fmt.Sprintf("max %d", mx)
+			if rr > 0 {
+				cfg.Rise = tracejoin.Rise{MinShards: o.minShards, Above: rr}
+				name += " rise " + cfg.Rise.String()
+			}
+			if mx == l.cfg.Max && rr == 0 {
+				ctl = len(cs)
+			}
+			cs = append(cs, cand{name: name, run: tracejoin.RunCap(l.r, lb.bs, cfg, l.seed, l.check.Sync, o.episodes)})
+		}
+	}
+	runs := make([]*tracejoin.CapRun, len(cs))
+	for c := range cs {
+		runs[c] = &cs[c].run
+	}
+	keep := tracejoin.Common(len(lb.bs), runs...)
+	var kb, kd, xb, xd, regrouped int
+	var legWire int64
+	for j := range lb.bs {
+		b := &lb.bs[j]
+		if keep[j] {
+			kb++
+			kd += b.K
+			legWire += b.Wire
+			continue
+		}
+		xb++
+		xd += b.K
+		for _, r := range runs {
+			if r.MC[j] == tracejoin.Regrouped {
+				regrouped++
+				break
+			}
+		}
+	}
+	for c := range cs {
+		cs[c].t = tracejoin.TallyCap(lb.bs, &cs[c].run, keep, o.episodes, lb.lm, wf, nb)
+	}
+	ct := cs[ctl].t
+	unrec := func(t tracejoin.CapTally, mp tracejoin.Mapping) float64 { return t.In[mp].Unrec + t.Out[mp].Unrec }
+	fmt.Printf("   2b controller with other maxima from %s, compared on the %d blocks (%d judged data, %.0f unrecovered recorded, %s of wire) every candidate replayed; excluded %d blocks (%d data), %d of them regrouped by some candidate\n",
+		clock(l.check.Sync), kb, kd, unrec(ct, tracejoin.Pessimistic), mbytes(legWire), xb, xd, regrouped)
+	all := func(mine []int64) []int64 {
+		out := append([]int64(nil), mine...)
+		for j := range rec {
+			if j != i {
+				for k := range out {
+					out[k] += rec[j][k]
+				}
+			}
+		}
+		return out
+	}
+	recAll := all(rec[i])
+	recNew500 := tracejoin.Rates(rec[i], 10, gateLeg).Above[0]
+	recAll300 := tracejoin.Rates(recAll, 100, gateAll).Above[0]
+	fmt.Printf("     recorded wire load, this leg: %s; 100 ms windows above 500M: %d\n", rateLine(rec[i]), recNew500)
+	fmt.Printf("     recorded wire load, both legs: %s; 1 s above 300M: %d s\n", rateLine(recAll), recAll300)
+	for c, cd := range cs {
+		t := cd.t
+		fmt.Printf("     %s:", cd.name)
+		if cd.run.Cfg.Rise.Above > 0 {
+			fmt.Printf(" rise fired %d in, %d outside the episodes;", cd.run.RoseIn, cd.run.RoseOut)
+		}
+		fmt.Printf(" at max after %.2f%% of reports\n", 100*float64(cd.run.AtMax)/float64(max(cd.run.Reports, 1)))
+		for _, sp := range []struct {
+			name string
+			t    *[3]tracejoin.Tally
+		}{{"in the episodes", &t.In}, {"outside", &t.Out}} {
+			x := sp.t
+			fmt.Printf("       %-15s %6d blocks %8d data: failed %.1f/%.1f/%.1f, unrecovered %.1f/%.1f/%.1f (%s pessimistic); wire %+s\n",
+				sp.name, x[2].Blocks, x[2].Data, x[0].Failed, x[1].Failed, x[2].Failed, x[0].Unrec, x[1].Unrec, x[2].Unrec,
+				pctF(x[2].Unrec, float64(x[2].Data)), mbytes(x[2].AddedWire))
+		}
+		if c == ctl {
+			fmt.Println("       (the control)")
+			continue
+		}
+		mine := append([]int64(nil), rec[i]...)
+		for k := range mine {
+			mine[k] += t.Wire[k]
+		}
+		both := all(mine)
+		wire := t.In[2].AddedWire + t.Out[2].AddedWire
+		p999 := tracejoin.Rates(mine, 100).P999
+		new500 := tracejoin.NewlyAbove(rec[i], mine, 10, gateLeg)
+		all300 := tracejoin.Rates(both, 100, gateAll).Above[0]
+		fmt.Printf("       wire load, this leg: %s\n", rateLine(mine))
+		fmt.Printf("       wire load, both legs (the other as recorded): %s\n", rateLine(both))
+		data := float64(ct.In[2].Data + ct.Out[2].Data)
+		cu, nu := unrec(ct, tracejoin.Pessimistic), unrec(t, tracejoin.Pessimistic)
+		gain := material(cu, nu, data)
+		gainOpt := material(unrec(ct, tracejoin.ChainEpisode), unrec(t, tracejoin.ChainEpisode), data)
+		bytesOK := float64(wire) <= gateBytes*float64(legWire)
+		p999OK := p999 <= gateP999
+		legOK := new500 == 0
+		allOK := float64(all300) <= gateAllX*float64(recAll300)
+		v := "FAIL"
+		switch {
+		case gain && bytesOK && p999OK && legOK && allOK:
+			v = "PASS"
+		case !gain && gainOpt && bytesOK && p999OK && legOK && allOK:
+			v = "INCONCLUSIVE"
+		}
+		fmt.Printf("       gates vs max %d: gain %.1f (%.1f%%, %.3f points) %s; added wire %s (%.2f%%) %s; 1 s p99.9 %s %s; 100 ms windows newly above 500M %d %s; both legs 1 s above 300M %d s (recorded %d) %s: %s\n",
+			l.cfg.Max, cu-nu, 100*(cu-nu)/max(cu, 1), 100*(cu-nu)/max(data, 1), okStr(gain),
+			mbytes(wire), 100*float64(wire)/float64(max(legWire, 1)), okStr(bytesOK), mbps(p999), okStr(p999OK), new500, okStr(legOK), all300, recAll300, okStr(allOK), v)
+	}
+}
+
+func mbytes(b int64) string { return fmt.Sprintf("%.1fMB", float64(b)/1e6) }
 
 func okStr(ok bool) string {
 	if ok {

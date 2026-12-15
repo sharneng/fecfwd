@@ -315,15 +315,19 @@ type CtlCheck struct {
 	Reports, ReportsMatch       int
 	Changes, ChangesMatch       int // recorded m changes, and those the replay made at the same report
 	Closes, CloseM, CloseBound  int // blocks checked; m right; bound right
+	BoundN, BoundMatch          int // closes where either bound is above 0, and those that agree
 	FirstMismatch, LastMismatch int64
 }
 
 // Validated says whether the replay reproduces the recording well enough to run what-ifs:
-// at least share of reports and of block closes agree from Sync.
+// from Sync, at least share of reports' m, of recorded m changes, of block closes' m, and of
+// the closes where a -shorteps bound applies (either side above 0) agree. A run with no recorded
+// changes or no bounds passes those parts.
 func (c CtlCheck) Validated(share float64) bool {
+	ok := func(n, of int) bool { return float64(n) >= share*float64(of) }
 	return c.Sync != 0 && c.Reports > 0 && c.Closes > 0 &&
-		float64(c.ReportsMatch) >= share*float64(c.Reports) &&
-		float64(c.CloseM) >= share*float64(c.Closes)
+		ok(c.ReportsMatch, c.Reports) && ok(c.ChangesMatch, c.Changes) &&
+		ok(c.CloseM, c.Closes) && ok(c.BoundMatch, c.BoundN)
 }
 
 // Check compares run with the recording in r. With warm < 0 the replay started at the session's
@@ -421,6 +425,12 @@ func Check(r *Result, run *CtlRun, opens map[uint32]int64, warm, quiet int64) Ct
 		}
 		if b == int(c.Bound) {
 			ck.CloseBound++
+		}
+		if b > 0 || c.Bound > 0 {
+			ck.BoundN++
+			if b == int(c.Bound) {
+				ck.BoundMatch++
+			}
 		}
 	}
 	return ck

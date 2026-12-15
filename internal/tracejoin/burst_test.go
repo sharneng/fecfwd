@@ -63,7 +63,7 @@ func TestBlocksAndPFail(t *testing.T) {
 		t.Fatalf("%d blocks, overhead %v", len(bs), ovh)
 	}
 	b0, b1, b2 := &bs[0], &bs[1], &bs[2]
-	if b0.K != 4 || b0.M != 3 || b0.DataIn != 2 || b0.ParIn != 0b110 || b0.ParWire != 1028 || b0.Failed() {
+	if b0.K != 4 || b0.M != 3 || b0.DataIn != 2 || b0.ParIn != (Shards{0b110}) || b0.ParWire != 1028 || b0.Failed() {
 		t.Errorf("block 0 %+v", *b0)
 	}
 	if b1.Got(3) != 2 || !b1.Failed() || b1.Unrec() != 3 {
@@ -139,7 +139,7 @@ func TestPFailAddedShards(t *testing.T) {
 		t.Fatalf("episode fit %+v", ef)
 	}
 	b := &bs2[2200]
-	b.DataGot, b.DataIn, b.ParIn = 9, 9, 0
+	b.DataGot, b.DataIn, b.ParIn = 9, 9, Shards{}
 	pc, _ := lm2.PFail(b, b.M+1, Chain60)
 	pe, _ := lm2.PFail(b, b.M+1, ChainEpisode)
 	pp, _ := lm2.PFail(b, b.M+1, Pessimistic)
@@ -205,5 +205,144 @@ func TestForcedAndBestCase(t *testing.T) {
 	rc, best := BestCase(bs, tm, cfg, lm)
 	if rc.Failed != rec || !(best[Pessimistic].Unrec < rc.Unrec) || best[Pessimistic].AddedBytes != int64(2000*16*bs[0].ParLen) {
 		t.Errorf("best case: recorded %+v, pessimistic %+v", rc, best[Pessimistic])
+	}
+}
+
+func TestShardsPast64(t *testing.T) {
+	// A 20:65 block: 19 data in time and only its 65th parity shard (ordinal 64).
+	r := synth(1, 20, 65, func(b, i int) bool { return i == 3 || i >= 20 && i != 20+64 })
+	bs, _ := Blocks(r)
+	b := &bs[0]
+	if b.Got(65) != 20 || b.Got(64) != 19 || b.Failed() {
+		t.Errorf("got %d with 65, %d with 64, failed %v", b.Got(65), b.Got(64), b.Failed())
+	}
+	var s Shards
+	for _, j := range []int{0, 63, 64, 127, 200, 255} {
+		s.Set(j)
+	}
+	for m, want := range map[int]int{0: 0, 1: 1, 64: 2, 65: 3, 128: 4, 201: 5, 256: 6} {
+		if got := s.Count(m); got != want {
+			t.Errorf("Count(%d) = %d, want %d", m, got, want)
+		}
+	}
+}
+
+func TestValidParity(t *testing.T) {
+	for _, c := range []struct {
+		bk, min, m int
+		ok         bool
+	}{{20, 0, 20, true}, {20, 0, 235, true}, {20, 0, 236, false}, {100, 0, 200, false}, {20, 5, 4, false}, {20, 0, 0, false}} {
+		if err := ValidParity(c.bk, c.min, c.m); (err == nil) != c.ok {
+			t.Errorf("%+v: %v", c, err)
+		}
+	}
+}
+
+func TestValidated(t *testing.T) {
+	good := CtlCheck{Sync: 1, Reports: 1000, ReportsMatch: 1000, Closes: 1000, CloseM: 1000}
+	if !good.Validated(0.995) {
+		t.Error("a run with no recorded changes and no bounds should validate")
+	}
+	c := good
+	c.BoundN, c.BoundMatch = 1000, 0
+	if c.Validated(0.995) {
+		t.Error("validated with none of 1000 bounds matching")
+	}
+	c = good
+	c.Changes, c.ChangesMatch = 1, 0
+	if c.Validated(0.995) {
+		t.Error("validated with the recorded change mismatched")
+	}
+	c = good
+	c.BoundN, c.BoundMatch, c.Changes, c.ChangesMatch = 1000, 996, 200, 200
+	if !c.Validated(0.995) {
+		t.Error("not validated at 99.6 % of bounds")
+	}
+}
+
+func TestCapComparesCommonBlocks(t *testing.T) {
+	// Block 1 failed as recorded. A candidate that regroups it must not count as recovering it:
+	// it is dropped from the control too.
+	r := synth(3, 4, 2, func(b, i int) bool { return b == 1 && i < 3 })
+	bs, _ := Blocks(r)
+	lm := NewLossModel(r, nil)
+	ctl := CapRun{MC: []int{2, 2, 2}}
+	cand := CapRun{MC: []int{4, Regrouped, 4}}
+	keep := Common(len(bs), &ctl, &cand)
+	if keep[1] || !keep[0] || !keep[2] {
+		t.Fatalf("keep %v", keep)
+	}
+	ct := TallyCap(bs, &ctl, keep, nil, lm, 0, 0)
+	nt := TallyCap(bs, &cand, keep, nil, lm, 0, 0)
+	for _, mp := range Mappings {
+		if ct.Out[mp].Unrec != 0 || nt.Out[mp].Unrec != 0 || ct.Out[mp].Blocks != 2 || nt.Out[mp].Data != ct.Out[mp].Data {
+			t.Errorf("%v: control %+v, candidate %+v", mp, ct.Out[mp], nt.Out[mp])
+		}
+	}
+	// Not dropped, the control would have counted block 1's 3 unrecovered.
+	all := []bool{true, true, true}
+	if c := TallyCap(bs, &ctl, all, nil, lm, 0, 0); c.Out[Pessimistic].Unrec != 3 {
+		t.Errorf("control over all blocks: %+v", c.Out[Pessimistic])
+	}
+	wf, nb := BinsFor(r.Packets[0].TX, r.Packets[len(r.Packets)-1].TX+1000)
+	nt = TallyCap(bs, &cand, keep, nil, lm, wf, nb)
+	var w int64
+	for _, v := range nt.Wire {
+		w += v
+	}
+	if w != 2*2*1028 || nt.Out[0].AddedWire != w {
+		t.Errorf("wire added %d, tallied %d", w, nt.Out[0].AddedWire)
+	}
+}
+
+func TestNewlyAbove(t *testing.T) {
+	// 100 ms windows of 10 bins: one window just above 500M, recorded and candidate in different places.
+	over := int64(500e6/8*0.1/10) + 1000 // bytes per 10 ms bin, a window just above 500M
+	rec := make([]int64, 40)
+	for j := 0; j < 10; j++ {
+		rec[j] = over // window 0 over
+	}
+	cand := make([]int64, 40)
+	for j := 20; j < 30; j++ {
+		cand[j] = over // window 2 over instead: the count stays at one
+	}
+	if a, b := Rates(rec, 10, 500e6).Above[0], Rates(cand, 10, 500e6).Above[0]; a != 1 || b != 1 {
+		t.Fatalf("counts %d %d", a, b)
+	}
+	if n := NewlyAbove(rec, cand, 10, 500e6); n != 1 {
+		t.Errorf("newly above %d, want 1", n)
+	}
+	if n := NewlyAbove(rec, rec, 10, 500e6); n != 0 {
+		t.Errorf("recorded against itself: %d", n)
+	}
+}
+
+func TestEligibleStopsAtEpisodeEnd(t *testing.T) {
+	// 1000 packets a second, loss 10 % then 50 % from 60 s; the episode is 60–70 s. The only
+	// eligible sample comes at exactly 70 s: none during the episode.
+	r := &Result{}
+	t0 := int64(1_000_000_000_000)
+	for i := 0; i < 80_000; i++ {
+		p := Packet{TX: t0 + int64(i)*1000, Outcome: Delivered}
+		if (i < 60_000 && i%10 == 0) || (i >= 60_000 && i%2 == 0) {
+			p.Outcome = Lost
+		}
+		r.Packets = append(r.Packets, p)
+	}
+	bins := LossBins(r)
+	ep := Episode{t0 + 60_000_000, t0 + 70_000_000}
+	o := OnsetRule{Rise: 0.1, Ratio: 1.5, Base: 60_000_000, Pkts: 10}
+	run := &CtlRun{Cfg: CtlConfig{BK: 20, Max: 20}, Samples: []Sample{
+		{At: t0 + 65_000_000, Sample: true, De: 50, P: 0.5, EstBefore: 0.1},
+		{At: ep.To, Sample: true, De: 500, P: 0.5, EstBefore: 0.1},
+	}}
+	tm := EpisodeTiming(nil, run, bins, ep, 0, o, 100)
+	if tm.Onset != ep.From || tm.Eligible != 0 || tm.FirstSample != t0+65_000_000 {
+		t.Errorf("onset %d, eligible %d, first %d", tm.Onset-t0, tm.Eligible, tm.FirstSample-t0)
+	}
+	run.Samples[1].At = ep.To - 1
+	run.cur = []uint8{10, 10}
+	if tm := EpisodeTiming(nil, run, bins, ep, 0, o, 100); tm.Eligible != ep.To-1 {
+		t.Errorf("eligible %d just before the end", tm.Eligible)
 	}
 }
