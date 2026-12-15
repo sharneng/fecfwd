@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -92,8 +93,11 @@ type sender struct {
 	last      pace.Stats // counters already added to sctr
 	// -status: wire packets and bytes pushed since the last send (added to stc there), and the
 	// queue's gauges as of the last send.
-	wPkts, wBytes   uint64
-	qBytes, qOldest atomic.Int64 // queued bytes; oldest queued packet's time + 1 (0: empty)
+	wPkts, wBytes uint64
+	qmu           sync.Mutex // guards the queue sample below, for the status writer
+	qBytes        int64      // queued bytes
+	qOld          int64      // oldest queued packet's time (valid when qAny)
+	qAny          bool       // something is queued
 }
 
 func newSender(w *writer, p *pool) *sender {
@@ -120,14 +124,25 @@ func (s *sender) publish() {
 	}
 }
 
-// gauges publishes the pacer queue's bytes and oldest packet, from one look at the queue.
+// gauges publishes the pacer queue's bytes and oldest packet as one sample: both from one look
+// at the queue, stored together under qmu (held for the copy only, never across I/O).
 func (s *sender) gauges() {
-	s.qBytes.Store(int64(s.pc.Bytes()))
-	var oldest int64
-	if s.qh < len(s.q) {
-		oldest = s.q[s.qh].at + 1
+	b, any := int64(s.pc.Bytes()), s.qh < len(s.q)
+	var old int64
+	if any {
+		old = s.q[s.qh].at
 	}
-	s.qOldest.Store(oldest)
+	s.qmu.Lock()
+	s.qBytes, s.qOld, s.qAny = b, old, any
+	s.qmu.Unlock()
+}
+
+// queue reads the sample gauges published: queued bytes, and whether anything is queued and
+// since when.
+func (s *sender) queue() (bytes, oldest int64, any bool) {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+	return s.qBytes, s.qOld, s.qAny
 }
 
 func (s *sender) clock() int64 { return s.now() }
@@ -136,12 +151,16 @@ func (s *sender) clock() int64 { return s.now() }
 // pace.Charge: the inner length (a TX trace's Len) plus -k's largest overhead and IPv4/UDP
 // headers; fectrace pace charges the same from a trace.
 func (s *sender) push(b []byte, to net.Addr) {
-	s.wPkts++
-	s.wBytes += uint64(pace.Charge(len(b), s.wrapOvh))
 	if s.pc == nil {
+		// Charged once the writer holds it: a flush add makes for a full buffer publishes
+		// that buffer's packets only, not this one still waiting outside it.
 		s.w.add(b, to)
+		s.wPkts++
+		s.wBytes += uint64(pace.Charge(len(b), s.wrapOvh))
 		return
 	}
+	s.wPkts++
+	s.wBytes += uint64(pace.Charge(len(b), s.wrapOvh))
 	now := s.now()
 	s.enq++
 	s.p.mark = s.enq // buffers put from now on may be pointed at by this packet

@@ -69,9 +69,10 @@ func snapshot(now int64) status {
 	senders.Lock()
 	st.sessions = len(senders.set)
 	for s := range senders.set {
-		st.queueBytes += s.qBytes.Load()
-		if at := s.qOldest.Load(); at > 0 {
-			st.queueAge = max(st.queueAge, now-(at-1))
+		b, at, any := s.queue()
+		st.queueBytes += b
+		if any {
+			st.queueAge = max(st.queueAge, now-at)
 		}
 	}
 	senders.Unlock()

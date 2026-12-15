@@ -256,6 +256,7 @@ func TestStatusPaceGauges(t *testing.T) {
 type blockSend struct {
 	entered, release chan struct{}
 	once             sync.Once
+	first            int // messages in the first (blocked) call
 }
 
 func newBlockSend() *blockSend {
@@ -264,6 +265,7 @@ func newBlockSend() *blockSend {
 
 func (b *blockSend) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 	b.once.Do(func() {
+		b.first = len(ms)
 		close(b.entered)
 		<-b.release
 	})
@@ -282,16 +284,19 @@ func TestStatusWireCountedBeforeBlockedSend(t *testing.T) {
 	s := newSender(w, &pool{})
 	base := snapshot(monoNow())
 	pkt := make([]byte, 100)
-	n := len(w.msgs) + 1 // the last push flushes a full buffer
+	n := len(w.msgs) // the next push flushes a full buffer of n; it waits outside the writer
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := 0; i < n+10; i++ {
+		for i := 0; i < n+11; i++ {
 			s.push(pkt, nil)
 		}
 		s.send()
 	}()
 	<-bs.entered
+	if bs.first != n {
+		t.Fatalf("blocked batch of %d, want %d", bs.first, n)
+	}
 	charge := uint64(pace.Charge(100, 0))
 	if st := snapshot(monoNow()); st.wirePkts-base.wirePkts != uint64(n) || st.wireBytes-base.wireBytes != uint64(n)*charge {
 		t.Errorf("during a blocked implicit flush: %d pkts %d bytes, want %d and %d",
@@ -299,8 +304,8 @@ func TestStatusWireCountedBeforeBlockedSend(t *testing.T) {
 	}
 	close(bs.release)
 	<-done
-	if st := snapshot(monoNow()); st.wirePkts-base.wirePkts != uint64(n+10) {
-		t.Errorf("after: %d pkts, want %d", st.wirePkts-base.wirePkts, n+10)
+	if st := snapshot(monoNow()); st.wirePkts-base.wirePkts != uint64(n+11) {
+		t.Errorf("after: %d pkts, want %d", st.wirePkts-base.wirePkts, n+11)
 	}
 }
 
@@ -344,5 +349,45 @@ func TestStatusQueueBeforeBlockedSend(t *testing.T) {
 			st.queueBytes, st.queueAge, (4-k)*charge, 201_000_000-1_000)
 	}
 	close(bs.release)
+	<-done
+}
+
+// The queue gauges come from one sample: a reader never pairs an empty queue with an age, or
+// a backlog with no age, while a sender fills and drains its queue.
+func TestStatusQueueGaugesCoherent(t *testing.T) {
+	old := paceCfg
+	paceCfg = &pace.Config{Rate: 1e9, Burst: 2000, MaxAge: int64(time.Second), MaxBytes: 1 << 20}
+	defer func() { paceCfg = old }()
+	var now atomic.Int64
+	now.Store(1)
+	w := newWriter(sock{}, nil)
+	w.bw = &fakeSend{}
+	s := newSender(w, &pool{})
+	s.now = func() int64 { return now.Add(1) }
+	register(s)
+	defer unregister(s)
+	var stop atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pkt := make([]byte, 1000)
+		for !stop.Load() {
+			for i := 0; i < 5; i++ {
+				s.push(pkt, nil)
+			}
+			s.send()
+			now.Add(1 << 20) // the next send drains it
+			s.send()
+		}
+	}()
+	for i := 0; i < 20000; i++ {
+		st := snapshot(now.Load() + 1<<30)
+		if (st.queueBytes == 0) != (st.queueAge == 0) {
+			stop.Store(true)
+			<-done
+			t.Fatalf("incoherent gauges: %d bytes, age %d", st.queueBytes, st.queueAge)
+		}
+	}
+	stop.Store(true)
 	<-done
 }
