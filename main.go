@@ -332,6 +332,7 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 	w := newWriter(dst, ob)
 	w.trace(tx)
 	snd := newSender(w, p)
+	snd.a = a
 	register(snd)
 	defer unregister(snd)
 	var addr net.Addr
@@ -881,6 +882,7 @@ func main() {
 	k, mmin, mmax, err := parseFEC(*fFEC)
 	check(err)
 	adaptive = mmin < mmax
+	parProf.k, parProf.max, parProf.adaptive = k, mmax, adaptive
 	if *fTarget <= 0 || *fTarget >= 100 {
 		log.Fatalf("-target %v: want a percentage between 0 and 100, e.g. 0.1", *fTarget)
 	}

@@ -86,7 +86,8 @@ type sender struct {
 	p         *pool
 	pc        *pace.Pacer // nil: no queue
 	now       func() int64
-	wrapOvh   int // -k: obfsOvh, else 0
+	wrapOvh   int    // -k: obfsOvh, else 0
+	a         *adapt // the encode loop's controller, for par_target (nil: fixed FEC); set before register
 	q         []qpkt
 	qh        int
 	enq, sent uint64

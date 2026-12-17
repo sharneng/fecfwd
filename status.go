@@ -51,6 +51,13 @@ func (c *wireCtr) load() (pkts, bytes, eps uint64) {
 	return c.pkts, c.bytes, c.epsByt
 }
 
+// parProf is the FEC profile (-f), for par_k, par_max and par_target's defaults (issue #42):
+// k data packets per full block, and max parity (adaptive) or m (fixed).
+var parProf struct {
+	k, max   int
+	adaptive bool
+}
+
 // Live encode loops, for the gauges: one per session on a server, one on a client.
 var senders struct {
 	sync.Mutex
@@ -81,19 +88,35 @@ type status struct {
 	sessions                                 int
 	queueBytes                               int64
 	queueAge                                 int64 // ns; 0: every queue empty
+	// par_target (issue #42): parity shards per full block of parK at sample time, the highest
+	// adapt.target across live encode loops (adaptive; parMax with none), or the fixed m.
+	parTarget, parK, parMax int
 }
 
 // snapshot reads the counters and gauges. now is the monotonic clock (monoNow) for the queue age.
-func snapshot(now int64) status {
+func snapshot(now int64) status { return snapshotAt(now, time.Now()) }
+
+// snapshotAt is snapshot with the wall clock at which every session's parity target is taken.
+func snapshotAt(now int64, wall time.Time) status {
 	st := status{
 		dataPkts: stc.dataPkts.Load(), dataBytes: stc.dataBytes.Load(),
 		parityPkts: stc.parityPkts.Load(), mSum: stc.mSum.Load(),
 		escapes: sctr.escapes.Load(), excessBytes: sctr.excessBytes.Load(),
 	}
 	st.wirePkts, st.wireBytes, st.epsWireBytes = stc.wire.load()
+	st.parK, st.parMax, st.parTarget = parProf.k, parProf.max, parProf.max
+	adaptive := 0
 	senders.Lock()
 	st.sessions = len(senders.set)
 	for s := range senders.set {
+		if parProf.adaptive && s.a != nil {
+			// The highest across sessions: the status line and the shaper class are per
+			// process, and each server session has its own controller.
+			if t := s.a.target(wall); adaptive == 0 || t > st.parTarget {
+				st.parTarget = t
+			}
+			adaptive++
+		}
 		b, at, any := s.queue()
 		st.queueBytes += b
 		if any {
@@ -135,6 +158,9 @@ func (s *status) line() []byte {
 	kv("sessions", int64(s.sessions))
 	kv("pace_queue_bytes", s.queueBytes)
 	kv("pace_queue_age_ns", s.queueAge)
+	kv("par_target", int64(s.parTarget))
+	kv("par_k", int64(s.parK))
+	kv("par_max", int64(s.parMax))
 	return append(b, '\n')
 }
 
@@ -159,6 +185,12 @@ func (w *statusWriter) write(st status, now time.Time) error {
 	}
 	w.failing = err != nil
 	return err
+}
+
+// writeNow writes a line sampled now: the parity targets at the line's time.
+func (w *statusWriter) writeNow() error {
+	t := time.Now()
+	return w.write(snapshotAt(monoNow(), t), t)
 }
 
 func (w *statusWriter) replace(b []byte) error {
@@ -189,13 +221,13 @@ func statusStart() {
 		return
 	}
 	w := newStatusWriter(*fStatus, time.Now())
-	if err := w.write(snapshot(monoNow()), time.Now()); err != nil {
+	if err := w.writeNow(); err != nil {
 		log.Fatalf("-status %s: %v", *fStatus, err)
 	}
 	log.Printf("status: %s every %v", *fStatus, statusEvery)
 	go func() {
 		for range time.Tick(statusEvery) {
-			w.write(snapshot(monoNow()), time.Now())
+			w.writeNow()
 		}
 	}()
 }
