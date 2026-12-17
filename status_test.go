@@ -17,7 +17,7 @@ import (
 	"github.com/sharneng/fecfwd/internal/pace"
 )
 
-var statusKeys = []string{"start", "seq", "time", "data_pkts", "data_bytes", "wire_pkts", "wire_bytes",
+var statusKeys = []string{"start", "seq", "time", "data_pkts", "data_bytes", "wire_pkts", "wire_bytes", "eps_wire_bytes",
 	"parity_pkts", "m_sum", "escapes", "excess_bytes", "sessions", "pace_queue_bytes", "pace_queue_age_ns"}
 
 // parseStatus reads a status file's content: every key, once, as an integer, and one line.

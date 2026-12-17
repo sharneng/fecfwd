@@ -13,8 +13,9 @@ import (
 
 // -status FILE (issue #30): a status line for the hub's shaper controller, rewritten every
 // statusEvery. Written to a temp file in FILE's directory and renamed over FILE, so a reader
-// sees a whole line or the previous one. The writer only reads atomics, so a slow reader or a
-// slow disk can't hold up packet handling.
+// sees a whole line or the previous one. The writer only reads atomics and briefly holds the
+// wire totals' lock, never across I/O, so a slow reader or a slow disk can't hold up packet
+// handling.
 var fStatus = flag.String("status", "", "every 100 ms, write counters as one key=value line to this file (temp file + rename; empty: off)")
 
 const statusEvery = 100 * time.Millisecond
@@ -23,8 +24,31 @@ const statusEvery = 100 * time.Millisecond
 // they stay monotonic when sessions are reaped.
 var stc struct {
 	dataPkts, dataBytes atomic.Uint64 // read from local WireGuard and encoded
-	wirePkts, wireBytes atomic.Uint64 // FEC packets, charged as the pacer charges them (pace.Charge)
 	parityPkts, mSum    atomic.Uint64 // parity packets; Σ over data packets of their block's m
+	wire                wireCtr
+}
+
+// wireCtr holds the wire totals, which a sender adds and the status writer reads together, under
+// one lock: a reader that saw eps without the batch's wire bytes could get Δeps > Δwire between
+// two lines (issue #40).
+type wireCtr struct {
+	mu                  sync.Mutex
+	pkts, bytes, epsByt uint64
+}
+
+// add commits one batch: pkts FEC packets of bytes wire bytes, eps of them -shorteps parity.
+func (c *wireCtr) add(pkts, bytes, eps uint64) {
+	c.mu.Lock()
+	c.pkts += pkts
+	c.bytes += bytes
+	c.epsByt += eps
+	c.mu.Unlock()
+}
+
+func (c *wireCtr) load() (pkts, bytes, eps uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pkts, c.bytes, c.epsByt
 }
 
 // Live encode loops, for the gauges: one per session on a server, one on a client.
@@ -52,6 +76,7 @@ func unregister(s *sender) {
 type status struct {
 	start, seq, time                         int64
 	dataPkts, dataBytes, wirePkts, wireBytes uint64
+	epsWireBytes                             uint64 // of wireBytes, -shorteps parity (issue #40)
 	parityPkts, mSum, escapes, excessBytes   uint64
 	sessions                                 int
 	queueBytes                               int64
@@ -62,10 +87,10 @@ type status struct {
 func snapshot(now int64) status {
 	st := status{
 		dataPkts: stc.dataPkts.Load(), dataBytes: stc.dataBytes.Load(),
-		wirePkts: stc.wirePkts.Load(), wireBytes: stc.wireBytes.Load(),
 		parityPkts: stc.parityPkts.Load(), mSum: stc.mSum.Load(),
 		escapes: sctr.escapes.Load(), excessBytes: sctr.excessBytes.Load(),
 	}
+	st.wirePkts, st.wireBytes, st.epsWireBytes = stc.wire.load()
 	senders.Lock()
 	st.sessions = len(senders.set)
 	for s := range senders.set {
@@ -102,6 +127,7 @@ func (s *status) line() []byte {
 	ku("data_bytes", s.dataBytes)
 	ku("wire_pkts", s.wirePkts)
 	ku("wire_bytes", s.wireBytes)
+	ku("eps_wire_bytes", s.epsWireBytes)
 	ku("parity_pkts", s.parityPkts)
 	ku("m_sum", s.mSum)
 	ku("escapes", s.escapes)
