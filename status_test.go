@@ -18,7 +18,8 @@ import (
 )
 
 var statusKeys = []string{"start", "seq", "time", "data_pkts", "data_bytes", "wire_pkts", "wire_bytes", "eps_wire_bytes",
-	"parity_pkts", "m_sum", "escapes", "excess_bytes", "sessions", "pace_queue_bytes", "pace_queue_age_ns"}
+	"parity_pkts", "m_sum", "escapes", "excess_bytes", "sessions", "pace_queue_bytes", "pace_queue_age_ns",
+	"par_target", "par_k", "par_max"}
 
 // parseStatus reads a status file's content: every key, once, as an integer, and one line.
 func parseStatus(t *testing.T, b []byte) map[string]int64 {

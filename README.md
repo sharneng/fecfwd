@@ -53,6 +53,9 @@ On Linux the FEC socket also has `IP_RECVERR`, so a packet the qdisc drops fails
   - `sessions`: live encode loops; one on a client.
   - `pace_queue_bytes`: bytes queued in all the pacers.
   - `pace_queue_age_ns`: the age of the oldest queued packet, 0 when every queue is empty. Each loop publishes what stays queued after every release, before it hands the released packets to the socket. The age is measured to the write, so a blocked send or a stalled loop shows a growing age.
+- Parity target (issue #42), in parity shards per full block of `par_k` data packets:
+  - `par_target`: with adaptive FEC (`-f k:min:max`), the highest current target across live encode loops, each taken at the line's time as the encoder would at that moment (the configured max while a session's reports are missing or stopped). With no encode loop it is the configured max, so startup and a new session read conservatively. With fixed FEC (`-f k:m`) it is m, including 0. A block already open may use a different value: it is a snapshot, not a record of each block.
+  - `par_k` and `par_max`: the profile, `k` and the configured max (adaptive) or m (fixed, including 0).
 
 Between two lines with the same `start`, `Δwire_bytes / Δdata_bytes` is fecfwd's own expansion over WireGuard's datagrams. #30's controller divides wire bytes by the HTB class's bytes instead, so its E also includes WireGuard's overhead. `Δ(wire_bytes − eps_wire_bytes)` gives E without `-shorteps` parity.
 
