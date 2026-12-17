@@ -91,13 +91,13 @@ type sender struct {
 	qh        int
 	enq, sent uint64
 	last      pace.Stats // counters already added to sctr
-	// -status: wire packets and bytes pushed since the last send (added to stc there), and the
-	// queue's gauges as of the last send.
-	wPkts, wBytes uint64
-	qmu           sync.Mutex // guards the queue sample below, for the status writer
-	qBytes        int64      // queued bytes
-	qOld          int64      // oldest queued packet's time (valid when qAny)
-	qAny          bool       // something is queued
+	// -status: wire packets and bytes pushed since the last send (added to stc there), of them
+	// the bytes of -shorteps parity, and the queue's gauges as of the last send.
+	wPkts, wBytes, wEps uint64
+	qmu                 sync.Mutex // guards the queue sample below, for the status writer
+	qBytes              int64      // queued bytes
+	qOld                int64      // oldest queued packet's time (valid when qAny)
+	qAny                bool       // something is queued
 }
 
 func newSender(w *writer, p *pool) *sender {
@@ -118,9 +118,8 @@ func newSender(w *writer, p *pool) *sender {
 // counters never wait on a blocked socket.
 func (s *sender) publish() {
 	if s.wPkts > 0 {
-		stc.wirePkts.Add(s.wPkts)
-		stc.wireBytes.Add(s.wBytes)
-		s.wPkts, s.wBytes = 0, 0
+		stc.wire.add(s.wPkts, s.wBytes, s.wEps)
+		s.wPkts, s.wBytes, s.wEps = 0, 0, 0
 	}
 }
 
@@ -150,22 +149,35 @@ func (s *sender) clock() int64 { return s.now() }
 // push queues b (a pool buffer, or a slice of one) to be sent to to. The pacer is charged
 // pace.Charge: the inner length (a TX trace's Len) plus -k's largest overhead and IPv4/UDP
 // headers; fectrace pace charges the same from a trace.
-func (s *sender) push(b []byte, to net.Addr) {
+func (s *sender) push(b []byte, to net.Addr) { s.pushAs(b, to, false) }
+
+// pushEps is push for a parity packet the block carries only because of -shorteps (issue #40):
+// charged to eps_wire_bytes too, at the same point as to wire_bytes.
+func (s *sender) pushEps(b []byte, to net.Addr) { s.pushAs(b, to, true) }
+
+func (s *sender) pushAs(b []byte, to net.Addr, eps bool) {
+	c := uint64(pace.Charge(len(b), s.wrapOvh))
 	if s.pc == nil {
 		// Charged once the writer holds it: a flush add makes for a full buffer publishes
 		// that buffer's packets only, not this one still waiting outside it.
 		s.w.add(b, to)
-		s.wPkts++
-		s.wBytes += uint64(pace.Charge(len(b), s.wrapOvh))
+		s.charge(c, eps)
 		return
 	}
-	s.wPkts++
-	s.wBytes += uint64(pace.Charge(len(b), s.wrapOvh))
+	s.charge(c, eps)
 	now := s.now()
 	s.enq++
 	s.p.mark = s.enq // buffers put from now on may be pointed at by this packet
-	s.pc.Push(pace.Charge(len(b), s.wrapOvh), now)
+	s.pc.Push(int(c), now)
 	s.q = append(s.q, qpkt{b, to, now})
+}
+
+func (s *sender) charge(c uint64, eps bool) {
+	s.wPkts++
+	s.wBytes += c
+	if eps {
+		s.wEps += c
+	}
 }
 
 // send sends what is due, and frees the buffers no queued packet points at.

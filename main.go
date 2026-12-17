@@ -336,6 +336,7 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 	defer unregister(snd)
 	var addr net.Addr
 	emit := func(b []byte) { snd.push(b, addr) }
+	e.emitEps = func(b []byte) { snd.pushEps(b, addr) }
 	var deadline time.Time // the read deadline set: the block timeout, or the next queued send
 	for {
 		var dl time.Time

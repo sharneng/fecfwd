@@ -39,12 +39,13 @@ On Linux the FEC socket also has `IP_RECVERR`, so a packet the qdisc drops fails
 
 ### Status file: `-status FILE`
 
-`-status FILE` (issue #30) rewrites `FILE` every 100 ms with one `key=value` line for a shaper controller to poll. The line goes to a temp file in `FILE`'s directory and is renamed over `FILE`, so a reader sees a whole line, either the new one or the previous one. A goroutine writes it from atomics, so a slow reader or disk doesn't hold up packets. fecfwd exits if the first write fails; after that, a failed write is logged once until one succeeds.
+`-status FILE` (issue #30) rewrites `FILE` every 100 ms with one `key=value` line for a shaper controller to poll. The line goes to a temp file in `FILE`'s directory and is renamed over `FILE`, so a reader sees a whole line, either the new one or the previous one. A goroutine writes it from atomics and a short-held lock, so a slow reader or disk doesn't hold up packets. fecfwd exits if the first write fails; after that, a failed write is logged once until one succeeds.
 
 - `start`: the process start, Unix ns. `seq` counts writes from 1, and starts over with a new `start` after a restart. `time` is the wall clock of the write, Unix ns.
 - Counters for what this end sends. They cover the whole process and only grow: a reaped session's packets stay counted, as in the stats line.
   - `data_pkts` and `data_bytes`: every datagram read from local WireGuard, and its bytes. Datagrams that aren't encoded count too: empty ones, ones over `-maxpkt`, and ones that arrive before a client knows its server. An oversized datagram that is truncated counts the bytes read, at most the read buffer. The stats line's `encoded` counts only the packets encoded.
   - `wire_pkts` and `wire_bytes`: FEC packets, data and parity, charged as `-pace` charges them: the inner length, plus `-k`'s largest overhead with `-k`, plus 28 bytes of IPv4/UDP. They are counted when the packet enters the pacer's queue, or goes to the writer without `-pace`. The counts are published before any send call that could block, including the writer's flush when its buffer fills mid-batch, and a retried send is not counted twice. Reports are not included.
+  - `eps_wire_bytes` (issue #40): of `wire_bytes`, the parity packets a block carries only because of `-shorteps`. For a short block whose `-shorteps` bound exceeds the parity it would otherwise get (proportional, with `-minpar`), those are the extra packets. They are charged the same way and at the same moment as `wire_bytes`, and the two are updated and read together, so between any two lines 0 ≤ Δ`eps_wire_bytes` ≤ Δ`wire_bytes`. It is 0 without `-shorteps`, without adaptive FEC, for full blocks, and when the bound adds nothing. Server and client count the same way.
   - `parity_pkts`: parity packets.
   - `m_sum`: each block's parity count summed over its data packets, so `m_sum / data_pkts` is the mean m per data packet.
   - `escapes` and `excess_bytes`: the pacer's, as in the stats line.
@@ -53,7 +54,7 @@ On Linux the FEC socket also has `IP_RECVERR`, so a packet the qdisc drops fails
   - `pace_queue_bytes`: bytes queued in all the pacers.
   - `pace_queue_age_ns`: the age of the oldest queued packet, 0 when every queue is empty. Each loop publishes what stays queued after every release, before it hands the released packets to the socket. The age is measured to the write, so a blocked send or a stalled loop shows a growing age.
 
-Between two lines with the same `start`, `Δwire_bytes / Δdata_bytes` is fecfwd's own expansion over WireGuard's datagrams. #30's controller divides wire bytes by the HTB class's bytes instead, so its E also includes WireGuard's overhead.
+Between two lines with the same `start`, `Δwire_bytes / Δdata_bytes` is fecfwd's own expansion over WireGuard's datagrams. #30's controller divides wire bytes by the HTB class's bytes instead, so its E also includes WireGuard's overhead. `Δ(wire_bytes − eps_wire_bytes)` gives E without `-shorteps` parity.
 
 ### Adaptive FEC: `-f k:min:max`
 

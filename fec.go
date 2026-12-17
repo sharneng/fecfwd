@@ -171,6 +171,9 @@ type encoder struct {
 	cs     codecs
 	p      *pool
 	tr     *stream // -trace: block-close records (nil: off)
+	// emitEps, if set, emits the parity packets a block carries only because of -shorteps
+	// (issue #40), instead of the emit flush is given.
+	emitEps func([]byte)
 }
 
 func newEncoder(k, m int, seq uint32, p *pool, a *adapt) *encoder {
@@ -222,7 +225,7 @@ func (e *encoder) flush(emit func([]byte)) {
 	if k == 0 {
 		return
 	}
-	var m, bound int
+	var m, bound, base int // base: parity without the -shorteps bound; packets j >= base are its extra (issue #40)
 	if e.a == nil {
 		m = parityCount(e.m, k, e.k, e.minpar, e.m)
 	} else {
@@ -238,8 +241,12 @@ func (e *encoder) flush(emit func([]byte)) {
 			// -shorteps (issue #31): at least mε(k), from a report fresh at close. t stays as
 			// above: the current target, judged stale by the open time.
 			bound = e.a.shortBound(k, e.now())
+			base = m
 			m = max(m, bound)
 		}
+	}
+	if bound <= base {
+		base = m // the bound added none
 	}
 	stc.mSum.Add(uint64(k * m))
 	if m > 0 {
@@ -267,7 +274,11 @@ func (e *encoder) flush(emit func([]byte)) {
 			pb[5] = byte(k + j)
 			pb[6] = byte(k)
 			pb[7] = byte(m)
-			emit(pb[:hdrLen+size])
+			if j >= base && e.emitEps != nil {
+				e.emitEps(pb[:hdrLen+size])
+			} else {
+				emit(pb[:hdrLen+size])
+			}
 			e.p.put(pb)
 		}
 	}
