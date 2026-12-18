@@ -89,6 +89,7 @@ type txPipe struct {
 	cur                *txMsg
 	wg                 sync.WaitGroup
 	stop               <-chan struct{} // closed by the reaper (nil: never)
+	dead               bool            // the encoder saw stop: it hands nothing more off (cur nil)
 }
 
 func newTxPipe(src sock, w *writer, p *pool, stop <-chan struct{}) *txPipe {
@@ -100,6 +101,7 @@ func newTxPipe(src sock, w *writer, p *pool, stop <-chan struct{}) *txPipe {
 		t.freeMsg <- &txMsg{b: make([][]byte, 0, batch), to: make([]net.Addr, 0, batch)}
 	}
 	t.cur = <-t.freeMsg
+	w.halt = t.stopped
 	return t
 }
 
@@ -112,27 +114,35 @@ func (t *txPipe) capture() *writer {
 	return w
 }
 
-// WriteBatch is the capture writer's send call: queue every message, in order.
+// WriteBatch is the capture writer's send call: queue every message, in order. Once the
+// session is stopped it drops them (reported sent: the encoder goes on to its end).
 func (t *txPipe) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 	for i := range ms {
-		if len(t.cur.b) == cap(t.cur.b) {
+		if !t.dead && len(t.cur.b) == cap(t.cur.b) {
 			t.publish()
 		}
-		t.cur.b = append(t.cur.b, ms[i].Buffers[0])
-		t.cur.to = append(t.cur.to, ms[i].Addr)
+		if !t.dead {
+			t.cur.b = append(t.cur.b, ms[i].Buffers[0])
+			t.cur.to = append(t.cur.to, ms[i].Addr)
+		}
 		ms[i].Buffers[0], ms[i].Addr = nil, nil
 	}
 	return len(ms), nil
 }
 
-// publish sends the message being filled to the writer and takes a free one. Stopped, it
-// drops the message (and what follows: the writer sends nothing after stop).
+// publish sends the message being filled to the writer and takes a free one. The pipe holds
+// cur, so fullMsg has room. Stopped (before sending, or while waiting for a free message), the
+// encoder goes dead: nothing more is published and no message is allocated or waited for.
 func (t *txPipe) publish() {
+	if t.stopped() {
+		t.dead, t.cur = true, nil
+		return
+	}
 	t.fullMsg <- t.cur // room for every message: never blocks
 	select {
 	case t.cur = <-t.freeMsg:
 	case <-t.stop:
-		t.cur = &txMsg{b: make([][]byte, 0, batch), to: make([]net.Addr, 0, batch)}
+		t.dead, t.cur = true, nil
 	}
 }
 
@@ -148,6 +158,11 @@ func (t *txPipe) stopped() bool {
 
 // after runs after each send of the encoder: its retirements go after what it handed off.
 func (t *txPipe) after() {
+	if t.dead {
+		clear(t.p.ret) // left to the collector
+		t.p.ret = t.p.ret[:0]
+		return
+	}
 	m := t.cur
 	m.retire = append(m.retire, t.p.ret...)
 	clear(t.p.ret)
@@ -170,6 +185,7 @@ func (t *txPipe) run(x *encPath) {
 			}
 			t.freeSlot <- s
 		}
+		t.wg.Add(1)
 		go t.readLoop()
 		t.encodeLoop(x)
 	} else {
@@ -179,10 +195,11 @@ func (t *txPipe) run(x *encPath) {
 		t.after()
 	}
 	close(t.fullMsg)
-	t.wg.Wait()
+	t.wg.Wait() // the writer, and -pipeline-tx 3's reader: done means every stage has ended
 }
 
 func (t *txPipe) readLoop() {
+	defer t.wg.Done()
 	defer close(t.fullSlot)
 	for {
 		var s *txSlot

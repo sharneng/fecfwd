@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -257,5 +258,93 @@ func TestTxPipeReapDropsQueued(t *testing.T) {
 		out.Close()
 		sink.Close()
 		feed.Close()
+	}
+}
+
+// Stopped with every other message queued, a handoff of several messages (a writer batch holds
+// up to 4*batch) drops them: it neither blocks on the full queue nor allocates (review of #48).
+func TestTxPipeReapDuringMultiMessageHandoff(t *testing.T) {
+	for _, before := range []bool{true, false} { // stop before the handoff, or while it waits
+		stop := make(chan struct{})
+		p := newTxPipe(sock{}, newWriter(sock{}, nil), &pool{}, stop)
+		for len(p.freeMsg) > 0 {
+			p.fullMsg <- <-p.freeMsg
+		}
+		ms := make([]ipv4.Message, 2*batch+1)
+		for i := range ms {
+			ms[i].Buffers = [][]byte{{1}}
+		}
+		if before {
+			close(stop)
+		}
+		done := make(chan struct{})
+		go func() { p.WriteBatch(ms, 0); p.after(); close(done) }()
+		if !before {
+			time.Sleep(20 * time.Millisecond) // blocked waiting for a free message
+			close(stop)
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatalf("before %v: the stopped handoff blocked", before)
+		}
+		want := pipeMsgs - 1 // the queued ones
+		if !before {
+			want = pipeMsgs // and the full one published before the wait
+		}
+		if !p.dead || p.cur != nil || len(p.fullMsg) != want {
+			t.Fatalf("before %v: dead %v cur %v queued %d, want %d", before, p.dead, p.cur != nil, len(p.fullMsg), want)
+		}
+	}
+}
+
+// stopAfterFirst stops the session during the first physical send call, then reports a partial
+// prefix or an error for the rest of the batch.
+type stopAfterFirst struct {
+	stop  chan struct{}
+	err   bool
+	calls int
+}
+
+func (w *stopAfterFirst) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
+	w.calls++
+	if w.calls == 1 {
+		close(w.stop)
+		if w.err {
+			return 0, syscall.ENOBUFS
+		}
+		return 1, nil
+	}
+	return len(ms), nil
+}
+
+// A send call under way when the session is reaped finishes, but no new one starts: neither for
+// the rest of a partial sendmmsg nor after an abandoned message (review of #48). The inline
+// writer (no halt) still sends everything.
+func TestTxPipeNoSendCallAfterReap(t *testing.T) {
+	for _, e := range []bool{false, true} {
+		stop := make(chan struct{})
+		w := newWriter(sock{}, nil)
+		bw := &stopAfterFirst{stop: stop, err: e}
+		w.bw = bw
+		p := newTxPipe(sock{}, w, &pool{}, stop)
+		p.cur.b = append(p.cur.b, []byte{1}, []byte{2}, []byte{3})
+		p.cur.to = append(p.cur.to, nil, nil, nil)
+		p.fullMsg <- p.cur
+		close(p.fullMsg)
+		p.wg.Add(1)
+		p.writeLoop()
+		if bw.calls != 1 {
+			t.Fatalf("err %v: %d send calls: one started after stop", e, bw.calls)
+		}
+	}
+	w := newWriter(sock{}, nil)
+	bw := &stopAfterFirst{stop: make(chan struct{})}
+	w.bw = bw
+	w.add([]byte{1}, nil)
+	w.add([]byte{2}, nil)
+	w.flush()
+	if bw.calls != 2 {
+		t.Fatalf("inline writer: %d send calls, want 2", bw.calls)
 	}
 }

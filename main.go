@@ -181,8 +181,9 @@ type writer struct {
 	called   func(start, end int64, n int, flags byte)
 	// -pipeline-tx: the encoding stage's writer, whose "send" hands packets to the writing stage;
 	// that stage's writer counts them out
-	handoff bool // -pipeline-tx: hands packets to the writing stage; no ctr.out
-	wraps   bool // handoff: the writing stage wraps (-k): charge the obfs overhead
+	handoff bool        // -pipeline-tx: hands packets to the writing stage; no ctr.out
+	wraps   bool        // handoff: the writing stage wraps (-k): charge the obfs overhead
+	halt    func() bool // -pipeline-tx's wire writer: true once reaped; no new send call starts
 }
 
 // addAt is add for a message queued since at (ns, w.clock).
@@ -281,6 +282,9 @@ func (w *writer) flush() {
 	}
 	retried := -1 // the message already sent again after a socket error
 	for off := 0; off < w.n; {
+		if w.halt != nil && w.halt() {
+			break // -pipeline-tx: the session was reaped; the rest is dropped (a call under way finished)
+		}
 		var t, end int64
 		if w.enq != nil {
 			t = w.clock()
