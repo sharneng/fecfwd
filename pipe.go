@@ -267,7 +267,7 @@ func (p *rxPipe) readLoop() {
 		p.rslot = nil
 		p.fullSlot <- s // room for every slot: never blocks
 		if pm != nil {
-			pm.slots.observe(int64(len(p.fullSlot)))
+			pm.slots.set(int64(len(p.fullSlot)))
 		}
 		prof.done(1)
 	}
@@ -332,7 +332,7 @@ func (p *rxPipe) publish() bool {
 	p.fullMsg <- m // room for every message: never blocks
 	p.cur = nil
 	if pm != nil {
-		pm.msgs.observe(int64(len(p.fullMsg)))
+		pm.msgs.set(int64(len(p.fullMsg)))
 	}
 	t := p.dprof.mark()
 	defer p.dprof.add(phOut, t) // waiting for a free message: the writer is behind
@@ -393,6 +393,9 @@ func (p *rxPipe) decode(s *rxSlot) bool {
 	// packet that may point at it.
 	d := p.x.d
 	m := p.cur
+	if pm != nil {
+		pm.dpend.observe(int64(len(d.p.pending) + len(retire)))
+	}
 	for _, x := range d.p.pending {
 		m.retire = append(m.retire, x.b)
 	}
@@ -421,11 +424,17 @@ func (p *rxPipe) writeLoop() {
 			return
 		}
 		t = prof.add(phIn, t)
+		if pm != nil {
+			pm.msgAge.add(t - ms[0].pub)
+		}
 	more: // send whatever else is queued in the same flush
 		for len(ms) < pipeGather {
 			select {
 			case m := <-p.fullMsg:
 				ms = append(ms, m)
+				if pm != nil {
+					pm.msgAge.add(mono() - m.pub) // at its own pickup: never before its publish
+				}
 			default:
 				break more
 			}
@@ -434,7 +443,6 @@ func (p *rxPipe) writeLoop() {
 		var pkts, bytes, retired int64
 		for _, m := range ms {
 			if pm != nil {
-				pm.msgAge.add(t - m.pub)
 				pkts, bytes, retired = pkts+int64(len(m.b)), bytes+int64(m.bytes), retired+int64(len(m.retire))
 				for j, b := range m.b {
 					p.w.addAt(b, m.to[j], m.at[j]) // settles at its send call: read->settle latency
@@ -450,6 +458,10 @@ func (p *rxPipe) writeLoop() {
 		}
 		p.w.flush()
 		prof.add(phIO, t)
+		if pm != nil { // before any of these messages can be published again
+			pm.qbytes.add(-bytes)
+			pm.retired.add(-retired)
+		}
 		for _, m := range ms {
 			p.sp.give(m.retire)
 			clear(m.b)
@@ -457,10 +469,6 @@ func (p *rxPipe) writeLoop() {
 			clear(m.retire)
 			m.b, m.to, m.retire, m.at, m.bytes = m.b[:0], m.to[:0], m.retire[:0], m.at[:0], 0
 			p.freeMsg <- m // room for every message: never blocks
-		}
-		if pm != nil {
-			pm.qbytes.add(-bytes)
-			pm.retired.add(-retired)
 		}
 		p.wcur = nil
 		prof.done(len(ms))

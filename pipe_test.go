@@ -388,7 +388,7 @@ func TestPipeProf(t *testing.T) {
 	waitFor(t, "all packets", func() bool { return g.rec.count() >= want })
 	line := profLine()
 	g.ledger(t, g.p.close(g.src))
-	for _, f := range []string{" rd cpu ", " dec cpu ", " wr cpu ", "| handoff batch avg ", "| hw batches ", fmt.Sprintf("| read-settle p50 ")} {
+	for _, f := range []string{" rd cpu ", " dec cpu ", " wr cpu ", "| handoff batch avg ", "| hw batches-queued ", fmt.Sprintf("| read-settle p50 ")} {
 		if !strings.Contains(line, f) {
 			t.Fatalf("no %q in %q", f, line)
 		}
@@ -399,4 +399,37 @@ func TestPipeProf(t *testing.T) {
 	if pm.qbytes.cur.Load() != 0 || pm.retired.cur.Load() != 0 {
 		t.Fatalf("bytes %d retired %d left after the drain", pm.qbytes.cur.Load(), pm.retired.cur.Load())
 	}
+}
+
+// A queue that stays full across stats lines reads full in each (Ezra's #47 re-review), and
+// handoff ages are never negative.
+func TestPipeProfFullQueue(t *testing.T) {
+	old := pm
+	pm = &pipeMetrics{}
+	t.Cleanup(func() { pm = old })
+	g := newPipeRig(t, 3, true)
+	g.p.start()
+	var once sync.Once
+	stop := func() [][]byte {
+		var b [][]byte
+		once.Do(func() { b = g.p.close(g.src) })
+		return b
+	}
+	t.Cleanup(func() { stop() }) // before pm is restored
+	g.send(t, pipeWire(100, 10))
+	// the writer holds its flush at the gate; the decoder runs out of free messages
+	waitFor(t, "the decoder to block", func() bool { return len(g.p.freeMsg) == 0 && len(g.p.fullMsg) > 0 })
+	n := len(g.p.fullMsg)
+	for i := range 2 {
+		line := profLine()
+		if !strings.Contains(line, fmt.Sprintf("msgs-queued %d ", n)) {
+			t.Fatalf("line %d, want msgs-queued %d: %q", i, n, line)
+		}
+	}
+	close(g.rec.gate)
+	time.Sleep(20 * time.Millisecond)
+	if strings.Contains(profLine(), "avg -") {
+		t.Fatal("negative handoff age")
+	}
+	g.ledger(t, stop())
 }

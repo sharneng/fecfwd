@@ -11,10 +11,14 @@ package main
 //   - io:  the read (including waiting for packets) or the send (including gathering).
 //
 // Pipeline-wide, since the last stats line:
-//   - handoff: read->decoder pickup per batch, publish->writer pickup per message (avg, max);
-//   - high-water: read batches queued, messages queued, bytes published and not yet sent,
-//     retired buffers not yet given back (detached from the decoder's ring), packets in the
-//     decoder's message at publish, packets in the writer's flush;
+//   - handoff: read->decoder pickup per batch, publish->writer pickup per message, each at its
+//     own pickup (avg, max);
+//   - high-water: read batches queued, messages queued (both seeded with the length at the
+//     line, so a queue that stays full reads full); bytes, and retired buffers, in messages
+//     published and not yet sent (the writer's flush included); buffers the decoder let go of
+//     within a batch, before they're published with it; packets in the decoder's message at
+//     publish and in the writer's flush. A retired buffer counts in dec-pending, then in
+//     msg-retired until the writer gives it back;
 //   - latency, read->settle per packet: from the read of the batch that released it (for a
 //     rebuilt packet, the batch that completed its block) to the start of the send call that
 //     settled it (sent or given up), p50/p99/max. The inline loop measures it the same way.
@@ -115,28 +119,39 @@ func (s *stageProf) done(n int) {
 	s.n.Add(int64(n))
 }
 
-// dist is a running sum, count and max, taken and reset by each stats line.
-type dist struct{ sum, n, max atomic.Int64 }
-
-func (d *dist) add(v int64) {
-	d.sum.Add(v)
-	d.n.Add(1)
-	for m := d.max.Load(); v > m && !d.max.CompareAndSwap(m, v); m = d.max.Load() {
-	}
+// dist is a running sum, count and max, taken and reset together by each stats line.
+type dist struct {
+	mu          sync.Mutex
+	sum, n, max int64
 }
 
-func (d *dist) take() (avg, max int64) {
-	s, n, m := d.sum.Swap(0), d.n.Swap(0), d.max.Swap(0)
-	if n > 0 {
-		avg = s / n
+func (d *dist) add(v int64) {
+	d.mu.Lock()
+	d.sum, d.n, d.max = d.sum+v, d.n+1, max(d.max, v)
+	d.mu.Unlock()
+}
+
+func (d *dist) take() (avg, mx int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.n > 0 {
+		avg = d.sum / d.n
 	}
-	return avg, m
+	mx = d.max
+	d.sum, d.n, d.max = 0, 0, 0
+	return avg, mx
 }
 
 // gauge is a level with its high-water mark since the last stats line.
 type gauge struct{ cur, hw atomic.Int64 }
 
 func (g *gauge) add(d int64) int64 { return g.cur.Add(d) }
+
+// set records a level read directly (a queue's length).
+func (g *gauge) set(v int64) {
+	g.cur.Store(v)
+	g.observe(v)
+}
 func (g *gauge) observe(v int64) {
 	for m := g.hw.Load(); v > m && !g.hw.CompareAndSwap(m, v); m = g.hw.Load() {
 	}
@@ -200,9 +215,13 @@ func (h *hist) take() (p50, p99, mx, n int64) {
 }
 
 type pipeMetrics struct {
-	slotAge, msgAge                             dist
-	slots, msgs, qbytes, retired, unpub, wrPkts gauge
-	lat                                         hist
+	slotAge, msgAge dist
+	// slots, msgs: queue lengths (set). qbytes, retired: bytes and retired buffers in published
+	// messages until the writer has sent them (add). dpend: buffers the decoder let go of in a
+	// batch, before they're published with it. unpub, wrPkts: packets in the decoder's message
+	// at publish, in the writer's flush (observe only).
+	slots, msgs, qbytes, retired, dpend, unpub, wrPkts gauge
+	lat                                                hist
 }
 
 // latency makes w measure read->settle: its packets are added with their read time (addAt),
@@ -260,8 +279,11 @@ func profLine() string {
 		sa, sm := pm.slotAge.take()
 		ma, mm := pm.msgAge.take()
 		s += fmt.Sprintf(" | handoff batch avg %s max %s msg avg %s max %s", us(sa), us(sm), us(ma), us(mm))
-		s += fmt.Sprintf(" | hw batches %d msgs %d bytes %d retired %d unpub %d wr %d",
-			pm.slots.take(), pm.msgs.take(), pm.qbytes.take(), pm.retired.take(), pm.unpub.take(), pm.wrPkts.take())
+		// queue lengths as they are now, so a queue that stays full reads full
+		pm.slots.set(int64(len(p.fullSlot)))
+		pm.msgs.set(int64(len(p.fullMsg)))
+		s += fmt.Sprintf(" | hw batches-queued %d msgs-queued %d msg-bytes %d msg-retired %d dec-pending %d dec-msg-pkts %d wr-pkts %d",
+			pm.slots.take(), pm.msgs.take(), pm.qbytes.take(), pm.retired.take(), pm.dpend.take(), pm.unpub.take(), pm.wrPkts.take())
 	}
 	if p50, p99, mx, n := pm.lat.take(); n > 0 {
 		s += fmt.Sprintf(" | read-settle p50 %s p99 %s max %s n %d", us(p50), us(p99), us(mx), n)
