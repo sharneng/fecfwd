@@ -527,17 +527,22 @@ func client(k, mmin, mmax int) {
 	r := newReader(remote, 0)
 	w := newWriter(local, nil)
 	var to net.Addr
+	var at int64 // -pipe-prof: the batch's read time
 	out := func(b []byte) { w.add(b, to) }
+	if pm != nil {
+		pm.latency(w)
+		out = func(b []byte) { w.addAt(b, to, at) }
+	}
 	took := func(i int, kept bool) {
 		if kept {
 			r.take(i)
 		}
 	}
-	prof := profStage(pipeInline)
+	prof := profStage("inline")
 	for {
-		prof.wait()
+		t := prof.mark()
 		n, err := r.read(p)
-		prof.busy()
+		t = prof.add(phIO, t)
 		if err != nil {
 			if r.s.readErr(err) {
 				continue
@@ -551,9 +556,15 @@ func client(k, mmin, mmax int) {
 		} else {
 			continue
 		}
-		x.batch(r.msgs[:n], r.bufs, time.Now(), traceNow(), out, took)
+		now := time.Now()
+		if pm != nil {
+			at = monoAt(now)
+		}
+		x.batch(r.msgs[:n], r.bufs, now, traceNow(), out, took)
+		t = prof.mark()
 		w.flush()
 		x.rw.flush()
+		prof.add(phIO, t)
 		p.release()
 		prof.done(1)
 	}
@@ -985,6 +996,7 @@ func main() {
 	setMaxPayload(*fMaxPkt)
 	paceSetup()
 	check(parsePipeline())
+	pipeProfSetup()
 	if pipeMode > 1 && !*fClient {
 		log.Fatalf("-pipeline %s: client only (-c) for now", *fPipeline)
 	}

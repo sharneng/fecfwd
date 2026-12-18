@@ -34,19 +34,16 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/ipv4"
-	"golang.org/x/sys/unix"
 )
 
 var (
 	fPipeline = flag.String("pipeline", "off", "client: run the decode direction (server -> WireGuard) as goroutines: off, 2 (read+decode | write) or 3 (read | decode | write) (issue #46)")
-	fPipeProf = flag.Bool("pipe-prof", false, "TEST ONLY: lock the decode direction's goroutines to threads and add their CPU and wait shares to the stats line (issue #46)")
 )
 
 var pipeMode int // 0/1: off; 2 or 3: stages (from -pipeline)
@@ -125,6 +122,7 @@ type rxSlot struct {
 	to   *net.UDPAddr // WireGuard's endpoint, sampled after the read
 	now  time.Time
 	tnow int64
+	at   int64 // -pipe-prof: now on the profiling clock (mono)
 }
 
 // rxMsg is packets for the writer to send, then buffers to retire.
@@ -132,6 +130,11 @@ type rxMsg struct {
 	b      [][]byte
 	to     []net.Addr
 	retire [][]byte
+	// -pipe-prof: per packet, the read time (mono) of the batch that released it; when the
+	// message was published, and its bytes
+	at    []int64
+	pub   int64
+	bytes int
 }
 
 type rxPipe struct {
@@ -156,6 +159,8 @@ type rxPipe struct {
 	// the reader's slot (and, in -pipeline 2, the decoder's), reclaimed after stop
 	rslot *rxSlot
 	wcur  []*rxMsg // the writer's, while sending
+
+	dprof *stageProf // the decoding stage's (-pipe-prof; nil: off)
 }
 
 var curPipe atomic.Pointer[rxPipe]
@@ -173,7 +178,10 @@ func newRxPipe(stages int, src sock, w *writer, x *rxPath, sp *spool, peer func(
 		p.freeSlot <- s
 	}
 	for range pipeMsgs {
-		p.freeMsg <- &rxMsg{b: make([][]byte, 0, batch), to: make([]net.Addr, 0, batch)}
+		p.freeMsg <- &rxMsg{b: make([][]byte, 0, batch), to: make([]net.Addr, 0, batch), at: make([]int64, 0, batch)}
+	}
+	if pm != nil {
+		pm.latency(w)
 	}
 	return p
 }
@@ -231,6 +239,9 @@ func (p *rxPipe) fill(s *rxSlot) bool {
 			continue // as without -pipeline: nowhere to send yet
 		}
 		s.n, s.to, s.now, s.tnow = n, a, time.Now(), traceNow()
+		if pm != nil {
+			s.at = monoAt(s.now)
+		}
 		return true
 	}
 }
@@ -240,20 +251,24 @@ func (p *rxPipe) readLoop() {
 	prof := profStage("rd")
 	for {
 		var s *rxSlot
-		prof.wait()
+		t := prof.mark()
 		select {
 		case s = <-p.freeSlot:
 		case <-p.stop:
 			return
 		}
+		t = prof.add(phOut, t) // waiting for a free slot: the decoder is behind
 		p.rslot = s
 		ok := p.fill(s)
-		prof.busy()
+		prof.add(phIO, t) // the read, and waiting for packets
 		if !ok {
 			return
 		}
 		p.rslot = nil
 		p.fullSlot <- s // room for every slot: never blocks
+		if pm != nil {
+			pm.slots.observe(int64(len(p.fullSlot)))
+		}
 		prof.done(1)
 	}
 }
@@ -261,15 +276,18 @@ func (p *rxPipe) readLoop() {
 func (p *rxPipe) decodeLoop() {
 	defer p.wg.Done()
 	prof := profStage("dec")
+	p.dprof = prof
 	for {
 		var s *rxSlot
-		prof.wait()
+		t := prof.mark()
 		select {
 		case s = <-p.fullSlot:
 		case <-p.stop:
 			return
 		}
-		prof.busy()
+		if t = prof.add(phIn, t); pm != nil {
+			pm.slotAge.add(t - s.at)
+		}
 		p.slot = s
 		if !p.decode(s) {
 			return
@@ -284,12 +302,13 @@ func (p *rxPipe) decodeLoop() {
 func (p *rxPipe) readDecodeLoop() {
 	defer p.wg.Done()
 	prof := profStage("rd+dec")
+	p.dprof = prof
 	s := <-p.freeSlot
 	p.slot = s
 	for {
-		prof.wait()
+		t := prof.mark()
 		ok := p.fill(s)
-		prof.busy()
+		prof.add(phIO, t)
 		if !ok || !p.decode(s) {
 			return
 		}
@@ -300,8 +319,23 @@ func (p *rxPipe) readDecodeLoop() {
 // publish sends the message being filled to the writer and takes a free one; false: stopped
 // (the message is held, for reclaim).
 func (p *rxPipe) publish() bool {
-	p.fullMsg <- p.cur // room for every message: never blocks
+	m := p.cur
+	if pm != nil {
+		m.pub = mono()
+		for _, b := range m.b {
+			m.bytes += len(b)
+		}
+		pm.unpub.observe(int64(len(m.b)))
+		pm.qbytes.observe(pm.qbytes.add(int64(m.bytes)))
+		pm.retired.observe(pm.retired.add(int64(len(m.retire))))
+	}
+	p.fullMsg <- m // room for every message: never blocks
 	p.cur = nil
+	if pm != nil {
+		pm.msgs.observe(int64(len(p.fullMsg)))
+	}
+	t := p.dprof.mark()
+	defer p.dprof.add(phOut, t) // waiting for a free message: the writer is behind
 	select {
 	case p.cur = <-p.freeMsg:
 		return true
@@ -329,6 +363,9 @@ func (p *rxPipe) decode(s *rxSlot) bool {
 		}
 		p.cur.b = append(p.cur.b, b)
 		p.cur.to = append(p.cur.to, s.to)
+		if pm != nil {
+			p.cur.at = append(p.cur.at, s.at) // rebuilt packets too: the batch that completed them
+		}
 		emitted = true
 	}
 	var retire [][]byte
@@ -345,6 +382,11 @@ func (p *rxPipe) decode(s *rxSlot) bool {
 	}
 	p.x.batch(s.msgs[:s.n], s.bufs, s.now, s.tnow, out, took)
 	if p.dead {
+		// Late-data buffers this batch already took out of the slot: hand them to the decoder's
+		// pool, where reclaim finds them (no stage runs by then).
+		for _, b := range retire {
+			p.x.d.p.put(b)
+		}
 		return false
 	}
 	// What the decoder let go of (evicted, completed and rebuilt blocks) goes last, after every
@@ -371,14 +413,14 @@ func (p *rxPipe) writeLoop() {
 	prof := profStage("wr")
 	ms := make([]*rxMsg, 0, pipeMsgs)
 	for {
-		prof.wait()
+		t := prof.mark()
 		select {
 		case m := <-p.fullMsg:
 			ms = append(ms, m)
 		case <-p.stop:
 			return
 		}
-		prof.busy()
+		t = prof.add(phIn, t)
 	more: // send whatever else is queued in the same flush
 		for len(ms) < pipeGather {
 			select {
@@ -389,19 +431,36 @@ func (p *rxPipe) writeLoop() {
 			}
 		}
 		p.wcur = ms
+		var pkts, bytes, retired int64
 		for _, m := range ms {
+			if pm != nil {
+				pm.msgAge.add(t - m.pub)
+				pkts, bytes, retired = pkts+int64(len(m.b)), bytes+int64(m.bytes), retired+int64(len(m.retire))
+				for j, b := range m.b {
+					p.w.addAt(b, m.to[j], m.at[j]) // settles at its send call: read->settle latency
+				}
+				continue
+			}
 			for j, b := range m.b {
 				p.w.add(b, m.to[j])
 			}
 		}
+		if pm != nil {
+			pm.wrPkts.observe(pkts)
+		}
 		p.w.flush()
+		prof.add(phIO, t)
 		for _, m := range ms {
 			p.sp.give(m.retire)
 			clear(m.b)
 			clear(m.to)
 			clear(m.retire)
-			m.b, m.to, m.retire = m.b[:0], m.to[:0], m.retire[:0]
+			m.b, m.to, m.retire, m.at, m.bytes = m.b[:0], m.to[:0], m.retire[:0], m.at[:0], 0
 			p.freeMsg <- m // room for every message: never blocks
+		}
+		if pm != nil {
+			pm.qbytes.add(-bytes)
+			pm.retired.add(-retired)
 		}
 		p.wcur = nil
 		prof.done(len(ms))
@@ -441,7 +500,7 @@ func (p *rxPipe) reclaim() [][]byte {
 			return
 		}
 		all = append(all, m.retire...)
-		m.b, m.to, m.retire = m.b[:0], m.to[:0], m.retire[:0]
+		m.b, m.to, m.retire, m.at = m.b[:0], m.to[:0], m.retire[:0], m.at[:0]
 	}
 	slot(p.rslot)
 	if p.slot != p.rslot {
@@ -489,88 +548,4 @@ func pipeLine() string {
 		s = fmt.Sprintf(" | pipe bufs %d free %d slots-queued %d msgs-queued %d", made, free, len(p.fullSlot), len(p.fullMsg))
 	}
 	return s + profLine()
-}
-
-// ------------------------------------------------------------ -pipe-prof
-
-const pipeInline = "inline"
-
-type stageProf struct {
-	name           string
-	cpu, waitNs, n atomic.Int64
-	t0, c0         int64 // wall time a wait began; thread CPU at the last done
-	lcpu, lwait, l int64 // at the last stats line (the stats goroutine's)
-}
-
-var (
-	profMu     sync.Mutex
-	profStages []*stageProf
-	profLast   time.Time
-)
-
-// profStage locks the calling goroutine to its thread and starts measuring it as stage name
-// (nil without -pipe-prof: all methods are no-ops).
-func profStage(name string) *stageProf {
-	if !*fPipeProf {
-		return nil
-	}
-	runtime.LockOSThread()
-	s := &stageProf{name: name, c0: threadCPU()}
-	profMu.Lock()
-	profStages = append(profStages, s)
-	if profLast.IsZero() {
-		profLast = time.Now()
-	}
-	profMu.Unlock()
-	return s
-}
-
-func threadCPU() int64 {
-	var ts unix.Timespec
-	if unix.ClockGettime(unix.CLOCK_THREAD_CPUTIME_ID, &ts) != nil {
-		return 0
-	}
-	return ts.Nano()
-}
-
-func (s *stageProf) wait() {
-	if s != nil {
-		s.t0 = time.Now().UnixNano()
-	}
-}
-
-func (s *stageProf) busy() {
-	if s != nil {
-		s.waitNs.Add(time.Now().UnixNano() - s.t0)
-	}
-}
-
-func (s *stageProf) done(n int) {
-	if s != nil {
-		c := threadCPU()
-		s.cpu.Add(c - s.c0)
-		s.c0 = c
-		s.n.Add(int64(n))
-	}
-}
-
-// profLine: per stage, since the last line, CPU and wait as % of wall time, and batches.
-func profLine() string {
-	profMu.Lock()
-	defer profMu.Unlock()
-	if len(profStages) == 0 {
-		return ""
-	}
-	now := time.Now()
-	wall := now.Sub(profLast).Nanoseconds()
-	profLast = now
-	s := " | prof"
-	for _, st := range profStages {
-		c, w, n := st.cpu.Load(), st.waitNs.Load(), st.n.Load()
-		if wall > 0 {
-			s += fmt.Sprintf(" %s cpu %d%% wait %d%% n %d", st.name, 100*(c-st.lcpu)/wall, 100*(w-st.lwait)/wall, n-st.l)
-		}
-		st.lcpu, st.lwait, st.l = c, w, n
-	}
-	return s
 }

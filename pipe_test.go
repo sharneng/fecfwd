@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -290,4 +291,112 @@ func TestPipeExpandedBatch(t *testing.T) {
 	want := len(inlineOut(t, wire, g.tx.LocalAddr().(*net.UDPAddr)))
 	waitFor(t, "all packets", func() bool { return g.rec.count() >= want })
 	g.ledger(t, g.p.close(g.src))
+}
+
+// Ezra's review of #47: 64 real input datagrams emit 65 outputs, because the final parity repairs two data
+// shards. An earlier late-data output retires its input before the stop boundary;
+// stop then comes while the decoder publishes mid-batch, and reclaim must still find that buffer.
+func TestPipeStopMidBatchKeepsRetirements(t *testing.T) {
+	g := newPipeRig(t, 3, false)
+	p := g.p
+	p.cur = <-p.freeMsg
+	for len(p.freeMsg) > 0 {
+		p.fullMsg <- <-p.freeMsg
+	} // all other message slots are held by the blocked writer/queue
+	s := <-p.freeSlot
+	p.slot = s
+	s.n = batch
+	s.to = g.peer.Load()
+	s.now = time.Now()
+	d := p.x.d
+	d.started = true
+	d.top = 100
+	d.ring[1] = block{seq: 1, used: true, evicted: true}
+	e := newEncoder(3, 2, 100, &pool{}, nil)
+	var wire [][]byte
+	for range 3 {
+		b := make([]byte, bufSize)
+		e.add(b, 4, func(x []byte) { wire = append(wire, bytes.Clone(x)) })
+	}
+	if len(wire) != 5 {
+		t.Fatalf("got %d shards", len(wire))
+	}
+	for _, i := range []int{0, 3} {
+		b := d.p.get()
+		copy(b, wire[i])
+		if !d.packet(b, len(wire[i]), func([]byte) {}) {
+			t.Fatal("seed not kept")
+		}
+	}
+	from := g.tx.LocalAddr().(*net.UDPAddr)
+	for i := range batch {
+		b := p.rp.get()
+		s.bufs[i] = b
+		s.msgs[i].Addr = from
+		if i == batch-1 {
+			copy(b, wire[4])
+			s.msgs[i].N = len(wire[4])
+			continue
+		}
+		seq := uint32(100 + i)
+		if i == 0 {
+			seq = 1
+		}
+		s.msgs[i].N = hdrLen + 4
+		b[0] = tData
+		binary.BigEndian.PutUint32(b[1:5], seq)
+		b[5] = 0
+		binary.BigEndian.PutUint16(b[6:8], 4)
+	}
+	close(p.stop)
+	if p.decode(s) {
+		t.Fatal("expected stopped publication")
+	}
+	g.ledger(t, p.reclaim())
+}
+
+func TestHistBuckets(t *testing.T) {
+	for v := int64(0); v < 1<<20; v += 1 + v/7 {
+		i := histBucket(v)
+		if lo := histLow(i); lo > v || (i+1 < 256 && histLow(i+1) <= v) {
+			t.Fatalf("%d in bucket %d [%d, %d)", v, i, lo, histLow(i+1))
+		}
+	}
+	var h hist
+	for v := int64(1); v <= 1000; v++ {
+		h.add(v * 1000)
+	}
+	p50, p99, mx, n := h.take()
+	if n != 1000 || mx != 1e6 || p50 < 440e3 || p50 > 500e3 || p99 < 860e3 || p99 > 990e3 {
+		t.Fatalf("p50 %d p99 %d max %d n %d", p50, p99, mx, n)
+	}
+}
+
+// With -pipe-prof, every sent packet gets a read->settle latency, and the stats line reports
+// stages, handoffs, high-water marks and latency.
+func TestPipeProf(t *testing.T) {
+	old := pm
+	pm = &pipeMetrics{}
+	t.Cleanup(func() { pm = old })
+	g := newPipeRig(t, 3, false)
+	g.rec.slow = 200 * time.Microsecond
+	wire := pipeWire(100, 10)
+	want := len(inlineOut(t, wire, g.tx.LocalAddr().(*net.UDPAddr)))
+	g.p.start()
+	profLine() // start the interval
+	g.send(t, wire)
+	waitFor(t, "all packets", func() bool { return g.rec.count() >= want })
+	line := profLine()
+	g.ledger(t, g.p.close(g.src))
+	for _, f := range []string{" rd cpu ", " dec cpu ", " wr cpu ", "| handoff batch avg ", "| hw batches ", fmt.Sprintf("| read-settle p50 ")} {
+		if !strings.Contains(line, f) {
+			t.Fatalf("no %q in %q", f, line)
+		}
+	}
+	if !strings.Contains(line, fmt.Sprintf(" n %d", want)) {
+		t.Fatalf("latency count isn't %d packets: %q", want, line)
+	}
+	if pm.qbytes.cur.Load() != 0 || pm.retired.cur.Load() != 0 {
+		t.Fatalf("bytes %d retired %d left after the drain", pm.qbytes.cur.Load(), pm.retired.cur.Load())
+	}
 }
