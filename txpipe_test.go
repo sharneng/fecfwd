@@ -6,6 +6,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/sharneng/fecfwd/internal/pace"
 )
 
 // txRun feeds count packets through an encode loop (-pipeline-tx mode) on loopback sockets and
@@ -101,6 +103,32 @@ func TestTxPipeShortBlock(t *testing.T) {
 		got := txRun(t, mode, 25, false)
 		if len(got) <= 25+10 {
 			t.Fatalf("mode %d: %d packets: the short block's parity is missing", mode, len(got))
+		}
+	}
+}
+
+// With -pace the encoder releases buffers by mark (releaseTo) as the pacer lets packets go:
+// the pipelined loops still send exactly what the inline loop sends.
+func TestTxPipePacedMatchesInline(t *testing.T) {
+	old, oldCfg := *fTimeout, paceCfg
+	*fTimeout = time.Hour
+	// 200 Mbit/s with a small burst: the queue holds packets across reads
+	paceCfg = &pace.Config{Rate: 25e6, Burst: float64(bufSize + obfsOvh + pace.IPUDP), MaxAge: int64(time.Second), MaxBytes: 8 << 20}
+	defer func() { *fTimeout, paceCfg = old, oldCfg }()
+	const count = 3000
+	want := txRun(t, 1, count, false)
+	if len(want) != count+count/20*10 {
+		t.Fatalf("inline sent %d packets, want %d", len(want), count+count/20*10)
+	}
+	for _, mode := range []int{2, 3} {
+		got := txRun(t, mode, count, true)
+		if len(got) != len(want) {
+			t.Fatalf("mode %d: %d packets, want %d", mode, len(got), len(want))
+		}
+		for i := range want {
+			if !bytes.Equal(got[i], want[i]) {
+				t.Fatalf("mode %d: packet %d differs", mode, i)
+			}
 		}
 	}
 }
