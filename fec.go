@@ -74,6 +74,19 @@ type pool struct {
 	pending []pend
 	mark    uint64
 	src     *spool // -pipeline: refill from this shared pool, in chunks (nil: allocate)
+	// -pipeline-tx: a released buffer goes to ret, not free: a packet the writing stage has yet
+	// to send may point at it (the encoder hands ret on after the packets it has given up)
+	retire bool
+	ret    [][]byte
+}
+
+// freed is a released buffer: free to reuse, or retired.
+func (p *pool) freed(b []byte) {
+	if p.retire {
+		p.ret = append(p.ret, b)
+		return
+	}
+	p.free = append(p.free, b)
 }
 
 type pend struct {
@@ -99,8 +112,9 @@ var bufsMade atomic.Int64    // packet buffers ever allocated, all pools
 func (p *pool) put(b []byte) { p.pending = append(p.pending, pend{b, p.mark}) }
 func (p *pool) release() {
 	for _, x := range p.pending {
-		p.free = append(p.free, x.b)
+		p.freed(x.b)
 	}
+	clear(p.pending)
 	p.pending = p.pending[:0]
 }
 
@@ -108,7 +122,7 @@ func (p *pool) release() {
 func (p *pool) releaseTo(sent uint64) {
 	i := 0
 	for i < len(p.pending) && p.pending[i].mark <= sent {
-		p.free = append(p.free, p.pending[i].b)
+		p.freed(p.pending[i].b)
 		i++
 	}
 	if i > 0 {

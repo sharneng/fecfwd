@@ -108,7 +108,7 @@ type sender struct {
 
 func newSender(w *writer, p *pool) *sender {
 	s := &sender{w: w, p: p, now: monoNow}
-	if w.ob != nil {
+	if w.ob != nil || w.wraps {
 		s.wrapOvh = obfsOvh
 	}
 	if paceCfg != nil {
