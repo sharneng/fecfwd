@@ -296,7 +296,7 @@ func TestPaceObsLateLoop(t *testing.T) {
 		arr[i] += base
 	}
 	rng := rand.New(rand.NewPCG(3, 4))
-	over0, past0 := octr.oversleepNS.Load(), octr.past.Load()
+	over0, late0, past0 := octr.oversleepNS.Load(), octr.lateWakeNS.Load(), octr.past.Load()
 	l.run(arr, size, func() int64 {
 		if rng.IntN(10) == 0 {
 			return rng.Int64N(12e6) // a stalled vCPU: up to 12 ms late
@@ -340,9 +340,12 @@ func TestPaceObsLateLoop(t *testing.T) {
 	if rp.LAll[6] == 0 || rp.LAll[tf.PhFlush] == 0 { // oversleep, flush
 		t.Fatalf("attribution %v", rp.LAll)
 	}
-	// Oversleep is one definition online and offline: the same total, to the ns.
+	// Oversleep and late wake are one definition each online and offline: the same totals, to the ns.
 	if on := octr.oversleepNS.Load() - over0; on != uint64(rp.PhaseTime[6]) || on == 0 {
 		t.Fatalf("oversleep online %d, offline %d", on, rp.PhaseTime[6])
+	}
+	if on := octr.lateWakeNS.Load() - late0; on != uint64(rp.PhaseTime[7]) || on == 0 {
+		t.Fatalf("late wake online %d, offline %d", on, rp.PhaseTime[7])
 	}
 	if octr.past.Load() == past0 {
 		t.Fatal("fixture has no wait whose deadline was already past")
@@ -621,17 +624,19 @@ func TestPaceObsOversleepBound(t *testing.T) {
 	o := &paceObs{s: &sender{now: func() int64 { return now }}}
 	const none = math.MinInt64
 	for _, tc := range []struct {
-		dl, slept int64 // dl: the deadline relative to the wait's start (none: no deadline)
-		how       uint32
-		want      uint64
+		dl, slept  int64 // dl: the deadline relative to the wait's start (none: no deadline)
+		how        uint32
+		over, late uint64
 	}{
-		{-9e6, 1000, tf.ReadDeadline, 1000}, // deadline 9 ms in the past
-		{500, 2000, tf.ReadDeadline, 1500},  // 500 ns to the deadline, woke 1500 late
-		{500, 2000, tf.ReadData, 0},         // data return: no oversleep
-		{5000, 2000, tf.ReadDeadline, 0},    // back before the deadline
-		{none, 2000, tf.ReadDeadline, 0},    // no deadline
+		{-9e6, 1000, tf.ReadDeadline, 1000, 0}, // deadline 9 ms in the past
+		{500, 2000, tf.ReadDeadline, 1500, 0},  // 500 ns to the deadline, woke 1500 late
+		{500, 2000, tf.ReadData, 0, 1500},      // data return past the deadline: late wake
+		{-9e6, 1000, tf.ReadError, 0, 1000},    // error return, deadline already past
+		{5000, 2000, tf.ReadDeadline, 0, 0},    // back before the deadline
+		{5000, 2000, tf.ReadData, 0, 0},
+		{none, 2000, tf.ReadData, 0, 0}, // no deadline
 	} {
-		over, wait := octr.oversleepNS.Load(), octr.phaseNS[tf.PhWait].Load()
+		over, late, wait := octr.oversleepNS.Load(), octr.lateWakeNS.Load(), octr.phaseNS[tf.PhWait].Load()
 		var dl time.Time
 		if tc.dl != none {
 			dl = monoStart.Add(time.Duration(now + tc.dl))
@@ -639,9 +644,9 @@ func TestPaceObsOversleepBound(t *testing.T) {
 		o.wait(dl)
 		now += tc.slept
 		o.read(tc.how)
-		got, w := octr.oversleepNS.Load()-over, octr.phaseNS[tf.PhWait].Load()-wait
-		if got != tc.want || got > w {
-			t.Errorf("deadline %d slept %d how %d: oversleep %d (want %d), wait %d", tc.dl, tc.slept, tc.how, got, tc.want, w)
+		got, gl, w := octr.oversleepNS.Load()-over, octr.lateWakeNS.Load()-late, octr.phaseNS[tf.PhWait].Load()-wait
+		if got != tc.over || gl != tc.late || got+gl > w {
+			t.Errorf("deadline %d slept %d how %d: oversleep %d late-wake %d (want %d, %d), wait %d", tc.dl, tc.slept, tc.how, got, gl, tc.over, tc.late, w)
 		}
 	}
 }

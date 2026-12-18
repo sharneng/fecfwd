@@ -267,14 +267,16 @@ func (o *Obs) take(r *tf.Record, t int64) bool {
 	return true
 }
 
-// Category indices for time and L attribution: the phases (tf.Ph*), plus oversleep, the part
-// of a wait after its deadline.
+// Category indices for time and L attribution: the phases (tf.Ph*), plus the part of a wait
+// past its deadline: oversleep when the read returned on the deadline, late wake when it
+// returned otherwise (data, an error, a close).
 const (
 	catOversleep = tf.PhErrSleep + 1
-	nCat         = catOversleep + 1
+	catLateWake  = catOversleep + 1
+	nCat         = catLateWake + 1
 )
 
-var catNames = [nCat]string{"?", "wait", "proc", "rel", "flush", "errsleep", "oversleep"}
+var catNames = [nCat]string{"?", "wait", "proc", "rel", "flush", "errsleep", "oversleep", "late-wake"}
 
 type segment struct {
 	from, to int64
@@ -290,12 +292,17 @@ func timeline(ph []Phase) []segment {
 		if c < 1 || c > tf.PhErrSleep {
 			c = 0
 		}
-		// A wait that the read ended on its deadline: the part past the deadline (from the
-		// wait's start if the deadline was already past) is oversleep. A wait that ended with
-		// data, an error or a close is all wait, as the live counter has it.
-		if c == tf.PhWait && ph[i].Arg != tf.WaitNone && ph[i+1].Ph == tf.PhProc && ph[i+1].Arg == tf.ReadDeadline {
+		// A wait with a deadline that a read return ended: the part past the deadline (from
+		// the wait's start if the deadline was already past) is oversleep when the read
+		// returned on the deadline, late wake when it returned otherwise, as the live counters
+		// have it. A wait the trace ends in (no return seen) stays wait.
+		if c == tf.PhWait && ph[i].Arg != tf.WaitNone && ph[i+1].Ph == tf.PhProc {
 			if d := a + int64(ph[i].Arg); d < b {
-				segs = append(segs, segment{a, d, c}, segment{d, b, catOversleep})
+				past := catLateWake
+				if ph[i+1].Arg == tf.ReadDeadline {
+					past = catOversleep
+				}
+				segs = append(segs, segment{a, d, c}, segment{d, b, past})
 				continue
 			}
 		}
@@ -566,7 +573,7 @@ func (rp *Report) Print(w io.Writer) {
 	for c := 1; c < nCat; c++ {
 		fmt.Fprintf(w, " %s %s", catNames[c], msStr(rp.PhaseTime[c]))
 	}
-	fmt.Fprintln(w, "  (oversleep: waiting past the read deadline, when the read returned on it)")
+	fmt.Fprintln(w, "  (past the read deadline: oversleep when the read returned on it, late-wake when it returned data, an error or a close)")
 	avg := int64(0)
 	if o.Calls > 0 {
 		avg = o.CallNS / int64(o.Calls)

@@ -32,6 +32,7 @@ var octr struct {
 	backlogNS, clipped atomic.Uint64 // clipped: bytes
 	phaseNS            [tf.PhErrSleep + 1]atomic.Uint64
 	oversleepNS        atomic.Uint64 // of wait: past the read deadline (or the wait's start, if later) when the read returned on it
+	lateWakeNS         atomic.Uint64 // of wait: the same span when the read returned otherwise (data, an error, a close)
 	past, errsleeps    atomic.Uint64 // reads whose deadline had passed already; error sleeps
 	calls, callNS      atomic.Uint64 // send calls of paced writers, their duration
 	callMaxNS          atomic.Int64  // since the last stats line
@@ -148,11 +149,16 @@ func (o *paceObs) wait(dl time.Time) {
 func (o *paceObs) read(how uint32) {
 	o.hold()
 	now := o.enter(tf.PhProc, how)
-	// Oversleep: the part of the wait past its deadline, when the read returned on it. It
-	// starts no earlier than the wait (a deadline already past counts from the wait's start),
-	// so it never exceeds the wait. pacelat splits the recorded wait the same way.
-	if from := max(o.dl, o.waitAt); how == tf.ReadDeadline && o.hasDl && now > from {
-		octr.oversleepNS.Add(uint64(now - from))
+	// The part of the wait past its deadline, starting no earlier than the wait (a deadline
+	// already past counts from the wait's start), so it never exceeds the wait: oversleep when
+	// the read returned on the deadline, late wake when it returned otherwise (it ran past the
+	// deadline anyway). pacelat splits the recorded wait the same way.
+	if from := max(o.dl, o.waitAt); o.hasDl && now > from {
+		if how == tf.ReadDeadline {
+			octr.oversleepNS.Add(uint64(now - from))
+		} else {
+			octr.lateWakeNS.Add(uint64(now - from))
+		}
 	}
 }
 
@@ -214,7 +220,7 @@ func (o *paceObs) called(start, end int64, n int, flags byte) {
 // ------------------------------------------------------------ the stats line
 
 var obs0 struct {
-	v     [9]uint64
+	v     [10]uint64
 	phase [tf.PhErrSleep + 1]uint64
 	sched []uint64
 }
@@ -224,9 +230,10 @@ func paceObsLine() string {
 	if !*fPaceObs || paceCfg == nil {
 		return ""
 	}
-	v := [9]uint64{octr.funded.Load(), octr.age.Load(), octr.size.Load(), octr.fundedBytes.Load(),
-		octr.backlogNS.Load(), octr.clipped.Load(), octr.oversleepNS.Load(), octr.calls.Load(), octr.callNS.Load()}
-	var d [9]uint64
+	v := [10]uint64{octr.funded.Load(), octr.age.Load(), octr.size.Load(), octr.fundedBytes.Load(),
+		octr.backlogNS.Load(), octr.clipped.Load(), octr.oversleepNS.Load(), octr.calls.Load(), octr.callNS.Load(),
+		octr.lateWakeNS.Load()}
+	var d [10]uint64
 	for i := range v {
 		d[i] = v[i] - obs0.v[i]
 	}
@@ -244,8 +251,8 @@ func paceObsLine() string {
 	}
 	s := fmt.Sprintf(" | paceobs released credit %d age %d size %d credit-bytes %d backlog %.1fms clipped %d bytes",
 		d[0], d[1], d[2], d[3], ms(d[4]), d[5])
-	s += fmt.Sprintf(" phase wait %.1f (oversleep %.1f) proc %.1f rel %.1f flush %.1f errsleep %.1f ms past %d errsleeps %d",
-		ms(ph[tf.PhWait]), ms(d[6]), ms(ph[tf.PhProc]), ms(ph[tf.PhRel]), ms(ph[tf.PhFlush]), ms(ph[tf.PhErrSleep]),
+	s += fmt.Sprintf(" phase wait %.1f (oversleep %.1f late-wake %.1f) proc %.1f rel %.1f flush %.1f errsleep %.1f ms past %d errsleeps %d",
+		ms(ph[tf.PhWait]), ms(d[6]), ms(d[9]), ms(ph[tf.PhProc]), ms(ph[tf.PhRel]), ms(ph[tf.PhFlush]), ms(ph[tf.PhErrSleep]),
 		octr.past.Swap(0), octr.errsleeps.Swap(0))
 	s += fmt.Sprintf(" calls %d avg %.1fµs max %.1fµs", d[7], avg, float64(octr.callMaxNS.Swap(0))/1e3)
 	p99, top := schedLatency()

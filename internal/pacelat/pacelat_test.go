@@ -425,31 +425,38 @@ func TestPaceRecordRoundTrip(t *testing.T) {
 	}
 }
 
-// The offline split matches the live counter: only a wait the read ended on its deadline has
-// oversleep, from the deadline or, if already past, the wait's start (review of #45).
+// The offline split matches the live counters: a wait's part past its deadline (from the
+// wait's start if the deadline was already past) is oversleep when the read returned on the
+// deadline and late wake when it returned otherwise (review of #45).
 func TestTimelineOversleep(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		arg  uint32 // the wait's time to its deadline
-		how  uint32
-		want int64 // oversleep
+		name       string
+		arg        uint32 // the wait's time to its deadline
+		how        uint32
+		over, late int64
 	}{
-		{"deadline return", 100, tf.ReadDeadline, 200},
-		{"data return past the deadline", 100, tf.ReadData, 0},
-		{"error return", 100, tf.ReadError, 0},
-		{"deadline already past", 0, tf.ReadDeadline, 300},
-		{"no deadline", tf.WaitNone, tf.ReadDeadline, 0},
+		{"deadline return", 100, tf.ReadDeadline, 200, 0},
+		{"data return past the deadline", 100, tf.ReadData, 0, 200},
+		{"error return past the deadline", 100, tf.ReadError, 0, 200},
+		{"close past the deadline", 100, tf.ReadClosed, 0, 200},
+		{"deadline already past", 0, tf.ReadDeadline, 300, 0},
+		{"data, deadline already past", 0, tf.ReadData, 0, 300},
+		{"data before the deadline", 500, tf.ReadData, 0, 0},
+		{"no deadline", tf.WaitNone, tf.ReadData, 0, 0},
 	} {
 		ph := []Phase{{At: 0, Ph: tf.PhWait, Arg: tc.arg}, {At: 300, Ph: tf.PhProc, Arg: tc.how}}
-		var over, all int64
+		var by [nCat]int64
+		var all int64
 		for _, g := range timeline(ph) {
 			all += g.to - g.from
-			if g.cat == catOversleep {
-				over += g.to - g.from
-			}
+			by[g.cat] += g.to - g.from
 		}
-		if over != tc.want || all != 300 {
-			t.Errorf("%s: oversleep %d (want %d), total %d", tc.name, over, tc.want, all)
+		if by[catOversleep] != tc.over || by[catLateWake] != tc.late || by[tf.PhWait] != 300-tc.over-tc.late || all != 300 {
+			t.Errorf("%s: wait %d oversleep %d late-wake %d (want %d, %d), total %d", tc.name, by[tf.PhWait], by[catOversleep], by[catLateWake], tc.over, tc.late, all)
 		}
+	}
+	// A wait the trace ends in, with no return seen, stays wait.
+	if g := timeline([]Phase{{At: 0, Ph: tf.PhWait, Arg: 100}, {At: 300, Ph: tf.PhFlush}}); len(g) != 1 || g[0].cat != tf.PhWait {
+		t.Errorf("no return: %+v", g)
 	}
 }
