@@ -43,7 +43,8 @@ import (
 )
 
 var (
-	fPipeline = flag.String("pipeline", "off", "client: run the decode direction (server -> WireGuard) as goroutines: off, 2 (read+decode | write) or 3 (read | decode | write) (issue #46)")
+	fPipelineTx = flag.String("pipeline-tx", "off", "run the encode direction (WireGuard -> wire), client and server, as goroutines: off, 2 (read+encode | write) or 3 (read | encode | write) (issue #46)")
+	fPipeline   = flag.String("pipeline", "off", "client: run the decode direction (server -> WireGuard) as goroutines: off, 2 (read+decode | write) or 3 (read | decode | write) (issue #46)")
 )
 
 var pipeMode int // 0/1: off; 2 or 3: stages (from -pipeline)
