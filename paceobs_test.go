@@ -403,6 +403,58 @@ func TestPaceObsTwoLoopsNotComparable(t *testing.T) {
 	}
 }
 
+// A loop that registers between a mark's snapshot and its record, and counts late packets there,
+// doesn't leak them into the mark: the late count is the one seen with loops and gen, and the
+// next mark's gen differs, so the interval isn't comparable.
+func TestPaceObsMarkRegistrationGap(t *testing.T) {
+	cfg := pace.Config{Rate: 20e6 / 8, Burst: 16 << 10, MaxAge: 8e6, MaxBytes: 300 << 10}
+	tr := withPaceObs(t, cfg)
+	tx := tr.newStream("server", "tx", "l", "r", 1)
+	tx.event(tf.EvOpen, 1, 0)
+	clk := int64(tr.t0.Sub(monoStart)) + int64(10*time.Second)
+	l := newLoopSim(t, tx, &clk, 0, cfg)
+	other := newSender(newWriter(sock{}, nil), &pool{})
+	register(l.s)
+	t.Cleanup(func() { markSnapped = nil })
+	late0 := sctr.late.Load()
+	markSnapped = func() {
+		markSnapped = nil
+		register(other)
+		sctr.late.Add(5) // the new loop's late packets, settled in the gap
+	}
+	o := l.s.obs
+	o.hold()
+	paceMarkReq.Add(1)
+	o.wait(time.Time{})
+	clk += 1e6
+	o.read(tf.ReadData)
+	paceMarkReq.Add(1)
+	o.wait(time.Time{})
+	unregister(other)
+	unregister(l.s)
+	tx.close()
+	tr.stop()
+	ob, err := pacelat.Collect(paceSets(t, tr.dir)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ob.Marks) != 2 {
+		t.Fatalf("marks %+v", ob.Marks)
+	}
+	m0, m1 := ob.Marks[0], ob.Marks[1]
+	if uint64(m0.Late) != late0 || m0.Loops != 1 {
+		t.Fatalf("first mark %+v, want late %d with 1 loop", m0, late0)
+	}
+	if m1.Gen == m0.Gen || m1.Loops != 2 {
+		t.Fatalf("second mark %+v after first %+v: want a new generation, 2 loops", m1, m0)
+	}
+	for _, iv := range ob.Analyze().Online {
+		if iv.Comparable {
+			t.Fatalf("comparable across a registration: %+v", iv)
+		}
+	}
+}
+
 // A send call straddling an idle rotation (start < rotation < its record): the new part's base
 // is the fence, so the call start decodes exactly. A pending observation older than fenceMax is
 // not waited for: it's lost with EvPaceClip, and pacelat stops there.
@@ -634,7 +686,9 @@ func TestPaceObsOversleepBound(t *testing.T) {
 		{-9e6, 1000, tf.ReadError, 0, 1000},    // error return, deadline already past
 		{5000, 2000, tf.ReadDeadline, 0, 0},    // back before the deadline
 		{5000, 2000, tf.ReadData, 0, 0},
-		{none, 2000, tf.ReadData, 0, 0}, // no deadline
+		{none, 2000, tf.ReadData, 0, 0},   // no deadline
+		{5e9, 6e9, tf.ReadDeadline, 0, 0}, // beyond PhWait's range: WaitFar, not split
+		{5e9, 6e9, tf.ReadData, 0, 0},
 	} {
 		over, late, wait := octr.oversleepNS.Load(), octr.lateWakeNS.Load(), octr.phaseNS[tf.PhWait].Load()
 		var dl time.Time

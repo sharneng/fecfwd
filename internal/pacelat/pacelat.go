@@ -80,6 +80,7 @@ type Obs struct {
 	Horizon           int64  // ideal releases at or after it are unknown
 	opened, cutDone   bool
 	lastEnq           int64
+	lastRel, lastSet  int64
 }
 
 // Collect reads a set's verified prefix.
@@ -214,7 +215,11 @@ func (o *Obs) take(r *tf.Record, t int64) bool {
 		case o.Settled != o.Released:
 			o.cut("release before the previous one settled")
 			return false
+		case o.Released > 0 && t < o.lastRel:
+			o.cut("release time went back")
+			return false
 		}
+		o.lastRel = t
 		for i := o.Released; i < n; i++ {
 			p := &o.Packets[i]
 			p.R, p.Released = t, true
@@ -235,7 +240,14 @@ func (o *Obs) take(r *tf.Record, t int64) bool {
 		case r.B == tf.DurUnknown:
 			o.cut("send call of unknown duration")
 			return false
+		case o.Calls > 0 && t < o.lastSet:
+			o.cut("send call time went back")
+			return false
+		case n > 0 && t < o.Packets[n-1].R:
+			o.cut("send call before its packets' release")
+			return false
 		}
+		o.lastSet = t
 		for i := o.Settled; i < n; i++ {
 			p := &o.Packets[i]
 			p.C, p.Settled = t, true
@@ -296,7 +308,7 @@ func timeline(ph []Phase) []segment {
 		// the wait's start if the deadline was already past) is oversleep when the read
 		// returned on the deadline, late wake when it returned otherwise, as the live counters
 		// have it. A wait the trace ends in (no return seen) stays wait.
-		if c == tf.PhWait && ph[i].Arg != tf.WaitNone && ph[i+1].Ph == tf.PhProc {
+		if c == tf.PhWait && ph[i].Arg < tf.WaitFar && ph[i+1].Ph == tf.PhProc {
 			if d := a + int64(ph[i].Arg); d < b {
 				past := catLateWake
 				if ph[i+1].Arg == tf.ReadDeadline {

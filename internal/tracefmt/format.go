@@ -80,15 +80,19 @@ const DurUnknown = math.MaxUint32
 
 // Encode-loop phases (KPhase A). Consecutive KPhase records partition the loop's time.
 const (
-	PhWait     = 1 // in the read call: B = its deadline - now, ns (0: already past; WaitNone: none; capped at WaitNone-1)
+	PhWait     = 1 // in the read call: B = its deadline - now, ns (0: already past; WaitNone: none; WaitFar: WaitFar ns or more)
 	PhProc     = 2 // the read returned (B: Read*): decode, encode, queue
 	PhRel      = 3 // the pacer's Release and the queue's housekeeping
 	PhFlush    = 4 // the writer's send calls
 	PhErrSleep = 5 // sleeping after a read error
 )
 
-// WaitNone is a PhWait B: no read deadline.
-const WaitNone = math.MaxUint32
+// WaitNone is a PhWait B: no read deadline. WaitFar: a deadline 4.29 s or more away, which
+// neither side splits (its past-deadline time counts as wait, online and offline).
+const (
+	WaitNone = math.MaxUint32
+	WaitFar  = WaitNone - 1
+)
 
 // How the read returned (PhProc B).
 const (

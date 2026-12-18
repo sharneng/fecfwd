@@ -199,6 +199,25 @@ func TestCuts(t *testing.T) {
 	if !strings.Contains(o.Cut, "enqueue ordinal") || len(o.Packets) != 1 {
 		t.Fatalf("jump: cut %q", o.Cut)
 	}
+	// Times that go back: a release, a send call, a send call before its packets' release.
+	b = newPart(0, 0).ev(tf.EvOpen, 1, 0, 0)
+	b.pace(tf.KEnq, 1, 1000, 0, 1*ms).pace(tf.KEnq, 2, 1000, 0, 1*ms).pace(tf.KRelease, 1, 0, 0, 3*ms).pace(tf.KSettle, 1, 10, 0, 3*ms).pace(tf.KRelease, 2, 0, 0, 2*ms)
+	o, _ = Collect(set(b))
+	if !strings.Contains(o.Cut, "release time went back") || o.Released != 1 {
+		t.Fatalf("release back: cut %q released %d", o.Cut, o.Released)
+	}
+	b = newPart(0, 0).ev(tf.EvOpen, 1, 0, 0)
+	b.pace(tf.KEnq, 1, 1000, 0, 1*ms).pace(tf.KEnq, 2, 1000, 0, 1*ms).pace(tf.KRelease, 2, 0, 0, 3*ms).pace(tf.KSettle, 1, 10, 0, 5*ms).pace(tf.KSettle, 2, 10, 0, 4*ms)
+	o, _ = Collect(set(b))
+	if !strings.Contains(o.Cut, "send call time went back") || o.Settled != 1 {
+		t.Fatalf("settle back: cut %q settled %d", o.Cut, o.Settled)
+	}
+	b = newPart(0, 0).ev(tf.EvOpen, 1, 0, 0)
+	b.pace(tf.KEnq, 1, 1000, 0, 1*ms).pace(tf.KRelease, 1, 0, 0, 3*ms).pace(tf.KSettle, 1, 10, 0, 2*ms)
+	o, _ = Collect(set(b))
+	if !strings.Contains(o.Cut, "before its packets' release") || o.Settled != 0 {
+		t.Fatalf("settle before release: cut %q settled %d", o.Cut, o.Settled)
+	}
 	// A missing part 1 (part 0 ended, part 2 follows).
 	p0 := basic(4*ms, 5*ms, false).ev(tf.EvPartEnd, 0, 0, 6*ms)
 	p2 := newPart(2, 7000).pace(tf.KPhase, tf.PhProc, 0, 0, 8*ms)
@@ -443,6 +462,7 @@ func TestTimelineOversleep(t *testing.T) {
 		{"data, deadline already past", 0, tf.ReadData, 0, 300},
 		{"data before the deadline", 500, tf.ReadData, 0, 0},
 		{"no deadline", tf.WaitNone, tf.ReadData, 0, 0},
+		{"deadline too far to record", tf.WaitFar, tf.ReadDeadline, 0, 0},
 	} {
 		ph := []Phase{{At: 0, Ph: tf.PhWait, Arg: tc.arg}, {At: 300, Ph: tf.PhProc, Arg: tc.how}}
 		var by [nCat]int64

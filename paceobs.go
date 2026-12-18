@@ -44,6 +44,9 @@ var paced struct {
 	loops, gen atomic.Uint64
 }
 
+// markSnapped, if set (tests), runs between a mark's snapshot and its record.
+var markSnapped func()
+
 // paceMarkReq moves at every stats line; each loop notes it in its trace at its next wait.
 var paceMarkReq atomic.Uint64
 
@@ -121,20 +124,29 @@ func (o *paceObs) wait(dl time.Time) {
 	if o.tx != nil {
 		if m := paceMarkReq.Load(); m != o.mark {
 			o.mark = m
-			senders.Lock() // one look at both
-			loops, gen := paced.loops.Load(), paced.gen.Load()
+			// One look at all three under the registration lock: a loop that registers after it
+			// moves gen, so late counted by it can't pass as this one-loop interval's.
+			senders.Lock()
+			loops, gen, late := paced.loops.Load(), paced.gen.Load(), sctr.late.Load()
 			senders.Unlock()
-			o.tx.rec(&tf.Record{Kind: tf.KEvent, Idx: tf.EvPaceMark, Seq: uint32(sctr.late.Load()), B: uint32(gen), H0: byte(min(loops, 255))}, o.tx.tr.now())
+			if markSnapped != nil {
+				markSnapped()
+			}
+			o.tx.rec(&tf.Record{Kind: tf.KEvent, Idx: tf.EvPaceMark, Seq: uint32(late), B: uint32(gen), H0: byte(min(loops, 255))}, o.tx.tr.now())
 		}
 	}
 	now := o.s.now()
 	if !dl.IsZero() {
 		w := max(d-now, 0)
-		arg = uint32(min(w, tf.WaitNone-1))
 		if w == 0 {
 			octr.past.Add(1)
 		}
-		o.dl, o.hasDl = d, true
+		if w < tf.WaitFar {
+			arg = uint32(w)
+			o.dl, o.hasDl = d, true
+		} else {
+			arg = tf.WaitFar // beyond B's range: not split, as pacelat can't place it
+		}
 	}
 	o.waitAt = now
 	if o.ph != 0 {

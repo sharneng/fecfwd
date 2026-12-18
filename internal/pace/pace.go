@@ -88,7 +88,9 @@ type Stats struct {
 	MaxQueueBytes     int
 	MaxAge            int64 // longest wait of a released packet, ns
 	WaitSum           int64 // total wait of released packets, ns
-	// Per released packet (issue #44): on credit, or escaped, by its own age at release (age:
+	// The rest is counted only with Pacer.Detail (issue #44).
+	//
+	// Per released packet: on credit, or escaped, by its own age at release (age:
 	// at least MaxAge; size: younger, released by the MaxBytes bound). Funded+AgePkts+SizePkts = Out.
 	Funded, FundedBytes uint64
 	AgePkts, SizePkts   uint64
@@ -113,8 +115,11 @@ type Pacer struct {
 	head   int
 	n      int
 	bytes  int
-	since  int64 // when the queue last became non-empty (valid while n > 0)
+	since  int64 // when the queue last became non-empty (valid while n > 0 and Detail)
 	S      Stats
+	// Detail turns on the per-packet release reasons, Backlog and Clipped in S (-pace-obs,
+	// replays). Off, the pacer does only what it needs to pace. Set it before the first Push.
+	Detail bool
 }
 
 // New returns a pacer with full burst credit.
@@ -135,7 +140,7 @@ func (p *Pacer) Push(size int, now int64) {
 		}
 		p.q, p.head = q, 0
 	}
-	if p.n == 0 {
+	if p.Detail && p.n == 0 {
 		p.since = now
 	}
 	p.q[(p.head+p.n)%len(p.q)] = item{size, now}
@@ -149,17 +154,21 @@ func (p *Pacer) Push(size int, now int64) {
 
 func (p *Pacer) refill(now int64) {
 	if p.lastT != math.MinInt64 && now > p.lastT {
-		if p.n > 0 {
-			// Only the queue empties the bucket's use, and it empties only in Release, which
-			// refills first: since lastT the queue was empty until since (if later), then
-			// non-empty. Credit capped while it was empty is no loss.
-			tb := max(p.lastT, p.since)
-			c := math.Min(p.c.Burst, p.tokens+p.c.Rate*float64(tb-p.lastT)/1e9)
-			p.S.Clipped += math.Max(0, c+p.c.Rate*float64(now-tb)/1e9-p.c.Burst)
-		}
 		p.tokens = math.Min(p.c.Burst, p.tokens+p.c.Rate*float64(now-p.lastT)/1e9)
 	}
 	p.lastT = max(p.lastT, now)
+}
+
+// clip adds to Clipped what refill(now) is about to cap away while packets wait (Detail).
+func (p *Pacer) clip(now int64) {
+	if p.lastT != math.MinInt64 && now > p.lastT && p.n > 0 {
+		// Only the queue empties the bucket's use, and it empties only in Release, which
+		// refills first: since lastT the queue was empty until since (if later), then
+		// non-empty. Credit capped while it was empty is no loss.
+		tb := max(p.lastT, p.since)
+		c := math.Min(p.c.Burst, p.tokens+p.c.Rate*float64(tb-p.lastT)/1e9)
+		p.S.Clipped += math.Max(0, c+p.c.Rate*float64(now-tb)/1e9-p.c.Burst)
+	}
 }
 
 func (p *Pacer) pop(now int64) item {
@@ -179,14 +188,17 @@ func (p *Pacer) pop(now int64) item {
 // allows (the last may take it below zero; later packets wait until it is back), then any over
 // the age or size bound (an escape).
 func (p *Pacer) Release(now int64) int {
+	if p.Detail {
+		return p.releaseDetail(now)
+	}
+	return p.release(now)
+}
+
+func (p *Pacer) release(now int64) int {
 	p.refill(now)
-	busy := p.n > 0
 	k := 0
 	for p.n > 0 && p.tokens >= 0 {
-		sz := p.pop(now).size
-		p.tokens -= float64(sz)
-		p.S.Funded++
-		p.S.FundedBytes += uint64(sz)
+		p.tokens -= float64(p.pop(now).size)
 		k++
 	}
 	esc, byAge := false, false
@@ -197,11 +209,6 @@ func (p *Pacer) Release(now int64) int {
 		}
 		if !esc {
 			esc, byAge = true, age
-		}
-		if age {
-			p.S.AgePkts++
-		} else {
-			p.S.SizePkts++
 		}
 		it := p.pop(now)
 		p.S.ExcessPkts++
@@ -214,15 +221,38 @@ func (p *Pacer) Release(now int64) int {
 			p.S.AgeEscapes++
 		}
 	}
+	return k
+}
+
+// releaseDetail is release with the Detail counts around it. Packets leave in queue order: the
+// first k-escaped on credit, then the escaped. Enqueue times don't go back, so the packets at
+// least MaxAge old are a prefix of the queue, and all of them leave (by credit or by age): an
+// escaped packet is an age escape if it is in that prefix, a size escape if not.
+func (p *Pacer) releaseDetail(now int64) int {
+	p.clip(now)
+	busy := p.n > 0
+	old := 0
+	for old < p.n && now-p.q[(p.head+old)%len(p.q)].at >= p.c.MaxAge {
+		old++
+	}
+	out0, ob0, x0, xb0 := p.S.Out, p.S.OutBytes, p.S.ExcessPkts, p.S.ExcessBytes
+	k := p.release(now)
+	x := int(p.S.ExcessPkts - x0)
+	funded := k - x
+	p.S.Funded += p.S.Out - out0 - uint64(x)
+	p.S.FundedBytes += p.S.OutBytes - ob0 - (p.S.ExcessBytes - xb0)
+	byAge := max(min(old, k)-funded, 0)
+	p.S.AgePkts += uint64(byAge)
+	p.S.SizePkts += uint64(x - byAge)
 	if busy && p.n == 0 {
 		p.S.Backlog += max(now-p.since, 0)
 	}
 	return k
 }
 
-// BacklogAt is Stats.Backlog plus the current non-empty period up to now.
+// BacklogAt is Stats.Backlog plus the current non-empty period up to now (0 without Detail).
 func (p *Pacer) BacklogAt(now int64) int64 {
-	if p.n == 0 {
+	if !p.Detail || p.n == 0 {
 		return p.S.Backlog
 	}
 	return p.S.Backlog + max(now-p.since, 0)
@@ -233,6 +263,9 @@ func (p *Pacer) BacklogAt(now int64) int64 {
 func (p *Pacer) Next(now int64) (at int64, ok bool) {
 	if p.n == 0 {
 		return 0, false
+	}
+	if p.Detail {
+		p.clip(now)
 	}
 	p.refill(now)
 	at = p.q[p.head].at + p.c.MaxAge
@@ -248,16 +281,24 @@ func (p *Pacer) Next(now int64) (at int64, ok bool) {
 // something is due. at must be sorted; size is what the sender charges (Charge). It
 // returns each packet's release time, in order, and the pacer, for its stats.
 func Replay(c Config, at []int64, size []int) ([]int64, *Pacer) {
-	rel, _, p := ReplayDetail(c, at, size)
+	rel, _, p := replay(c, at, size, false)
 	return rel, p
 }
 
 // ReplayDetail is Replay that also says, per packet, whether it escaped (left without credit:
 // by its age or the queue's size) rather than on credit.
+// Its pacer has Detail on.
 func ReplayDetail(c Config, at []int64, size []int) (rel []int64, escaped []bool, p *Pacer) {
+	return replay(c, at, size, true)
+}
+
+func replay(c Config, at []int64, size []int, detail bool) (rel []int64, escaped []bool, p *Pacer) {
 	p = New(c)
+	p.Detail = detail
 	rel = make([]int64, 0, len(at))
-	escaped = make([]bool, 0, len(at))
+	if detail {
+		escaped = make([]bool, 0, len(at))
+	}
 	if len(at) == 0 {
 		return rel, escaped, p
 	}
@@ -281,7 +322,9 @@ func ReplayDetail(c Config, at []int64, size []int) (rel []int64, escaped []bool
 		funded := int(p.S.Funded - f0)
 		for j := 0; j < k; j++ {
 			rel = append(rel, now)
-			escaped = append(escaped, j >= funded) // credit first, then the escaped prefix
+			if detail {
+				escaped = append(escaped, j >= funded) // credit first, then the escaped suffix
+			}
 		}
 	}
 	return rel, escaped, p

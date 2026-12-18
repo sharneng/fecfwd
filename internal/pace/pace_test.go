@@ -295,7 +295,7 @@ func TestReleaseReasons(t *testing.T) {
 func TestBacklogAndClipped(t *testing.T) {
 	c := Config{Rate: 1e9 / 8, Burst: 16 << 10, MaxAge: 100 * ms, MaxBytes: 8 << 20} // 125 bytes/µs
 	// Idle for a second, then one push just before Release: nothing is lost to the cap.
-	p := New(c)
+	p := newDetail(c)
 	p.Release(0)
 	p.Push(pkt, 1000*ms)
 	p.Release(1000 * ms)
@@ -304,7 +304,7 @@ func TestBacklogAndClipped(t *testing.T) {
 	}
 	// A backlogged gap: the burst is spent (tokens below zero) and the loop stalls for 1 ms while
 	// packets wait: 125 000 bytes accrue, of which the cap keeps only up to Burst.
-	p = New(c)
+	p = newDetail(c)
 	for i := 0; i < 40; i++ {
 		p.Push(pkt, 0)
 	}
@@ -319,7 +319,7 @@ func TestBacklogAndClipped(t *testing.T) {
 		t.Fatalf("clipped %v, want %v", p.S.Clipped, want)
 	}
 	// Partly idle: credit capped while empty is no loss, from the push on it is.
-	p = New(c)
+	p = newDetail(c)
 	p.Release(0)
 	p.Push(pkt, 5*ms) // empty for 5 ms (credit already full), backlogged after
 	p.Release(6 * ms)
@@ -339,7 +339,7 @@ func TestBacklogAndClipped(t *testing.T) {
 // The clipped split without the lastT shortcut: a push between refills splits [lastT, now].
 func TestClippedSplit(t *testing.T) {
 	c := Config{Rate: 1e9 / 8, Burst: 16 << 10, MaxAge: 100 * ms, MaxBytes: 8 << 20}
-	p := New(c)
+	p := newDetail(c)
 	p.Push(20000, 0)
 	p.Release(0) // tokens 16384 - 20000 = -3616, queue empty
 	p.Push(pkt, 1*ms)
@@ -347,5 +347,42 @@ func TestClippedSplit(t *testing.T) {
 	// [0, 1 ms) empty: -3616 + 125000 capped to 16384. [1 ms, 2 ms) backlogged: +125000, all over.
 	if want := 125_000.0; math.Abs(p.S.Clipped-want) > 1e-6 {
 		t.Fatalf("clipped %v, want %v", p.S.Clipped, want)
+	}
+}
+
+func newDetail(c Config) *Pacer {
+	p := New(c)
+	p.Detail = true
+	return p
+}
+
+// Without Detail the pacer counts none of the #44 observations, and paces the same.
+func TestDetailOff(t *testing.T) {
+	c := Config{Rate: 1e6, Burst: 3000, MaxAge: 5e6, MaxBytes: 6000}
+	var at []int64
+	var size []int
+	for i := 0; i < 400; i++ {
+		at = append(at, int64(i/8)*1e6) // clumps of 8 every ms, above the rate
+		size = append(size, 1000)
+	}
+	rel, p := Replay(c, at, size)
+	relD, esc, pd := ReplayDetail(c, at, size)
+	if len(rel) != len(relD) {
+		t.Fatalf("released %d without Detail, %d with", len(rel), len(relD))
+	}
+	for i := range rel {
+		if rel[i] != relD[i] {
+			t.Fatalf("packet %d released at %d without Detail, %d with", i, rel[i], relD[i])
+		}
+	}
+	z := p.S
+	if z.Funded|z.FundedBytes|z.AgePkts|z.SizePkts != 0 || z.Backlog != 0 || z.Clipped != 0 || p.BacklogAt(at[len(at)-1]) != 0 {
+		t.Errorf("Detail off counted %+v", z)
+	}
+	if pd.S.AgePkts+pd.S.SizePkts == 0 || pd.S.Clipped != 0 && pd.S.Backlog == 0 || pd.S.Funded == 0 {
+		t.Errorf("fixture exercises too little: %+v", pd.S)
+	}
+	if esc == nil || p.S.Out != pd.S.Out || p.S.ExcessPkts != pd.S.ExcessPkts {
+		t.Errorf("escaped %v; out %d/%d excess %d/%d", esc == nil, p.S.Out, pd.S.Out, p.S.ExcessPkts, pd.S.ExcessPkts)
 	}
 }

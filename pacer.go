@@ -115,6 +115,7 @@ func newSender(w *writer, p *pool) *sender {
 		s.pc = pace.New(*paceCfg)
 		w.enq, w.clock, w.waited = make([]int64, len(w.msgs)), s.clock, sendWaited
 		if *fPaceObs {
+			s.pc.Detail = true
 			s.obs = newPaceObs(s, w.tr)
 			w.called, w.flushing = s.obs.called, s.obs.flushing
 		}
