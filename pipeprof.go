@@ -73,6 +73,10 @@ var (
 	profMu     sync.Mutex
 	profStages []*stageProf
 	profLast   time.Time
+	// profEpoch is the last stats line on the profiling clock (mono). A phase is charged when it
+	// ends, from the later of its start and profEpoch: a wait that spans a line is cut there, so
+	// no interval's share exceeds 100% (the part before the line goes uncounted).
+	profEpoch atomic.Int64
 )
 
 // profStage locks the calling goroutine to its thread and starts measuring it as stage name
@@ -87,6 +91,7 @@ func profStage(name string) *stageProf {
 	profStages = append(profStages, s)
 	if profLast.IsZero() {
 		profLast = time.Now()
+		profEpoch.Store(monoAt(profLast))
 	}
 	profMu.Unlock()
 	return s
@@ -105,7 +110,7 @@ func (s *stageProf) add(ph int, t int64) int64 {
 		return 0
 	}
 	now := mono()
-	s.ph[ph].Add(now - t)
+	s.ph[ph].Add(now - max(t, profEpoch.Load()))
 	return now
 }
 
@@ -252,6 +257,7 @@ func profLine() string {
 	now := time.Now()
 	wall := now.Sub(profLast).Nanoseconds()
 	profLast = now
+	profEpoch.Store(monoAt(now))
 	if wall <= 0 {
 		return ""
 	}

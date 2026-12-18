@@ -433,3 +433,23 @@ func TestPipeProfFullQueue(t *testing.T) {
 	}
 	g.ledger(t, stop())
 }
+
+// A wait that spans a stats line is cut at the line: no phase shows more than the interval.
+func TestProfPhaseCutAtLine(t *testing.T) {
+	old := pm
+	pm = &pipeMetrics{}
+	t.Cleanup(func() { pm = old })
+	s := &stageProf{name: "x"}
+	profMu.Lock()
+	saved, savedLast := profStages, profLast
+	profStages, profLast = []*stageProf{s}, time.Now()
+	profEpoch.Store(monoAt(profLast))
+	profMu.Unlock()
+	t.Cleanup(func() { profMu.Lock(); profStages, profLast = saved, savedLast; profMu.Unlock() })
+	start := s.mark() - int64(5*time.Second) // a wait that began long before
+	time.Sleep(10 * time.Millisecond)
+	s.add(phIn, start)
+	if v := s.ph[phIn].Load(); v > int64(time.Second) {
+		t.Fatalf("charged %v of a 10ms interval", time.Duration(v))
+	}
+}
