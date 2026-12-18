@@ -181,7 +181,8 @@ type writer struct {
 	called   func(start, end int64, n int, flags byte)
 	// -pipeline-tx: the encoding stage's writer, whose "send" hands packets to the writing stage;
 	// that stage's writer counts them out
-	handoff bool
+	handoff bool // -pipeline-tx: hands packets to the writing stage; no ctr.out
+	wraps   bool // handoff: the writing stage wraps (-k): charge the obfs overhead
 }
 
 // addAt is add for a message queued since at (ns, w.clock).
@@ -353,7 +354,10 @@ func (w *writer) flush() {
 // encodeLoop reads plain packets from src, encodes, and writes them to dst towards *to.
 // onSrc, if set, is told every packet's source (the client learns WireGuard's address).
 // tx, if set, records what is sent (-trace).
-func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc func(net.Addr), tx *stream) {
+//
+// stop, if set, is closed by the server's reaper before it closes src: with -pipeline-tx,
+// nothing more is sent after it, and what is queued is dropped.
+func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc func(net.Addr), tx *stream, stop <-chan struct{}) {
 	p := &pool{}
 	seq := rand.Uint32()
 	e := newEncoder(k, m, seq, p, a)
@@ -365,7 +369,7 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 	if txPipeMode > 1 {
 		// -pipeline-tx: the encoder's writer only hands packets to the writing stage, which
 		// sends them with w (issue #46)
-		tp = newTxPipe(src, w, p)
+		tp = newTxPipe(src, w, p, stop)
 		w = tp.capture()
 	}
 	w.trace(tx)
@@ -380,7 +384,7 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 		tp.run(x)
 		return
 	}
-	x.inline(src, newReader(src, hdrLen), p, nil)
+	x.inline(src, newReader(src, hdrLen), p, nil, nil)
 }
 
 // encPath is an encode loop's state and steps: the inline loop and -pipeline-tx's encoding
@@ -461,7 +465,8 @@ func (x *encPath) batch(msgs []ipv4.Message, bufs [][]byte, n int, take func(i i
 
 // inline is the encode loop on one goroutine: read with the deadline set, encode, send. after,
 // if set, runs after every send (-pipeline-tx 2: publish to the writing stage).
-func (x *encPath) inline(src sock, r *reader, p *pool, after func()) {
+// stopped, if set, ends the loop when true (checked after each step).
+func (x *encPath) inline(src sock, r *reader, p *pool, after func(), stopped func() bool) {
 	snd := x.snd
 	o := snd.obs // -pace-obs: the loop's phases (nil: off)
 	if o != nil {
@@ -481,6 +486,9 @@ func (x *encPath) inline(src sock, r *reader, p *pool, after func()) {
 		n, err := r.read(p)
 		if o != nil {
 			o.read(readHow(err))
+		}
+		if stopped != nil && stopped() {
+			return
 		}
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
@@ -564,7 +572,7 @@ func client(k, mmin, mmax int) {
 	if a != nil {
 		a.tr = txs
 	}
-	go encodeLoop(local, remote, func() net.Addr { return ra }, k, mmax, a, learn, txs)
+	go encodeLoop(local, remote, func() net.Addr { return ra }, k, mmax, a, learn, txs, nil)
 
 	// decode: server -> local WireGuard
 	x := &rxPath{rxs: rxs, txs: txs, a: a, rw: newWriter(remote, ob), rb: make([]byte, reportLen), ra: ra, server: server}
@@ -704,13 +712,14 @@ type session struct {
 	got     bool          // packets decoded since the last report
 	active  atomic.Int64  // unix seconds of the last packet either way (unixNow)
 	done    chan struct{} // closed when the encode loop has ended (the socket was closed)
+	stop    chan struct{} // closed by the reaper, before it closes the socket
 	tx, rx  *stream       // -trace: what this session sends, and receives (nil: off)
 }
 
 // newSession starts a session for the client at peer on its own socket c towards WireGuard:
 // its encode loop sends what WireGuard sends to c FEC-encoded to peer through pub.
 func newSession(c *net.UDPConn, pub sock, p *pool, peer *net.UDPAddr, k, mmin, mmax int) *session {
-	s := &session{local: newSock(c), d: newDecoder(p), a: adaptFor(k, mmin, mmax), peer: peer, done: make(chan struct{})}
+	s := &session{local: newSock(c), d: newDecoder(p), a: adaptFor(k, mmin, mmax), peer: peer, done: make(chan struct{}), stop: make(chan struct{})}
 	if trc != nil {
 		id := trc.session.Add(1)
 		la := addrString(pub.c.LocalAddr())
@@ -729,7 +738,7 @@ func newSession(c *net.UDPConn, pub sock, p *pool, peer *net.UDPAddr, k, mmin, m
 		// WireGuard sending to the client keeps the session too (a stream the client only
 		// receives). A client that re-dialled gets a new session, and WireGuard, roaming to
 		// its socket, stops sending to the old one, which then expires.
-		encodeLoop(s.local, pub, func() net.Addr { return peer }, k, mmax, s.a, func(net.Addr) { s.touch() }, s.tx)
+		encodeLoop(s.local, pub, func() net.Addr { return peer }, k, mmax, s.a, func(net.Addr) { s.touch() }, s.tx, s.stop)
 		close(s.done)
 	}()
 	return s
@@ -885,6 +894,7 @@ func reapIdle(mu *sync.Mutex, sessions map[netip.AddrPort]*session, closed *dcou
 	defer mu.Unlock()
 	for ap, s := range sessions {
 		if s.active.Load() < cut {
+			close(s.stop) // -pipeline-tx: send nothing more
 			s.local.c.Close()
 			s.tx.close()
 			s.rx.close()

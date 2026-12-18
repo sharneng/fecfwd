@@ -197,7 +197,7 @@ func TestEpsWireRoles(t *testing.T) {
 		primeEps(a, tgt, map[int]int{k: base + 3})
 		ra := srv.LocalAddr()
 		rc := udp(t)
-		go encodeLoop(newSock(lcl), newWireSock(rc), func() net.Addr { return ra }, 20, 20, a, nil, nil)
+		go encodeLoop(newSock(lcl), newWireSock(rc), func() net.Addr { return ra }, 20, 20, a, nil, nil, nil)
 		app := udp(t)
 		_, w0, e0 = stc.wire.load()
 		for i := 0; i < k; i++ {
