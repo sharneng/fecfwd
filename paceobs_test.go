@@ -163,7 +163,7 @@ func (l *loopSim) run(arr []int64, size []int, stall func() int64, markEvery int
 			paceMarkReq.Add(1)
 		}
 		wakes++
-		o.wait(dl, byPacer)
+		o.wait(dl)
 		how := uint32(tf.ReadData)
 		if byPacer && (i >= len(arr) || int64(dl.Sub(monoStart)) < arr[i]) {
 			how = tf.ReadDeadline
@@ -179,7 +179,7 @@ func (l *loopSim) run(arr []int64, size []int, stall func() int64, markEvery int
 		}
 		s.send()
 	}
-	o.wait(time.Time{}, false)
+	o.wait(time.Time{})
 }
 
 func paceSets(t *testing.T, dir string) []*tracejoin.Set {
@@ -296,6 +296,7 @@ func TestPaceObsLateLoop(t *testing.T) {
 		arr[i] += base
 	}
 	rng := rand.New(rand.NewPCG(3, 4))
+	over0, past0 := octr.oversleepNS.Load(), octr.past.Load()
 	l.run(arr, size, func() int64 {
 		if rng.IntN(10) == 0 {
 			return rng.Int64N(12e6) // a stalled vCPU: up to 12 ms late
@@ -338,6 +339,13 @@ func TestPaceObsLateLoop(t *testing.T) {
 	}
 	if rp.LAll[6] == 0 || rp.LAll[tf.PhFlush] == 0 { // oversleep, flush
 		t.Fatalf("attribution %v", rp.LAll)
+	}
+	// Oversleep is one definition online and offline: the same total, to the ns.
+	if on := octr.oversleepNS.Load() - over0; on != uint64(rp.PhaseTime[6]) || on == 0 {
+		t.Fatalf("oversleep online %d, offline %d", on, rp.PhaseTime[6])
+	}
+	if octr.past.Load() == past0 {
+		t.Fatal("fixture has no wait whose deadline was already past")
 	}
 	if uint64(rp.SettledLate) != sctr.late.Load() {
 		t.Fatalf("offline late %d, online %d", rp.SettledLate, sctr.late.Load())
@@ -567,7 +575,7 @@ func (l *loopSim) runPart(arr []int64, size []int) {
 			dl, byPacer = at, true
 			nt = min(nt, int64(at.Sub(monoStart)))
 		}
-		o.wait(dl, byPacer)
+		o.wait(dl)
 		how := uint32(tf.ReadData)
 		if byPacer && int64(dl.Sub(monoStart)) < arr[i] {
 			how = tf.ReadDeadline
@@ -601,6 +609,39 @@ func TestPaceObsStatusKeys(t *testing.T) {
 	for _, k := range []string{"pace_credit_pkts=", "pace_age_pkts=", "pace_size_pkts=", "pace_late_pkts=", "pace_backlog_ns=", "pace_clipped_bytes="} {
 		if !strings.Contains(l, k) {
 			t.Fatalf("missing %s in %s", k, l)
+		}
+	}
+}
+
+// Online oversleep starts no earlier than the wait: a deadline already past at the wait's start
+// counts from the start, so oversleep never exceeds the wait (review of #45). Only a read that
+// returned on its deadline oversleeps.
+func TestPaceObsOversleepBound(t *testing.T) {
+	now := int64(10 * time.Millisecond)
+	o := &paceObs{s: &sender{now: func() int64 { return now }}}
+	const none = math.MinInt64
+	for _, tc := range []struct {
+		dl, slept int64 // dl: the deadline relative to the wait's start (none: no deadline)
+		how       uint32
+		want      uint64
+	}{
+		{-9e6, 1000, tf.ReadDeadline, 1000}, // deadline 9 ms in the past
+		{500, 2000, tf.ReadDeadline, 1500},  // 500 ns to the deadline, woke 1500 late
+		{500, 2000, tf.ReadData, 0},         // data return: no oversleep
+		{5000, 2000, tf.ReadDeadline, 0},    // back before the deadline
+		{none, 2000, tf.ReadDeadline, 0},    // no deadline
+	} {
+		over, wait := octr.oversleepNS.Load(), octr.phaseNS[tf.PhWait].Load()
+		var dl time.Time
+		if tc.dl != none {
+			dl = monoStart.Add(time.Duration(now + tc.dl))
+		}
+		o.wait(dl)
+		now += tc.slept
+		o.read(tc.how)
+		got, w := octr.oversleepNS.Load()-over, octr.phaseNS[tf.PhWait].Load()-wait
+		if got != tc.want || got > w {
+			t.Errorf("deadline %d slept %d how %d: oversleep %d (want %d), wait %d", tc.dl, tc.slept, tc.how, got, tc.want, w)
 		}
 	}
 }

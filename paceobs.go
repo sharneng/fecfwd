@@ -31,7 +31,7 @@ var octr struct {
 	fundedBytes        atomic.Uint64
 	backlogNS, clipped atomic.Uint64 // clipped: bytes
 	phaseNS            [tf.PhErrSleep + 1]atomic.Uint64
-	oversleepNS        atomic.Uint64 // of wait: past the pacer's read deadline before the read returned it
+	oversleepNS        atomic.Uint64 // of wait: past the read deadline (or the wait's start, if later) when the read returned on it
 	past, errsleeps    atomic.Uint64 // reads whose deadline had passed already; error sleeps
 	calls, callNS      atomic.Uint64 // send calls of paced writers, their duration
 	callMaxNS          atomic.Int64  // since the last stats line
@@ -57,8 +57,9 @@ type paceObs struct {
 	ph       byte  // current phase (0: none yet)
 	phAt     int64 // when it began, sender clock ns
 	prev     byte  // the phase a flush interrupted
-	dl       int64 // the current wait's deadline, sender clock ns (valid when dlPace)
-	dlPace   bool  // ... and it was the pacer's
+	dl       int64 // the current wait's deadline, sender clock ns (valid when hasDl)
+	hasDl    bool  // the current wait has a deadline (the pacer's or the block timeout's)
+	waitAt   int64 // the current wait's start, sender clock ns
 	mark     uint64
 	last     pace.Stats // pacer counters already added to octr
 	lastBack int64
@@ -109,9 +110,9 @@ func (o *paceObs) enter(ph byte, arg uint32) int64 {
 // wait is called just before the read: dl is its deadline (zero: none), pacer whether the
 // pacer's next send set it. It notes a stats tick in the trace, then frees the fence: the read
 // may block for good.
-func (o *paceObs) wait(dl time.Time, pacer bool) {
+func (o *paceObs) wait(dl time.Time) {
 	arg := uint32(tf.WaitNone)
-	o.dlPace = false
+	o.hasDl = false
 	var d int64
 	if !dl.IsZero() {
 		d = int64(dl.Sub(monoStart))
@@ -132,8 +133,9 @@ func (o *paceObs) wait(dl time.Time, pacer bool) {
 		if w == 0 {
 			octr.past.Add(1)
 		}
-		o.dl, o.dlPace = d, pacer
+		o.dl, o.hasDl = d, true
 	}
+	o.waitAt = now
 	if o.ph != 0 {
 		octr.phaseNS[o.ph].Add(uint64(max(now-o.phAt, 0)))
 	}
@@ -146,8 +148,11 @@ func (o *paceObs) wait(dl time.Time, pacer bool) {
 func (o *paceObs) read(how uint32) {
 	o.hold()
 	now := o.enter(tf.PhProc, how)
-	if how == tf.ReadDeadline && o.dlPace && now > o.dl {
-		octr.oversleepNS.Add(uint64(now - o.dl))
+	// Oversleep: the part of the wait past its deadline, when the read returned on it. It
+	// starts no earlier than the wait (a deadline already past counts from the wait's start),
+	// so it never exceeds the wait. pacelat splits the recorded wait the same way.
+	if from := max(o.dl, o.waitAt); how == tf.ReadDeadline && o.hasDl && now > from {
+		octr.oversleepNS.Add(uint64(now - from))
 	}
 }
 

@@ -376,16 +376,15 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 		if e.n > 0 {
 			dl = e.opened.Add(*fTimeout)
 		}
-		byPacer := false
 		if t, ok := snd.next(); ok && (dl.IsZero() || t.Before(dl)) {
-			dl, byPacer = t, true
+			dl = t
 		}
 		if !dl.Equal(deadline) {
 			src.c.SetReadDeadline(dl)
 			deadline = dl
 		}
 		if o != nil {
-			o.wait(dl, byPacer)
+			o.wait(dl)
 		}
 		n, err := r.read(p)
 		if o != nil {

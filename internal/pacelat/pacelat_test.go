@@ -424,3 +424,32 @@ func TestPaceRecordRoundTrip(t *testing.T) {
 		t.Fatalf("PaceNS %d", h.PaceNS(&r))
 	}
 }
+
+// The offline split matches the live counter: only a wait the read ended on its deadline has
+// oversleep, from the deadline or, if already past, the wait's start (review of #45).
+func TestTimelineOversleep(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		arg  uint32 // the wait's time to its deadline
+		how  uint32
+		want int64 // oversleep
+	}{
+		{"deadline return", 100, tf.ReadDeadline, 200},
+		{"data return past the deadline", 100, tf.ReadData, 0},
+		{"error return", 100, tf.ReadError, 0},
+		{"deadline already past", 0, tf.ReadDeadline, 300},
+		{"no deadline", tf.WaitNone, tf.ReadDeadline, 0},
+	} {
+		ph := []Phase{{At: 0, Ph: tf.PhWait, Arg: tc.arg}, {At: 300, Ph: tf.PhProc, Arg: tc.how}}
+		var over, all int64
+		for _, g := range timeline(ph) {
+			all += g.to - g.from
+			if g.cat == catOversleep {
+				over += g.to - g.from
+			}
+		}
+		if over != tc.want || all != 300 {
+			t.Errorf("%s: oversleep %d (want %d), total %d", tc.name, over, tc.want, all)
+		}
+	}
+}

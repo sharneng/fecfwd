@@ -290,7 +290,10 @@ func timeline(ph []Phase) []segment {
 		if c < 1 || c > tf.PhErrSleep {
 			c = 0
 		}
-		if c == tf.PhWait && ph[i].Arg != tf.WaitNone {
+		// A wait that the read ended on its deadline: the part past the deadline (from the
+		// wait's start if the deadline was already past) is oversleep. A wait that ended with
+		// data, an error or a close is all wait, as the live counter has it.
+		if c == tf.PhWait && ph[i].Arg != tf.WaitNone && ph[i+1].Ph == tf.PhProc && ph[i+1].Arg == tf.ReadDeadline {
 			if d := a + int64(ph[i].Arg); d < b {
 				segs = append(segs, segment{a, d, c}, segment{d, b, catOversleep})
 				continue
@@ -563,7 +566,7 @@ func (rp *Report) Print(w io.Writer) {
 	for c := 1; c < nCat; c++ {
 		fmt.Fprintf(w, " %s %s", catNames[c], msStr(rp.PhaseTime[c]))
 	}
-	fmt.Fprintln(w, "  (oversleep: waiting past the read deadline)")
+	fmt.Fprintln(w, "  (oversleep: waiting past the read deadline, when the read returned on it)")
 	avg := int64(0)
 	if o.Calls > 0 {
 		avg = o.CallNS / int64(o.Calls)
