@@ -175,6 +175,10 @@ type writer struct {
 	// -status: called before the send calls of every flush, implicit ones (add with a full
 	// buffer) included, so the sender's counts are published before a send can block.
 	beforeFlush func()
+	// -pace-obs: told when a flush with packets begins and ends, and of each send call: its
+	// start and return (clock), the packets it settled and how (tf.Settle* | errno class << 4).
+	flushing func(begin bool)
+	called   func(start, end int64, n int, flags byte)
 }
 
 // addAt is add for a message queued since at (ns, w.clock).
@@ -190,6 +194,13 @@ func (w *writer) settle(i, j int, t int64) {
 	}
 	for ; i < j; i++ {
 		w.waited(t - w.enq[i])
+	}
+}
+
+// call tells called of one send call (see writer.called).
+func (w *writer) call(start, end int64, n int, flags byte) {
+	if w.called != nil {
+		w.called(start, end, n, flags)
 	}
 }
 
@@ -261,34 +272,45 @@ func (w *writer) flush() {
 	if w.failed != nil {
 		clear(w.failed[:w.n])
 	}
+	if w.flushing != nil && w.n > 0 {
+		w.flushing(true)
+	}
 	retried := -1 // the message already sent again after a socket error
 	for off := 0; off < w.n; {
-		var t int64
+		var t, end int64
 		if w.enq != nil {
 			t = w.clock()
 		}
 		k, err := w.bw.WriteBatch(w.msgs[off:w.n], 0)
+		if w.called != nil {
+			end = w.clock()
+		}
 		k = max(k, 0)
 		w.settle(off, min(off+k, w.n), t)
 		if err == nil && k > 0 {
+			var fl byte
 			if k < w.n-off && w.mmsg {
+				fl = tf.SettlePartial
 				// sendmmsg failed after a prefix and discarded the error: no class. Send the rest.
 				// The error may have been a pending ICMP error, now consumed: its message is still
 				// on the error queue, and no later error will say so. Drain it here.
 				ctr.partial.Add(1)
 				w.s.drain()
 			}
+			w.call(t, end, k, fl)
 			off += k
 			continue
 		}
 		// An error returned by the call, for the message at off (Linux: nothing was sent).
-		off += k
-		if off >= w.n {
-			break
-		}
 		var c byte = tf.ErrOther
 		if err != nil {
 			c = errClass(err)
+		}
+		fl := tf.SettleError | c<<4
+		off += k
+		if off >= w.n {
+			w.call(t, end, k, fl)
+			break
 		}
 		ctr.sendErrs[c].Add(1)
 		if w.s.errq {
@@ -297,6 +319,7 @@ func (w *writer) flush() {
 				// With IP_RECVERR an ICMP error about any earlier packet, to any peer, fails the
 				// next send call once. Send this message again; a second failure is its own.
 				retried = off
+				w.call(t, end, k, fl|tf.SettleRetry)
 				continue
 			}
 		}
@@ -307,7 +330,11 @@ func (w *writer) flush() {
 			w.failed[off] = c
 		}
 		w.settle(off, off+1, t)
+		w.call(t, end, k+1, fl|tf.SettleAbandoned)
 		off++
+	}
+	if w.flushing != nil && w.n > 0 {
+		w.flushing(false)
 	}
 	if w.tr != nil {
 		w.tr.traceSent(w.meta[:w.n], w.failed[:w.n], start, trc.now())
@@ -338,6 +365,11 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 	var addr net.Addr
 	emit := func(b []byte) { snd.push(b, addr) }
 	e.emitEps = func(b []byte) { snd.pushEps(b, addr) }
+	o := snd.obs // -pace-obs: the loop's phases (nil: off)
+	if o != nil {
+		o.hold() // the loop's first observations
+		defer o.free()
+	}
 	var deadline time.Time // the read deadline set: the block timeout, or the next queued send
 	for {
 		var dl time.Time
@@ -351,7 +383,13 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 			src.c.SetReadDeadline(dl)
 			deadline = dl
 		}
+		if o != nil {
+			o.wait(dl)
+		}
 		n, err := r.read(p)
+		if o != nil {
+			o.read(readHow(err))
+		}
 		addr = to()
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
@@ -367,6 +405,9 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 				return        // session reaped
 			}
 			log.Printf("read: %v", err)
+			if o != nil {
+				o.errSleep()
+			}
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
@@ -405,6 +446,19 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 		}
 		snd.send()
 	}
+}
+
+// readHow classifies a read's return for -pace-obs (tf.Read*).
+func readHow(err error) uint32 {
+	switch {
+	case err == nil:
+		return tf.ReadData
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return tf.ReadDeadline
+	case errors.Is(err, net.ErrClosed):
+		return tf.ReadClosed
+	}
+	return tf.ReadError
 }
 
 var testDrops atomic.Uint64 // packets -drop dropped (shown in the stats line when -drop is set)
@@ -757,6 +811,10 @@ func stats(dec func() (dcount, int)) {
 		}
 		s += sendLine()
 		s += paceLine()
+		s += paceObsLine()
+		if *fPaceObs && trc != nil {
+			paceMarkReq.Add(1) // each paced loop notes this line in its trace (EvPaceMark)
+		}
 		if adaptive {
 			// since the last line, per data packet sent: average m, share at min and at max
 			pk, ms, mn, mx := actr.pkts.Load(), actr.msum.Load(), actr.atMin.Load(), actr.atMax.Load()

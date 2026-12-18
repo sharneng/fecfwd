@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -117,7 +118,22 @@ type stream struct {
 	suspStart int64
 	rotate    bool // start a new segment at the next record (the writer failed this one)
 	closed    bool
+
+	// -pace-obs (issue #44), TX streams only: the stream holds exact pace observations, and a new
+	// part's base is never later than one still pending. fence is the earliest trace-clock time
+	// (µs) the encode loop may yet record, fenceNone when nothing is pending: the loop publishes
+	// it before it reads the clock for an observation and clears it once written (paceObs).
+	obs   bool
+	fence atomic.Int64
 }
+
+const fenceNone = math.MaxInt64
+
+// fenceMax is how far back a new part's base may go for a pending observation, µs. An older one
+// (a send call stuck for 15 minutes, say) is not waited for: the base is now, and the observation,
+// once taken, is lost with an EvPaceClip event rather than clamped (and analysis stops there).
+// Below traceRotateAt, so the part never starts already due for rotation.
+const fenceMax = 15 * 60_000_000
 
 var trc *tracer
 
@@ -179,6 +195,13 @@ func (t *tracer) newStream(role, kind, local, remote string, session uint64) *st
 	if *fShortEps > 0 {
 		s.hdr.ShortEps = fmt.Sprint(*fShortEps)
 	}
+	if kind == "tx" && *fPaceObs && paceCfg != nil {
+		c := paceCfg
+		s.obs = true
+		s.fence.Store(fenceNone)
+		s.hdr.Version, s.hdr.PaceObs = tf.VersionPace, true
+		s.hdr.Pace = &tf.PaceConfig{RateBps: c.Rate, Burst: c.Burst, MaxAgeNS: c.MaxAge, MaxBytes: c.MaxBytes}
+	}
 	t.mu.Lock()
 	if t.closing {
 		t.mu.Unlock()
@@ -191,12 +214,26 @@ func (t *tracer) newStream(role, kind, local, remote string, session uint64) *st
 
 // newSegment starts the stream's next file at µs now. Called with s.mu held.
 func (s *stream) newSegment(now int64) {
+	now = s.baseFor(now)
 	h := s.hdr
 	h.Part = s.part
 	s.part++
 	h.BaseMonoUS = now
 	h.BaseWallNS = s.tr.t0.Add(time.Duration(now) * time.Microsecond).UnixNano()
 	s.seg = &segment{hdr: h, baseUS: now}
+}
+
+// baseFor is the base of a part started at µs now: now, or on a -pace-obs stream the pending
+// observation's fence if earlier (and not older than fenceMax). now must have been read before
+// the fence is: a fence published later is for an observation taken later still, at or after now.
+func (s *stream) baseFor(now int64) int64 {
+	if !s.obs {
+		return now
+	}
+	if f := s.fence.Load(); f < now && now-f < fenceMax {
+		return f
+	}
+	return now
 }
 
 // rec adds one record at µs now. The packet path calls it: it never blocks (but on s.mu, which
@@ -239,6 +276,10 @@ func (s *stream) recLocked(r *tf.Record, now int64) {
 		// The writer failed this file, or the hour is up (u32 µs times wrap at 71.6 min; the
 		// writer's ticker normally rotates first, see rotateIdle).
 		s.nextSegment(max(now, s.seg.baseUS))
+	}
+	if tf.IsPace(r.Kind) && now < s.seg.baseUS {
+		// Taken before this file began (its fence was older than fenceMax): lost, said so.
+		r = &tf.Record{Kind: tf.KEvent, Idx: tf.EvPaceClip, Seq: uint32(r.Kind)}
 	}
 	if why := t.suspended.Load(); why != 0 {
 		if !s.susp {
@@ -375,6 +416,23 @@ func (s *stream) submit(final bool) {
 	s.ch = nil
 	c.final = final
 	s.tr.work <- c // never blocks: work holds every chunk there is, plus the stop
+}
+
+// paceRec records a pace observation r taken at tn, ns on the trace clock (fence held: see
+// stream.fence). Its Time is exact to the ns: µs in Time, the rest in H0:H1.
+func (s *stream) paceRec(r *tf.Record, tn int64) {
+	us := tn / 1000
+	if tn < 0 && us*1000 != tn {
+		us-- // floor
+	}
+	r.SetRem(tn)
+	s.mu.Lock()
+	if rel, ok := s.fastRel(us); ok {
+		s.writeRel(r, rel)
+	} else {
+		s.recLocked(r, us)
+	}
+	s.mu.Unlock()
 }
 
 // event records an event now.

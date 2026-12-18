@@ -21,6 +21,7 @@
 //	fectrace rise [flags] FILE...       per -episode: onset, first eligible loss sample, first full block at max (#33)
 //	fectrace cap [flags] FILE...        forced parity in the episodes, the controller with other maxima, and the wire load (#33)
 //	fectrace target [flags] FILE...     the controller with other loss targets: residual loss, wire, by block size, windows, runs (#36)
+//	fectrace pacelat FILE...            -pace-obs traces: each paced packet's wait split into ideal, service and writer parts (#44)
 //
 // ctl, rise and cap take -minpar (the sender's; not in the header), -warm and -quiet (when a
 // mid-session replay counts as in step). rise and cap take -episode FROM/TO (repeatable) and
@@ -48,7 +49,7 @@ func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(s string) error { *m = append(*m, s); return nil }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats|floor|pace|ctl|rise|cap|target [flags] FILE...")
+	fmt.Fprintln(os.Stderr, "usage: fectrace ls|dump|join|stats|floor|pace|pacelat|ctl|rise|cap|target [flags] FILE...")
 	os.Exit(2)
 }
 
@@ -180,6 +181,8 @@ func main() {
 		default:
 			err = capReplay(files, pairs, *grace, *minpar, *warm, *quiet, o)
 		}
+	case "pacelat":
+		err = paceLat(files)
 	case "pace":
 		if !limit.set {
 			limit.v = paceRate.v
@@ -265,6 +268,14 @@ func dump(files []string) error {
 				b := r.Report()
 				fmt.Fprintf(w, "expected %d lost %d unrecovered %d (mod 2^16)\n",
 					uint16(b[0])<<8|uint16(b[1]), uint16(b[2])<<8|uint16(b[3]), uint16(b[4])<<8|uint16(b[5]))
+			case tf.KEnq:
+				fmt.Fprintf(w, "+%03dns ordinal %d charge %d\n", r.Rem(), r.A(), r.B)
+			case tf.KRelease:
+				fmt.Fprintf(w, "+%03dns released to %d, escaped %d\n", r.Rem(), r.A(), r.B)
+			case tf.KSettle:
+				fmt.Fprintf(w, "+%03dns settled to %d took %dns flags %#x class %d\n", r.Rem(), r.A(), r.B, r.Idx&0x0f, r.Idx>>4)
+			case tf.KPhase:
+				fmt.Fprintf(w, "+%03dns %s b %d\n", r.Rem(), tf.PhaseName(r.A()), r.B)
 			case tf.KEvent:
 				if hf, ht, ok := r.Hole(); ok {
 					fmt.Fprintf(w, "%s records %d missing %s .. %s\n", tf.EventName(r.Idx), r.A(), ts(base+hf), ts(base+ht))
