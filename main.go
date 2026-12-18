@@ -507,23 +507,42 @@ func client(k, mmin, mmax int) {
 	go encodeLoop(local, remote, func() net.Addr { return ra }, k, mmax, a, learn, txs)
 
 	// decode: server -> local WireGuard
+	x := &rxPath{rxs: rxs, txs: txs, a: a, rw: newWriter(remote, ob), rb: make([]byte, reportLen), ra: ra, server: server}
 	p := &pool{}
-	d := newDecoder(p)
+	var sp *spool
+	if pipeMode > 1 {
+		sp = &spool{}
+		p.src = sp
+	}
+	x.d = newDecoder(p)
+	go stats(func() (dcount, int) {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		return x.d.counts(), -1
+	})
+	if pipeMode > 1 {
+		newRxPipe(pipeMode, remote, newWriter(local, nil), x, sp, func() *net.UDPAddr { return wg.Load() }).start()
+		select {} // the pipeline runs for the life of the process
+	}
 	r := newReader(remote, 0)
 	w := newWriter(local, nil)
-	rw := newWriter(remote, ob) // reports back to the server
-	rb := make([]byte, reportLen)
-	var lastRep time.Time
 	var to net.Addr
+	var at int64 // -pipe-prof: the batch's read time
 	out := func(b []byte) { w.add(b, to) }
-	var mu sync.Mutex // the decoder's counters, for the stats line
-	go stats(func() (dcount, int) {
-		mu.Lock()
-		defer mu.Unlock()
-		return d.counts(), -1
-	})
+	if pm != nil {
+		pm.latency(w)
+		out = func(b []byte) { w.addAt(b, to, at) }
+	}
+	took := func(i int, kept bool) {
+		if kept {
+			r.take(i)
+		}
+	}
+	prof := profStage("inline")
 	for {
+		t := prof.mark()
 		n, err := r.read(p)
+		t = prof.add(phIO, t)
 		if err != nil {
 			if r.s.readErr(err) {
 				continue
@@ -538,53 +557,78 @@ func client(k, mmin, mmax int) {
 			continue
 		}
 		now := time.Now()
-		tnow := traceNow()
-		got := false
-		mu.Lock()
-		for i := 0; i < n; i++ {
-			msg := &r.msgs[i]
-			ua, ok := msg.Addr.(*net.UDPAddr)
-			if !ok || unmapped(ua) != server || lossy() {
-				continue
-			}
-			ln := unwire(r.bufs[i], msg.N)
-			if ln < 0 {
-				rxs.traceRx(r.bufs[i], -1, msg.N, unwireCode(msg.N), tnow)
-				continue
-			}
-			if isReport(r.bufs[i], ln) {
-				ctr.reports.Add(1)
-				txs.traceReport(tf.KReportRx, r.bufs[i], tnow)
-				if a != nil {
-					a.report(r.bufs[i], now)
-				}
-				continue
-			}
-			ctr.in.Add(1)
-			got = true
-			var rec tf.Record
-			bad, dups, stale := d.bad, d.dups, d.stale
-			if rxs != nil {
-				rec = rxRecord(r.bufs[i], ln, msg.N)
-			}
-			if d.packet(r.bufs[i], ln, out) {
-				r.take(i)
-			}
-			if rxs != nil {
-				rec.Code = rxCode(bad, dups, stale, d)
-				rxs.rec(&rec, tnow)
-			}
+		if pm != nil {
+			at = monoAt(now)
 		}
-		if got && now.Sub(lastRep) >= reportEvery {
-			rw.add(rb[:d.encodeReport(rb)], ra)
-			rxs.traceReport(tf.KReportTx, rb, tnow)
-			lastRep = now
-		}
-		mu.Unlock()
+		x.batch(r.msgs[:n], r.bufs, now, traceNow(), out, took)
+		t = prof.mark()
 		w.flush()
-		rw.flush()
+		x.rw.flush()
+		prof.add(phIO, t)
 		p.release()
+		prof.done(1)
 	}
+}
+
+// rxPath is the client's decode of received wire packets: unwire, reports, FEC decode, and
+// the reports it sends back. The inline loop and the -pipeline decoder share it.
+type rxPath struct {
+	d        *decoder
+	rxs, txs *stream
+	a        *adapt
+	rw       *writer // reports back to the server
+	rb       []byte
+	lastRep  time.Time
+	ra       *net.UDPAddr
+	server   netip.AddrPort
+	mu       sync.Mutex // the decoder's counters, for the stats line
+}
+
+// batch decodes received messages (bufs[i] holds msgs[i]) read at now (tnow: trace clock).
+// Decoded packets go to out. took(i, kept) follows each packet the decoder was given: kept,
+// the decoder keeps bufs[i] (the caller must not reuse it).
+func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow int64, out func([]byte), took func(i int, kept bool)) {
+	d, rxs := x.d, x.rxs
+	got := false
+	x.mu.Lock()
+	for i := range msgs {
+		msg := &msgs[i]
+		ua, ok := msg.Addr.(*net.UDPAddr)
+		if !ok || unmapped(ua) != x.server || lossy() {
+			continue
+		}
+		ln := unwire(bufs[i], msg.N)
+		if ln < 0 {
+			rxs.traceRx(bufs[i], -1, msg.N, unwireCode(msg.N), tnow)
+			continue
+		}
+		if isReport(bufs[i], ln) {
+			ctr.reports.Add(1)
+			x.txs.traceReport(tf.KReportRx, bufs[i], tnow)
+			if x.a != nil {
+				x.a.report(bufs[i], now)
+			}
+			continue
+		}
+		ctr.in.Add(1)
+		got = true
+		var rec tf.Record
+		bad, dups, stale := d.bad, d.dups, d.stale
+		if rxs != nil {
+			rec = rxRecord(bufs[i], ln, msg.N)
+		}
+		took(i, d.packet(bufs[i], ln, out))
+		if rxs != nil {
+			rec.Code = rxCode(bad, dups, stale, d)
+			rxs.rec(&rec, tnow)
+		}
+	}
+	if got && now.Sub(x.lastRep) >= reportEvery {
+		x.rw.add(x.rb[:d.encodeReport(x.rb)], x.ra)
+		rxs.traceReport(tf.KReportTx, x.rb, tnow)
+		x.lastRep = now
+	}
+	x.mu.Unlock()
 }
 
 // ------------------------------------------------------------ server
@@ -812,6 +856,7 @@ func stats(dec func() (dcount, int)) {
 		s += sendLine()
 		s += paceLine()
 		s += paceObsLine()
+		s += pipeLine()
 		if *fPaceObs && trc != nil {
 			paceMarkReq.Add(1) // each paced loop notes this line in its trace (EvPaceMark)
 		}
@@ -950,6 +995,11 @@ func main() {
 	}
 	setMaxPayload(*fMaxPkt)
 	paceSetup()
+	check(parsePipeline())
+	pipeProfSetup()
+	if pipeMode > 1 && !*fClient {
+		log.Fatalf("-pipeline %s: client only (-c) for now", *fPipeline)
+	}
 	if *fShortEps < 0 || *fShortEps >= 100 {
 		log.Fatalf("-shorteps %v: want a percentage between 0 (off) and 100, e.g. 0.1", *fShortEps)
 	}

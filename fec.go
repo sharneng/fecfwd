@@ -73,6 +73,7 @@ type pool struct {
 	free    [][]byte
 	pending []pend
 	mark    uint64
+	src     *spool // -pipeline: refill from this shared pool, in chunks (nil: allocate)
 }
 
 type pend struct {
@@ -85,6 +86,10 @@ func (p *pool) get() []byte {
 		b := p.free[n-1]
 		p.free = p.free[:n-1]
 		return b
+	}
+	if p.src != nil {
+		p.free = p.src.take(p.free, spoolChunk)
+		return p.get()
 	}
 	bufsMade.Add(1)
 	return make([]byte, bufSize)
@@ -428,6 +433,13 @@ func (d *decoder) drop(b *block) {
 	}
 	d.slots = append(d.slots, b.bufs)
 	b.bufs = nil
+}
+
+// dropAll lets go of every buffer the decoder holds (-pipeline's reclaim, after stop).
+func (d *decoder) dropAll() {
+	for i := range d.ring {
+		d.drop(&d.ring[i])
+	}
 }
 
 func (d *decoder) recycle(b *block, seq uint32) {
