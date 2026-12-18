@@ -43,6 +43,12 @@ fecfwd -c -l 127.0.0.1:LOCAL_PORT -r HUB_IP:FEC_PORT -f 20:1
 
 On Linux the FEC socket also has `IP_RECVERR`, so a packet the qdisc drops fails its send with `ENOBUFS` (counted, and the packet dropped) instead of vanishing. On an unconnected socket that also queues every ICMP error the socket gets, charged to its receive buffer, and leaves it pending for the next send or receive call: fecfwd drains the queue whenever a call reports one, and sends again a packet whose send failed with an ICMP error class (it was for an earlier packet).
 
+### Client receive pipeline: `-pipeline 2|3`
+
+By default each direction of fecfwd is one goroutine, so it runs on one core at most. `-pipeline` (client only; issue #46) splits the client's decode direction, server → local WireGuard, which carries the client's downloads. `3` runs reader (recvmmsg) | decoder | writer (sendmmsg to WireGuard) as three goroutines. `2` runs reader+decoder | writer. Default `off`. There is still a single ordered decoder, and the wire format, FEC, reports, traces and counters are unchanged. Stages pass whole batches through bounded queues (8 read batches, 16 messages of up to 64 packets). The stats line adds ` | pipe bufs N free N slots-queued N msgs-queued N`. A buffer the decoder lets go of is reused only after the writer has sent every packet that may point into it.
+
+On one core, it gains nothing. In a loopback load test on four arm64 cores (M-series, 20:0, 1300 B; delivered packets/s, 2 runs each), the inline loop reached 0.91M on 4 cores. `-pipeline 2` reached 1.10–1.12M and `3` 1.07–1.10M; on 1 core all three were at 0.91–0.95M. `-pipe-prof` (test only) locks each stage to a thread and adds each stage's CPU and wait shares to the stats line.
+
 ### Status file: `-status FILE`
 
 `-status FILE` (issue #30) rewrites `FILE` every 100 ms with one `key=value` line for a shaper controller to poll. The line goes to a temp file in `FILE`'s directory and is renamed over `FILE`, so a reader sees a whole line, either the new one or the previous one. A goroutine writes it from atomics and a short-held lock, so a slow reader or disk doesn't hold up packets. fecfwd exits if the first write fails; after that, a failed write is logged once until one succeeds.
