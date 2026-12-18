@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sharneng/fecfwd/internal/pace"
+	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
 // -pace (issue #24): space the FEC packets an encode loop sends at a rate ceiling, so a clump
@@ -27,6 +28,9 @@ var paceCfg *pace.Config // nil: off
 // paceSetup checks the -pace flags.
 func paceSetup() {
 	if *fPace == "" {
+		if *fPaceObs {
+			log.Fatalf("-pace-obs needs -pace")
+		}
 		return
 	}
 	bps, err := parseRate(*fPace)
@@ -99,6 +103,7 @@ type sender struct {
 	qBytes              int64      // queued bytes
 	qOld                int64      // oldest queued packet's time (valid when qAny)
 	qAny                bool       // something is queued
+	obs                 *paceObs   // -pace-obs (nil: off)
 }
 
 func newSender(w *writer, p *pool) *sender {
@@ -109,6 +114,10 @@ func newSender(w *writer, p *pool) *sender {
 	if paceCfg != nil {
 		s.pc = pace.New(*paceCfg)
 		w.enq, w.clock, w.waited = make([]int64, len(w.msgs)), s.clock, sendWaited
+		if *fPaceObs {
+			s.obs = newPaceObs(s, w.tr)
+			w.called, w.flushing = s.obs.called, s.obs.flushing
+		}
 	}
 	w.beforeFlush = s.publish
 	return s
@@ -170,6 +179,9 @@ func (s *sender) pushAs(b []byte, to net.Addr, eps bool) {
 	s.enq++
 	s.p.mark = s.enq // buffers put from now on may be pointed at by this packet
 	s.pc.Push(int(c), now)
+	if s.obs != nil {
+		s.obs.pushed(int(c), now)
+	}
 	s.q = append(s.q, qpkt{b, to, now})
 }
 
@@ -189,7 +201,14 @@ func (s *sender) send() {
 		s.p.release()
 		return
 	}
-	k := s.pc.Release(s.now())
+	if s.obs != nil {
+		s.obs.enter(tf.PhRel, 0)
+	}
+	now := s.now()
+	k := s.pc.Release(now)
+	if s.obs != nil {
+		s.obs.released(k, now)
+	}
 	// What stays queued, published before the writer (whose implicit flushes can block) gets
 	// the released packets.
 	s.qh += k

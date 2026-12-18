@@ -70,11 +70,19 @@ func register(s *sender) {
 		senders.set = map[*sender]struct{}{}
 	}
 	senders.set[s] = struct{}{}
+	if s.pc != nil {
+		paced.loops.Add(1)
+		paced.gen.Add(1)
+	}
 	senders.Unlock()
 }
 
 func unregister(s *sender) {
 	senders.Lock()
+	if _, ok := senders.set[s]; ok && s.pc != nil {
+		paced.loops.Add(^uint64(0))
+		paced.gen.Add(1)
+	}
 	delete(senders.set, s)
 	senders.Unlock()
 }
@@ -91,6 +99,10 @@ type status struct {
 	// par_target (issue #42): parity shards per full block of parK at sample time, the highest
 	// adapt.target across live encode loops (adaptive; parMax with none), or the fixed m.
 	parTarget, parK, parMax int
+	// -pace-obs (issue #44): cumulative pacer counters, all paced loops.
+	obs                             bool
+	obsCredit, obsAge, obsSize      uint64 // released packets by reason
+	obsLate, obsBacklog, obsClipped uint64 // late packets (wait > -pace-delay); backlog ns; clipped credit bytes
 }
 
 // snapshot reads the counters and gauges. now is the monotonic clock (monoNow) for the queue age.
@@ -104,6 +116,11 @@ func snapshotAt(now int64, wall time.Time) status {
 		escapes: sctr.escapes.Load(), excessBytes: sctr.excessBytes.Load(),
 	}
 	st.wirePkts, st.wireBytes, st.epsWireBytes = stc.wire.load()
+	if *fPaceObs && paceCfg != nil {
+		st.obs = true
+		st.obsCredit, st.obsAge, st.obsSize = octr.funded.Load(), octr.age.Load(), octr.size.Load()
+		st.obsLate, st.obsBacklog, st.obsClipped = sctr.late.Load(), octr.backlogNS.Load(), octr.clipped.Load()
+	}
 	st.parK, st.parMax, st.parTarget = parProf.k, parProf.max, parProf.max
 	adaptive := 0
 	senders.Lock()
@@ -161,6 +178,14 @@ func (s *status) line() []byte {
 	kv("par_target", int64(s.parTarget))
 	kv("par_k", int64(s.parK))
 	kv("par_max", int64(s.parMax))
+	if s.obs {
+		ku("pace_credit_pkts", s.obsCredit)
+		ku("pace_age_pkts", s.obsAge)
+		ku("pace_size_pkts", s.obsSize)
+		ku("pace_late_pkts", s.obsLate)
+		ku("pace_backlog_ns", s.obsBacklog)
+		ku("pace_clipped_bytes", s.obsClipped)
+	}
 	return append(b, '\n')
 }
 

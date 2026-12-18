@@ -32,9 +32,13 @@ import (
 )
 
 const (
-	Magic     = "FECTRC01"
-	Version   = 1
-	RecordLen = 16
+	Magic   = "FECTRC01"
+	Version = 1
+	// VersionPace is the version of a TX stream written with -pace-obs (issue #44): the header
+	// adds Pace and PaceObs and the file holds the pace records (KEnq .. KPhase). Every other
+	// stream is written as Version, byte for byte as before.
+	VersionPace = 2
+	RecordLen   = 16
 	// MaxSpanUS is how long one file may cover: times are u32 µs (wrap at 71.6 min).
 	MaxSpanUS = 3600_000_000
 )
@@ -52,7 +56,73 @@ const (
 	KRxOther    = 0x13 // ... anything else (unwrap failed, unknown type): H0 = the type byte
 	KReportTx   = 0x14 // a loss report sent: Report = its 6 counter bytes
 	KEvent      = 0x20 // an event: Idx = event type, A, B as per type
+
+	// Pace observations (-pace-obs, issue #44), on a paced TX stream only. Their times are
+	// exact: Time is µs as usual and H0:H1 (little endian) the ns remainder, 0..999 (PaceNS).
+	// A, B as per kind. All are written by the encode loop alone, in the order it measured them,
+	// and the writer never puts one before its file's base (see EvPaceClip).
+	KEnq     = 0x07 // a packet queued for the pacer: A = enqueue ordinal (1, 2, ... mod 2^32), B = its charge, bytes (pace.Charge)
+	KRelease = 0x08 // a Release that let k > 0 packets go: A = released ordinal after it, B = of the k, escaped (not on credit: the last B)
+	KSettle  = 0x09 // one send call of a flush (Time = its start): A = settled ordinal after it; B = duration ns (DurUnknown: 4.29 s or more); Idx = Settle* flags | errno class << 4
+	KPhase   = 0x0A // the encode loop entered phase A (Ph*): B as per phase (WaitNone, ReadData ...)
 )
+
+// KSettle flags (low nibble of Idx). The high nibble is the errno class of a returned error.
+const (
+	SettlePartial   = 0x1 // fewer sent than asked, without an error
+	SettleError     = 0x2 // the call returned an error (or sent nothing)
+	SettleAbandoned = 0x4 // the last packet settled by this call was given up on (counted in A, not sent)
+	SettleRetry     = 0x8 // the next packet is sent again by the next call (not settled here)
+)
+
+// DurUnknown is a KSettle duration of 2^32-1 ns or more: unknown, not exact.
+const DurUnknown = math.MaxUint32
+
+// Encode-loop phases (KPhase A). Consecutive KPhase records partition the loop's time.
+const (
+	PhWait     = 1 // in the read call: B = its deadline - now, ns (0: already past; WaitNone: none; capped at WaitNone-1)
+	PhProc     = 2 // the read returned (B: Read*): decode, encode, queue
+	PhRel      = 3 // the pacer's Release and the queue's housekeeping
+	PhFlush    = 4 // the writer's send calls
+	PhErrSleep = 5 // sleeping after a read error
+)
+
+// WaitNone is a PhWait B: no read deadline.
+const WaitNone = math.MaxUint32
+
+// How the read returned (PhProc B).
+const (
+	ReadData     = 0
+	ReadDeadline = 1
+	ReadError    = 2
+	ReadClosed   = 3
+)
+
+// IsPace says whether kind is a pace observation (exact time, written by the encode loop).
+func IsPace(kind byte) bool { return kind >= KEnq && kind <= KPhase }
+
+// PaceNS is a pace record's exact time, ns on the process's monotonic trace clock (the base's
+// BaseMonoUS, plus Time, plus the ns remainder).
+func (h *Header) PaceNS(r *Record) int64 {
+	return (h.BaseMonoUS+int64(r.Time))*1000 + int64(r.Rem())
+}
+
+// Rem is a pace record's ns remainder (H0:H1).
+func (r *Record) Rem() uint16 { return uint16(r.H0) | uint16(r.H1)<<8 }
+
+// SetRem sets a pace record's Rem from a time in ns (Time is set when written).
+func (r *Record) SetRem(ns int64) {
+	rem := uint16(((ns % 1000) + 1000) % 1000)
+	r.H0, r.H1 = byte(rem), byte(rem>>8)
+}
+
+// PaceConfig is the pacer's setting, in the header of a -pace-obs stream.
+type PaceConfig struct {
+	RateBps  float64 `json:"rate_Bps"`   // bytes/s
+	Burst    float64 `json:"burst"`      // bytes
+	MaxAgeNS int64   `json:"max_age_ns"` // -pace-delay
+	MaxBytes int     `json:"max_bytes"`  // -pace-max
+}
 
 // Event types (Record.Idx of a KEvent).
 const (
@@ -64,6 +134,9 @@ const (
 	EvResume  = 6 // tracing resumed at Time: A = records dropped while suspended; a hole from the suspension
 	EvConfig  = 7 // reserved: runtime -f change (phase 2)
 	EvPartEnd = 8 // this file ends here, the stream goes on in the next part (rotation)
+	// -pace-obs streams only (issue #44):
+	EvPaceClip = 9  // a pace observation (A = its kind) was taken before this file's base: lost, not clamped; analysis stops here
+	EvPaceMark = 10 // the stats line's tick, seen by the encode loop: A = the online late counter (all loops, mod 2^32), B = paced-loop registration generation, H0 = paced loops registered (capped at 255)
 )
 
 // A file is evidence of recording up to its close or part-end event, or to the next part's base
@@ -115,7 +188,7 @@ type Record struct {
 	Pad     byte   // packets: obfuscation padding (0..15)
 	Outcome byte   // TX packets: OutSent / OutFailed
 	Code    byte   // TX: errno class; RX: validation result
-	B       uint32 // batch, event: B (bytes 8:12)
+	B       uint32 // batch, event, pace records: B (bytes 8:12)
 	Time    uint32 // µs since the file's base
 }
 
@@ -152,7 +225,7 @@ func (r *Record) Put(b []byte) {
 	b[5] = r.Idx
 	b[6], b[7] = r.H0, r.H1
 	switch r.Kind {
-	case KBatch, KEvent:
+	case KBatch, KEvent, KEnq, KRelease, KSettle, KPhase:
 		binary.LittleEndian.PutUint32(b[8:12], r.B)
 	default:
 		binary.LittleEndian.PutUint16(b[8:10], r.Len)
@@ -173,7 +246,7 @@ func Get(b []byte) Record {
 		Time: binary.LittleEndian.Uint32(b[12:16]),
 	}
 	switch r.Kind {
-	case KBatch, KEvent:
+	case KBatch, KEvent, KEnq, KRelease, KSettle, KPhase:
 		r.B = binary.LittleEndian.Uint32(b[8:12])
 	default:
 		r.Len = binary.LittleEndian.Uint16(b[8:10])
@@ -239,6 +312,9 @@ type Header struct {
 	// The file's base: record times are µs after it. Both taken together.
 	BaseWallNS int64 `json:"base_wall_ns"` // Unix ns
 	BaseMonoUS int64 `json:"base_mono_us"` // µs on the process's monotonic trace clock
+	// -pace-obs (VersionPace only): the pacer's setting, and that the stream holds pace records.
+	Pace    *PaceConfig `json:"pace,omitempty"`
+	PaceObs bool        `json:"pace_obs,omitempty"`
 }
 
 // StreamID identifies the stream a file belongs to (all its parts share it).
@@ -368,6 +444,14 @@ func KindName(k byte) string {
 		return "report-tx"
 	case KEvent:
 		return "event"
+	case KEnq:
+		return "enq"
+	case KRelease:
+		return "release"
+	case KSettle:
+		return "settle"
+	case KPhase:
+		return "phase"
 	}
 	return fmt.Sprintf("kind-%#x", k)
 }
@@ -391,8 +475,29 @@ func EventName(e byte) string {
 		return "config"
 	case EvPartEnd:
 		return "part-end"
+	case EvPaceClip:
+		return "pace-clip"
+	case EvPaceMark:
+		return "pace-mark"
 	}
 	return fmt.Sprintf("event-%d", e)
+}
+
+// PhaseName names an encode-loop phase.
+func PhaseName(p uint32) string {
+	switch p {
+	case PhWait:
+		return "wait"
+	case PhProc:
+		return "proc"
+	case PhRel:
+		return "rel"
+	case PhFlush:
+		return "flush"
+	case PhErrSleep:
+		return "errsleep"
+	}
+	return fmt.Sprintf("phase-%d", p)
 }
 
 // RxName names an RX validation result.

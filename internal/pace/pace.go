@@ -88,6 +88,15 @@ type Stats struct {
 	MaxQueueBytes     int
 	MaxAge            int64 // longest wait of a released packet, ns
 	WaitSum           int64 // total wait of released packets, ns
+	// Per released packet (issue #44): on credit, or escaped, by its own age at release (age:
+	// at least MaxAge; size: younger, released by the MaxBytes bound). Funded+AgePkts+SizePkts = Out.
+	Funded, FundedBytes uint64
+	AgePkts, SizePkts   uint64
+	// Backlog is the time the queue was non-empty, ns, over periods that have ended (BacklogAt
+	// adds the current one). Clipped is the credit, bytes, the Burst cap took away while the
+	// queue was non-empty: what an uncapped bucket would have had on top.
+	Backlog int64
+	Clipped float64
 }
 
 type item struct {
@@ -104,6 +113,7 @@ type Pacer struct {
 	head   int
 	n      int
 	bytes  int
+	since  int64 // when the queue last became non-empty (valid while n > 0)
 	S      Stats
 }
 
@@ -125,6 +135,9 @@ func (p *Pacer) Push(size int, now int64) {
 		}
 		p.q, p.head = q, 0
 	}
+	if p.n == 0 {
+		p.since = now
+	}
 	p.q[(p.head+p.n)%len(p.q)] = item{size, now}
 	p.n++
 	p.bytes += size
@@ -136,6 +149,14 @@ func (p *Pacer) Push(size int, now int64) {
 
 func (p *Pacer) refill(now int64) {
 	if p.lastT != math.MinInt64 && now > p.lastT {
+		if p.n > 0 {
+			// Only the queue empties the bucket's use, and it empties only in Release, which
+			// refills first: since lastT the queue was empty until since (if later), then
+			// non-empty. Credit capped while it was empty is no loss.
+			tb := max(p.lastT, p.since)
+			c := math.Min(p.c.Burst, p.tokens+p.c.Rate*float64(tb-p.lastT)/1e9)
+			p.S.Clipped += math.Max(0, c+p.c.Rate*float64(now-tb)/1e9-p.c.Burst)
+		}
 		p.tokens = math.Min(p.c.Burst, p.tokens+p.c.Rate*float64(now-p.lastT)/1e9)
 	}
 	p.lastT = max(p.lastT, now)
@@ -159,9 +180,13 @@ func (p *Pacer) pop(now int64) item {
 // the age or size bound (an escape).
 func (p *Pacer) Release(now int64) int {
 	p.refill(now)
+	busy := p.n > 0
 	k := 0
 	for p.n > 0 && p.tokens >= 0 {
-		p.tokens -= float64(p.pop(now).size)
+		sz := p.pop(now).size
+		p.tokens -= float64(sz)
+		p.S.Funded++
+		p.S.FundedBytes += uint64(sz)
 		k++
 	}
 	esc, byAge := false, false
@@ -172,6 +197,11 @@ func (p *Pacer) Release(now int64) int {
 		}
 		if !esc {
 			esc, byAge = true, age
+		}
+		if age {
+			p.S.AgePkts++
+		} else {
+			p.S.SizePkts++
 		}
 		it := p.pop(now)
 		p.S.ExcessPkts++
@@ -184,7 +214,18 @@ func (p *Pacer) Release(now int64) int {
 			p.S.AgeEscapes++
 		}
 	}
+	if busy && p.n == 0 {
+		p.S.Backlog += max(now-p.since, 0)
+	}
 	return k
+}
+
+// BacklogAt is Stats.Backlog plus the current non-empty period up to now.
+func (p *Pacer) BacklogAt(now int64) int64 {
+	if p.n == 0 {
+		return p.S.Backlog
+	}
+	return p.S.Backlog + max(now-p.since, 0)
 }
 
 // Next is when Release will next have something to send: now or later; ok is false with an
@@ -207,10 +248,18 @@ func (p *Pacer) Next(now int64) (at int64, ok bool) {
 // something is due. at must be sorted; size is what the sender charges (Charge). It
 // returns each packet's release time, in order, and the pacer, for its stats.
 func Replay(c Config, at []int64, size []int) ([]int64, *Pacer) {
-	p := New(c)
-	rel := make([]int64, 0, len(at))
+	rel, _, p := ReplayDetail(c, at, size)
+	return rel, p
+}
+
+// ReplayDetail is Replay that also says, per packet, whether it escaped (left without credit:
+// by its age or the queue's size) rather than on credit.
+func ReplayDetail(c Config, at []int64, size []int) (rel []int64, escaped []bool, p *Pacer) {
+	p = New(c)
+	rel = make([]int64, 0, len(at))
+	escaped = make([]bool, 0, len(at))
 	if len(at) == 0 {
-		return rel, p
+		return rel, escaped, p
 	}
 	i := 0
 	now := at[0]
@@ -227,9 +276,13 @@ func Replay(c Config, at []int64, size []int) ([]int64, *Pacer) {
 			p.Push(size[i], now)
 			i++
 		}
-		for k := p.Release(now); k > 0; k-- {
+		f0 := p.S.Funded
+		k := p.Release(now)
+		funded := int(p.S.Funded - f0)
+		for j := 0; j < k; j++ {
 			rel = append(rel, now)
+			escaped = append(escaped, j >= funded) // credit first, then the escaped prefix
 		}
 	}
-	return rel, p
+	return rel, escaped, p
 }
