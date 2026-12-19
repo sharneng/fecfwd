@@ -593,11 +593,11 @@ func client(k, mmin, mmax int) {
 		return x.d.counts(), -1
 	})
 	if pipeMode > 1 {
-		newRxPipe(pipeMode, remote, newWriter(local, nil), x, sp, func() *net.UDPAddr { return wg.Load() }).start()
+		newRxPipe(pipeMode, remote, newLocalWriter(local), x, sp, func() *net.UDPAddr { return wg.Load() }).start()
 		select {} // the pipeline runs for the life of the process
 	}
 	r := newReader(remote, 0)
-	w := newWriter(local, nil)
+	w := newLocalWriter(local)
 	var to net.Addr
 	var at int64 // -pipe-prof: the batch's read time
 	out := func(b []byte) { w.add(b, to) }
@@ -734,7 +734,7 @@ func newSession(c *net.UDPConn, pub sock, p *pool, peer *net.UDPAddr, k, mmin, m
 			s.a.tr = s.tx
 		}
 	}
-	s.w = newWriter(s.local, nil)
+	s.w = newLocalWriter(s.local)
 	sw := s.w
 	s.out = func(b []byte) { sw.add(b, nil) }
 	s.touch()
@@ -931,6 +931,7 @@ func stats(dec func() (dcount, int)) {
 		s += paceLine()
 		s += paceObsLine()
 		s += pipeLine()
+		s += gsoLine()
 		if *fPaceObs && trc != nil {
 			paceMarkReq.Add(1) // each paced loop notes this line in its trace (EvPaceMark)
 		}
@@ -1071,6 +1072,7 @@ func main() {
 	paceSetup()
 	check(parsePipeline())
 	check(parsePipelineTx())
+	check(parseGSO())
 	pipeProfSetup()
 	if pipeMode > 1 && !*fClient {
 		log.Fatalf("-pipeline %s: client only (-c) for now", *fPipeline)
