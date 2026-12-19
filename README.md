@@ -58,6 +58,12 @@ On one core, it gains nothing. In a loopback load test on four arm64 cores (M-se
 
 **Unpaced only.** A pacer in front of the handoff would pace the handoff, not the wire, so `-pipeline-tx` refuses `-pace` and `-pace-obs` until the writing stage owns the pacer. It also refuses `-trace`. On a 4-core A53 acting as a hub, `2` raised UDP delivery from about 390 to 490 Mb/s and TCP at 20:10 from about 180 to 238 Mb/s. `3` was no faster, and its queue delay is not measured yet, so start with `2`. On 1–2 vCPU VPSes it only adds CPU (+10–25% per packet).
 
+### Segmentation offload to WireGuard: `-gso`
+
+`-gso` (Linux 4.18+, client and server; issue #46) sends the decoded packets to local WireGuard with UDP segmentation offload. A batch to WireGuard is mostly runs of equal-size packets to one address. Each run, up to `-gso-limit` packets (default and most 64) and 64 KiB, goes to the kernel as one datagram that it splits back into the same packets. So the send path runs once per run, not once per packet. WireGuard receives exactly the packets it would without `-gso`, in the same order. Default off. It works with `-pipeline`. Startup refuses `-gso` on a kernel without UDP segmentation; if the kernel later refuses a group, fecfwd logs it once and sends plain packets from then on. The stats line adds ` | gso pkts N sends N grouped N`, plus ` OFF` once it has turned itself off.
+
+It helps only when packets arrive in bursts, which is when a line is saturated. Behind a smooth shaper, batches hold a packet or two and there is nothing to group. On a 4-core A53 spoke receiving an unshaped line (20:0, 1300 B, about 680 Mb/s offered), inline delivery rose from about 330 to 420–500 Mb/s, with no more client CPU; `-pipeline 2 -gso` reached about 490 Mb/s. On the same router behind a 200 Mbit/s shaper it changed nothing.
+
 ### Status file: `-status FILE`
 
 `-status FILE` (issue #30) rewrites `FILE` every 100 ms with one `key=value` line for a shaper controller to poll. The line goes to a temp file in `FILE`'s directory and is renamed over `FILE`, so a reader sees a whole line, either the new one or the previous one. A goroutine writes it from atomics and a short-held lock, so a slow reader or disk doesn't hold up packets. fecfwd exits if the first write fails; after that, a failed write is logged once until one succeeds.
