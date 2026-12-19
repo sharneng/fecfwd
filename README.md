@@ -1,6 +1,6 @@
 # fecfwd
 
-A lean forward-error-correction (FEC) forwarder for UDP tunnels such as WireGuard over lossy links. It does the same job as [UDPspeeder](https://github.com/wangyu-/UDPspeeder) in mode 1, with about a third of the CPU per Mbit/s.
+A lean forward-error-correction (FEC) forwarder for UDP tunnels such as WireGuard over lossy links, with an optional native Linux IP tunnel. It does the same job as [UDPspeeder](https://github.com/wangyu-/UDPspeeder) in mode 1, with about a third of the CPU per Mbit/s.
 
 **Status: in use.** Since 2026-12-06 it carries a live WireGuard tunnel between a GL-MT5000 (client) and an x86_64 hub (server), with `-kfile`. It isn't wire-compatible with UDPspeeder.
 
@@ -15,6 +15,61 @@ fecfwd -c -l 127.0.0.1:LOCAL_PORT -r HUB_IP:FEC_PORT -f 20:1
 ```
 
 `-f k:m` is what *this end* adds to what it sends: m parity packets for every k data packets (k >= 2). Put the heavy ratio on the end that sends into the lossy direction. Other flags: `-timeout` (close a part-filled block, default 4 ms), `-maxpkt` (largest UDP payload forwarded, default 1500 bytes; fecfwd adds 8 bytes of header, 10 on parity, plus up to 18 with `-k`; give both ends the same value), `-stats 10s` (log counters), `-rcvbuf`, `-drop 0.15` (test only: drop that share of received packets; `-stats` then shows `testdrop`, the count) and `-pprof 127.0.0.1:6060` (debug, only in builds with `-tags pprof`: serves Go's pprof). `-stats` lines count `oversize` datagrams dropped (payloads over `-maxpkt`, and wire packets longer than the largest valid one), and also carry the decoder's counters (`delivered`, `rebuilt`, `dups`, `stale`, `bad`; on a server summed over all sessions, including closed ones, plus the live `sessions` count) and the runtime's memory figures. `rebuilt / (delivered + rebuilt)` is the share of packets FEC repaired. After `|`, `wire` gives the loss of the direction this end receives, accounted per block once it is 64 blocks old: `expected` shards (data + parity), `lost`, `late` (arrived after their block was accounted as lost: subtract them), `unrecovered` (data lost and not rebuilt), and `reports` received from the peer. After the next `|`, failed sends on all sockets (issue #16): `send-errors`, errors a send call returned, with their classes (`nobufs`, `refused`, `unreach`, `perm`, `other`, only those seen); `partial-batches`, `sendmmsg` calls that sent a prefix and returned the short count (Linux discards their cause, so they have no class; the rest is sent again); `send-abandoned`, packets given up on (traced as `send-failed`); and `errqueue`, ICMP errors drained from the FEC socket's error queue. A failed attempt whose retry succeeds is not abandoned. Drops later than the send call (the NIC, the hypervisor, the path) aren't here, and the qdisc's own counters (`tc -s qdisc`, the kernel's UDP `SndbufErrors`) stay the ground truth for fq drops.
+
+### Native Linux IP tunnel (issue #50)
+
+`-tun IFNAME` forwards IPv4 packets directly between a pair of Linux TUN interfaces over FEC. The hub runs one process and uses one UDP listen port and a separate TUN interface per spoke. The spoke initiates the session to the known hub address, including through CGNAT. Change the spoke's local port on restart as needed; the hub learns its authenticated endpoint. Existing UDP-forwarder invocations continue to use their existing wire format.
+
+**Configuration.** Generate one X25519 key pair per endpoint and one independent random 32-byte PSK per link. These files contain raw binary bytes, not PEM or base64. For example, with OpenSSL, on each endpoint:
+
+```sh
+umask 077
+openssl genpkey -algorithm X25519 -out tun.pem
+openssl pkey -in tun.pem -outform DER | tail -c 32 > tun.private
+openssl pkey -in tun.pem -pubout -outform DER | tail -c 32 > tun.public
+# Generate once per link, copy securely to the other endpoint:
+openssl rand 32 > tun.psk
+```
+
+Exchange public keys and securely provision the PSK. Keep private keys and PSKs readable only by the service account. The commands below use example tunnel addresses and a 1500-byte IPv4 WAN path MTU. Run as an account with access to the configured TUN device.
+
+```sh
+# Hub:
+ip tuntap add dev fec-spoke mode tun
+ip addr add 10.91.0.1/30 dev fec-spoke
+ip link set fec-spoke mtu 1422 up
+fecfwd -s -tun fec-spoke -l :41000 -f 20:10 -maxpkt 1422 \
+  -tun-private-key hub.private -tun-peer-key spoke.public -tun-auth-keyfile tun.psk \
+  -tun-allow-src 10.91.0.2/32 -wire-gso
+
+# Spoke (WAN UDP endpoint can be ephemeral, or set a chosen local port):
+ip tuntap add dev fec-hub mode tun
+ip addr add 10.91.0.2/30 dev fec-hub
+ip link set fec-hub mtu 1422 up
+fecfwd -c -tun fec-hub -l :0 -r HUB_IP:41000 -f 20:0 -maxpkt 1422 \
+  -tun-private-key spoke.private -tun-peer-key hub.public -tun-auth-keyfile tun.psk \
+  -pipeline 2 -wire-gso
+```
+
+Use the same protection mode at both ends. The default `-tun-auth-alg gmac` authenticates all data, parity and reports while leaving their contents visible on the path. Set `-tun-auth-alg gcm` on both ends to encrypt and authenticate the complete inner FEC datagram with AES-256-GCM. Both expose packet sizes and timing. `-tun-unsafe` is for isolated benchmarks only and requires fixed `-l` and `-r` endpoints at both ends.
+
+The supported inner packet size is `-tun-path-mtu` (default 1500) minus 28 bytes for IPv4/UDP, 10 for the largest FEC header, and 40 for authenticated framing (1422 bytes). The ordinary TUN interface must be up with MTU at most `-maxpkt`, which defaults to that path budget in TUN mode. Set both ends to the same limit and lower it for a smaller WAN MTU (e.g. PPPoE: set 1492 at both ends, with maximum inner MTU 1414). Clamp TCP MSS to the selected route MTU when needed. IPv6 and malformed/truncated IP packets are dropped; path MTU is configured, with no automatic discovery or fragmentation in fecfwd. TUN uses ordinary packet read/write, with no VNET_HDR/offloads enabled. Choose queue lengths based on loaded latency and drops.
+
+**Routing and hub isolation.** The example creates only a point-to-point link. To carry Internet traffic, configure forwarding and NAT on the hub, SNAT spoke egress to the assigned TUN address and route only Internet destinations into TUN, retaining a direct WAN route to the hub UDP endpoint. The hub requires an explicit `-tun-allow-src` list of IPv4 prefixes for decoded traffic, including recovered packets. Restrict it to the assigned spoke IP. The spoke may optionally restrict sources too. Install the hub firewall before enabling forwarding: block TUN access to hub services, private/local destinations and other peers, and allow only the intended public-WAN egress and established return traffic. Limit incoming UDP access as appropriate. Keep private-LAN connectivity on a separate route/tunnel. Interface addresses, firewall, shaping, health checks, port hopping and failover remain the routing service's responsibility.
+
+**Compatibility and measurement.** Both TUN directions use the normal fixed or adaptive FEC, short blocks and feedback. `-pipeline 2|3` is available on either peer; `-pipeline-tx 2|3` continues to require unpaced operation with ordinary `-trace` off. Pacing and `-pace-obs` work with inline TX, and `-trace` records the fixed 40-byte wire overhead for fectrace. `-wire-gso` groups runs of equal-size wire datagrams (before the kernel segments them), with the existing partial-send accounting and fallback. It can be used in UDP mode too without obfuscation. `-gso` still means local UDP delivery to WireGuard. TUN rejects `-gso`, `-k` and `-kfile`.
+
+`-stats` includes rejected IP packets, authentication and replay rejection reasons, initiation Noise reads, cheap replay rejections and rate-limited attempts, accepted reordered packets and deepest accepted lag, confirmed sessions and endpoint migrations. `wiretx` and `wirerx` count protected data/parity/report datagrams successfully submitted to the kernel and accepted after authentication, respectively, with IPv4/UDP bytes. Control byte counts are separate (sent successfully and received control-shaped packets); control packet counts include attempts. The existing status wire bytes and pacing charge remain data/parity offered bytes including IP/UDP and protection overhead. An optional `-tun-wire-trace FILE` (new file) records session/counter, FEC type/block/shard, send-call start/return, receive batch time and result in CSV. Join to a capture by session and counter; received rejected counters are unverified. This diagnostic adds logging overhead. Run capacity benchmarks with it off.
+
+#### TUN session and wire protocol v1
+
+Noise IKpsk2 with X25519, AES-GCM and SHA-256 establishes fresh directional transport keys. The prologue binds the version and configured protection mode. The wire header starts with ASCII `FT01`, one-byte kind (1 initiation, 2 response, 3 protected transport), one-byte mode (1 GMAC, 2 GCM), and two zero reserved bytes. Handshake messages end in a 16-byte truncated HMAC-SHA256 admission tag. For the initiation only, an eight-byte big-endian Unix-nanosecond timestamp follows the kind prefix and precedes the Noise message; this MAC-authenticated timestamp permits stale initiation rejection before Noise. The independent admission key is HMAC-SHA256 keyed by the link PSK over a protocol label, mode, initiator static public key and responder static public key; the response tag also covers the exact initiation including its tag. Both peers verify this tag before Noise processing or charging the admission budget. The tagged initiation is 144 bytes and the tagged response is 88 bytes. The initiation contains an encrypted copy of the outer timestamp (which must match) and a random nonzero 64-bit process instance ID. The response contains an encrypted random nonzero 64-bit session ID and the responder process instance ID. Both integers are big-endian. The response proves possession of the responder static key and PSK. On the responder the first authenticated transport frame (including an empty keepalive) confirms the pending keys before they replace an established session. An authenticated initiation alone does not change the active keys or endpoint.
+
+Each protected datagram contains the eight-byte prefix, eight-byte session ID, eight-byte counter and complete FEC datagram, followed by the 16-byte GCM authentication tag. In GCM mode the FEC datagram is ciphertext and the 24-byte header is associated data. In GMAC mode the header and plaintext FEC datagram form the associated data with empty encrypted plaintext. The AES-GCM nonce is four zero bytes and the big-endian counter. Separate fresh Noise directional keys and mode-bound handshakes prevent cross-direction, cross-mode and restart nonce reuse. Counters start at one and are reserved immediately before actual send calls, including retries, with a shared allocator across data/parity, reports and keepalives. Each receive key has its own 32,768-bit (4 KiB) replay window. Sequence bounds, old packets and duplicate counters are checked cheaply, then the tag is verified before advancing replay state or delivering a packet.
+
+The initiator retransmits an identical handshake every two seconds for up to 20 seconds, then uses a fresh ephemeral. The responder verifies the admission MAC, then rejects timestamps at or below the confirmed or pending timestamp and keeps a bounded FIFO of the last 256 processed admission tags across expiry. Eligible Noise reads are limited to four per second, including failed reads. Invalid MACs and stale or cached replays do not charge the limit. When a candidate arrives inside the limit, the responder retains only the MAC-verified initiation with the highest timestamp. The next available slot processes that candidate, on packet arrival or the 250 ms control ticker. This preserves the work bound and lets a newer initiation reconnect after a hub restart despite a stream of older captures. Replayed packets cannot displace a newer waiting candidate. The responder keeps only one pending response and retransmits it on a duplicate of that initiation before the replay checks. Confirmed initiation timestamps are monotonic while a session is live; expired pending attempts cannot permanently advance this watermark. If a client restarts after its clock moves backward, it may have to wait for the hub's current key to expire. Either restart derives fresh keys. Both peers send empty authenticated keepalives at five-second intervals. The initiator rekeys at two minutes, when either counter reaches 2^30, or after 15 seconds without authenticated receive traffic. The hard key lifetime is four minutes and no send can exceed 2^32-1 counters. Old confirmed keys overlap for at most 20 seconds within the hard lifetime if the peer process instance is unchanged. A new peer instance retires old keys immediately and clears the FEC block state while retaining cumulative counters. Old or reordered packets cannot move the endpoint; only a new-high authenticated counter under the current session can do so. The initiator returns to its configured rendezvous when the current endpoint is unresponsive.
+
+Run the isolated Linux integration with `bench/tun-loopback.sh LINUX_BINARY IMAGE` (image requires iproute2, Python and ping; see script). The production path benchmarks, TUN offload investigation and homenet deployment remain separate acceptance steps in issue #50.
 
 ### Pacing: `-pace RATE`
 

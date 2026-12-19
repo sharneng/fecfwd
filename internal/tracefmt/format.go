@@ -206,7 +206,7 @@ func (h *Header) WireLen(r *Record) int {
 	if h.Obfs {
 		return int(r.Len) + 2 + int(r.Pad) + 1
 	}
-	return int(r.Len)
+	return int(r.Len) + h.FixedWireOverhead
 }
 
 // A is the generic first value of batch and event records.
@@ -291,23 +291,24 @@ func PutReport(kind byte, rep []byte, t uint32) Record {
 
 // Header is the JSON header at the start of every file.
 type Header struct {
-	Version  int    `json:"version"`
-	Role     string `json:"role"`      // "client" or "server"
-	Leg      string `json:"leg"`       // stable leg ID (-trace-leg)
-	Dir      string `json:"direction"` // "down" (server to client) or "up"
-	Stream   string `json:"stream"`    // "tx" or "rx"
-	Host     string `json:"host"`
-	BootID   string `json:"boot_id,omitempty"`
-	PID      int    `json:"pid"`
-	Start    string `json:"process_start"`       // RFC 3339, ns
-	FEC      string `json:"fec"`                 // -f
-	Target   string `json:"target"`              // -target, %
-	ShortEps string `json:"short_eps,omitempty"` // -shorteps, % (issue #31); empty: off
-	Obfs     bool   `json:"obfs"`                // -k in use
-	Local    string `json:"local"`               // this end's socket address
-	Remote   string `json:"remote"`              // the other end: the server (client), or the client addr:port as seen (server)
-	Session  uint64 `json:"session,omitempty"`   // server: session number, unique within the process
-	Part     int    `json:"part"`                // 0, 1, ...: files of one stream, in order
+	Version           int    `json:"version"`
+	Role              string `json:"role"`      // "client" or "server"
+	Leg               string `json:"leg"`       // stable leg ID (-trace-leg)
+	Dir               string `json:"direction"` // "down" (server to client) or "up"
+	Stream            string `json:"stream"`    // "tx" or "rx"
+	Host              string `json:"host"`
+	BootID            string `json:"boot_id,omitempty"`
+	PID               int    `json:"pid"`
+	Start             string `json:"process_start"`                 // RFC 3339, ns
+	FEC               string `json:"fec"`                           // -f
+	Target            string `json:"target"`                        // -target, %
+	ShortEps          string `json:"short_eps,omitempty"`           // -shorteps, % (issue #31); empty: off
+	FixedWireOverhead int    `json:"fixed_wire_overhead,omitempty"` // TUN protection overhead
+	Obfs              bool   `json:"obfs"`                          // -k in use
+	Local             string `json:"local"`                         // this end's socket address
+	Remote            string `json:"remote"`                        // the other end: the server (client), or the client addr:port as seen (server)
+	Session           uint64 `json:"session,omitempty"`             // server: session number, unique within the process
+	Part              int    `json:"part"`                          // 0, 1, ...: files of one stream, in order
 	// PrevRecords, if not 0: the writer wrote every record of part Part-1, this many, before
 	// creating this file. A copy of that part holding exactly this many whole records proves
 	// recording up to this file's base (gaps and suspensions aside) even if its part-end event

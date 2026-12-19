@@ -401,6 +401,16 @@ func newDecoder(p *pool) *decoder {
 	return &decoder{cs: codecs{}, p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1}
 }
 
+// restart discards a previous sender's block state while retaining cumulative
+// counters and returning buffers through the normal pool ownership path.
+func (d *decoder) restart() {
+	for i := range d.ring {
+		d.drop(&d.ring[i])
+		d.ring[i] = block{}
+	}
+	d.started, d.age, d.lastN, d.lastK = false, 0, 1, 1
+}
+
 // account adds a block that has fallen holdBlocks behind to the loss counters. Shards
 // expected: k+m once a parity packet told us; otherwise the highest index seen + 1 (a block
 // whose parity was all lost is under-counted); a block never seen is sized like the last one.

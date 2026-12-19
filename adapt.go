@@ -191,6 +191,15 @@ func (a *adapt) count(m, n int) {
 	}
 }
 
+// restartPeer forgets the previous process's cumulative report baseline while
+// preserving the loss estimate and floor for this path. Decode goroutine only.
+func (a *adapt) restartPeer() {
+	a.fb = fm.NewFeedback(a.fb.Est)
+	a.last.Store(0)
+	a.short.Store(nil)
+	a.uAcc, a.dAcc = 0, 0
+}
+
 // report takes a report packet from the peer's decoder.
 func (a *adapt) report(b []byte, now time.Time) {
 	e, l, u := binary.BigEndian.Uint16(b[1:3]), binary.BigEndian.Uint16(b[3:5]), binary.BigEndian.Uint16(b[5:7])

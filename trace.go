@@ -189,7 +189,7 @@ func (t *tracer) newStream(role, kind, local, remote string, session uint64) *st
 	s := &stream{tr: t, hdr: tf.Header{
 		Version: tf.Version, Role: role, Leg: t.leg, Dir: dir, Stream: kind,
 		Host: t.host, BootID: t.bootID, PID: os.Getpid(), Start: t.start.UTC().Format(time.RFC3339Nano),
-		FEC: *fFEC, Target: fmt.Sprint(*fTarget), Obfs: ob != nil,
+		FEC: *fFEC, Target: fmt.Sprint(*fTarget), Obfs: ob != nil, FixedWireOverhead: tunWireOverhead(),
 		Local: local, Remote: remote, Session: session,
 	}}
 	if *fShortEps > 0 {
@@ -810,7 +810,7 @@ func addrString(a net.Addr) string {
 
 // unwireCode says why unwire rejected a datagram of n bytes.
 func unwireCode(n int) byte {
-	lim := maxInner
+	lim := maxInner + tunWireOverhead()
 	if ob != nil {
 		lim += obfsOvh
 	}

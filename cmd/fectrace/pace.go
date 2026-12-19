@@ -229,7 +229,7 @@ func paceInput(set *tracejoin.Set) (at []int64, charge, wire []int, inBytes int6
 		if i > 0 && h.Part == set.Parts[i-1].Header.Part {
 			return nil, nil, nil, 0, 0, fmt.Errorf("%s: part %d given twice", set.ID, h.Part)
 		}
-		ovh := 0
+		ovh := h.FixedWireOverhead
 		if h.Obfs {
 			ovh = tf.WrapMaxOvh
 		}
