@@ -90,7 +90,7 @@ type sender struct {
 	p         *pool
 	pc        *pace.Pacer // nil: no queue
 	now       func() int64
-	wrapOvh   int    // -k: obfsOvh, else 0
+	wrapOvh   int    // wire wrapper overhead (obfuscation or TUN MAC)
 	a         *adapt // the encode loop's controller, for par_target (nil: fixed FEC); set before register
 	q         []qpkt
 	qh        int
@@ -110,6 +110,9 @@ func newSender(w *writer, p *pool) *sender {
 	s := &sender{w: w, p: p, now: monoNow}
 	if w.ob != nil || w.wraps {
 		s.wrapOvh = obfsOvh
+	}
+	if tunAuth != nil {
+		s.wrapOvh = macOverhead
 	}
 	if paceCfg != nil {
 		s.pc = pace.New(*paceCfg)

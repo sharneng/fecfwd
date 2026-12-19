@@ -81,6 +81,8 @@ type sock struct {
 	c    *net.UDPConn
 	pc   *ipv4.PacketConn
 	errq bool // IP_RECVERR is on (wire sockets on Linux): see setRecvErr
+	tun  *tunDevice
+	wire bool
 }
 
 func newSock(c *net.UDPConn) sock {
@@ -94,7 +96,22 @@ func newSock(c *net.UDPConn) sock {
 func newWireSock(c *net.UDPConn) sock {
 	s := newSock(c)
 	s.errq = setRecvErr(c)
+	s.wire = true
 	return s
+}
+
+func (s sock) readBatch(msgs []ipv4.Message) (int, error) {
+	if s.tun != nil {
+		return s.tun.readBatch(msgs)
+	}
+	return s.pc.ReadBatch(msgs, 0)
+}
+
+func (s sock) setReadDeadline(t time.Time) error {
+	if s.tun != nil {
+		return s.tun.SetReadDeadline(t)
+	}
+	return s.c.SetReadDeadline(t)
 }
 
 // drain empties the socket's error queue (with IP_RECVERR it holds ICMP errors, charged to the
@@ -143,7 +160,7 @@ func (r *reader) read(p *pool) (int, error) {
 		}
 		r.msgs[i].Buffers[0] = r.bufs[i][r.off:]
 	}
-	return r.s.pc.ReadBatch(r.msgs, 0)
+	return r.s.readBatch(r.msgs)
 }
 
 // take marks message i's buffer as kept by the caller.
@@ -161,6 +178,7 @@ type writer struct {
 	msgs []ipv4.Message
 	n    int
 	ob   *obfs // set on the wire side: packets are copied in wire form into obuf
+	auth *packetMAC
 	obuf [][]byte
 	// -trace, on the wire writer of an encode loop: per queued packet, its record until sent
 	tr     *stream
@@ -219,10 +237,16 @@ func (w *writer) trace(tx *stream) {
 
 func newWriter(s sock, o *obfs) *writer {
 	w := &writer{s: s, bw: s.pc, mmsg: runtime.GOOS == "linux", msgs: make([]ipv4.Message, 4*batch), ob: o}
+	if s.tun != nil {
+		w.bw, w.mmsg = s.tun, false
+	}
+	if s.wire && tunAuth != nil {
+		w.auth = newPacketMAC(tunAuth.sendKey, tunAuth.alg)
+	}
 	for i := range w.msgs {
 		w.msgs[i].Buffers = make([][]byte, 1)
 	}
-	if o != nil {
+	if o != nil || w.auth != nil {
 		w.obuf = make([][]byte, len(w.msgs))
 		for i := range w.obuf {
 			w.obuf[i] = make([]byte, bufSize+obfsOvh+1)
@@ -240,6 +264,9 @@ func (w *writer) add(b []byte, to net.Addr) {
 	if w.ob != nil {
 		b = w.ob.wrap(w.obuf[w.n], b)
 	}
+	if w.auth != nil {
+		b = w.auth.seal(w.obuf[w.n], b, tunAuth.counter())
+	}
 	if w.tr != nil {
 		w.meta[w.n].set(inner, len(b))
 	}
@@ -249,6 +276,12 @@ func (w *writer) add(b []byte, to net.Addr) {
 
 // unwire turns a received wire packet into the plain inner packet; -1: not ours, or too long.
 func unwire(buf []byte, n int) int {
+	if tunAuth != nil {
+		n = tunAuth.open(buf, n)
+		if n < 0 {
+			return -1
+		}
+	}
 	if ob == nil {
 		if n > maxInner {
 			ctr.oversize.Add(1)
@@ -369,6 +402,12 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 	e.minpar = *fMinPar
 	tx.event(tf.EvOpen, seq, 0)
 	w := newWriter(dst, ob)
+	if *fWireGSO && gsoOn && w.mmsg {
+		if ob != nil {
+			log.Fatal("-wire-gso requires no obfuscation")
+		}
+		w.bw = newGSOWriter(w.bw, *fGSOLimit)
+	}
 	var tp *txPipe
 	if txPipeMode > 1 {
 		// -pipeline-tx: the encoder's writer only hands packets to the writing stage, which
@@ -481,7 +520,7 @@ func (x *encPath) inline(src sock, r *reader, p *pool, after func(), stopped fun
 	for {
 		dl := x.deadline()
 		if !dl.Equal(deadline) {
-			src.c.SetReadDeadline(dl)
+			src.setReadDeadline(dl)
 			deadline = dl
 		}
 		if o != nil {
@@ -550,19 +589,35 @@ func client(k, mmin, mmax int) {
 	check(err)
 	ra, err := net.ResolveUDPAddr("udp4", *fRemote)
 	check(err)
-	lc, err := net.ListenUDP("udp4", la)
-	check(err)
+	var local sock
+	var wireAddr *net.UDPAddr
+	if *fTun != "" {
+		if la.Port == 0 || ra.Port == 0 || ra.IP == nil || ra.IP.IsUnspecified() {
+			log.Fatal("-tun needs fixed local and peer UDP ports and a peer IP")
+		}
+		tun, err := openTun(*fTun)
+		check(err)
+		local.tun = tun
+		wireAddr = la
+	} else {
+		lc, err := net.ListenUDP("udp4", la)
+		check(err)
+		local = newSock(lc)
+	}
 	// Not connected: the kernel picks the source address per send, so a new WAN
 	// address (PPPoE re-dial) is used at once.
-	rc, err := net.ListenUDP("udp4", nil)
+	rc, err := net.ListenUDP("udp4", wireAddr)
 	check(err)
-	local, remote := newSock(lc), newWireSock(rc)
+	remote := newWireSock(rc)
 	server := unmapped(ra)
 	txs := trc.newStream("client", "tx", addrString(rc.LocalAddr()), ra.String(), 0)
 	rxs := trc.newStream("client", "rx", addrString(rc.LocalAddr()), ra.String(), 0)
 	rxs.event(tf.EvOpen, 0, 0)
 
 	var wg atomic.Pointer[net.UDPAddr]
+	if local.tun != nil {
+		wg.Store(ra) // fixed peer, and the local writer ignores the destination address
+	}
 	learn := func(a net.Addr) {
 		ua, ok := a.(*net.UDPAddr)
 		if !ok {
@@ -932,6 +987,7 @@ func stats(dec func() (dcount, int)) {
 		s += paceObsLine()
 		s += pipeLine()
 		s += gsoLine()
+		s += authLine()
 		if *fPaceObs && trc != nil {
 			paceMarkReq.Add(1) // each paced loop notes this line in its trace (EvPaceMark)
 		}
@@ -1069,12 +1125,13 @@ func main() {
 		log.Fatalf("-maxpkt %d: want 1..%d", *fMaxPkt, 65507-hdrLen-2-obfsOvh)
 	}
 	setMaxPayload(*fMaxPkt)
+	check(tunSetup())
 	paceSetup()
 	check(parsePipeline())
 	check(parsePipelineTx())
 	check(parseGSO())
 	pipeProfSetup()
-	if pipeMode > 1 && !*fClient {
+	if pipeMode > 1 && !*fClient && *fTun == "" {
 		log.Fatalf("-pipeline %s: client only (-c) for now", *fPipeline)
 	}
 	if *fShortEps < 0 || *fShortEps >= 100 {
@@ -1127,7 +1184,7 @@ func main() {
 			os.Exit(0)
 		}()
 	}
-	if *fClient {
+	if *fClient || *fTun != "" {
 		client(k, mmin, mmax)
 	} else {
 		server(k, mmin, mmax)

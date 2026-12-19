@@ -215,7 +215,7 @@ func (t *txPipe) readLoop() {
 				}
 				s.msgs[i].Buffers[0] = s.bufs[i][hdrLen:]
 			}
-			n, err := t.src.pc.ReadBatch(s.msgs, 0)
+			n, err := t.src.readBatch(s.msgs)
 			if err == nil {
 				s.n = n
 				break

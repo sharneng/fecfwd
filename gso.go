@@ -27,6 +27,7 @@ import (
 )
 
 var (
+	fWireGSO  = flag.Bool("wire-gso", false, "TEST: group equal-size wire packets using UDP_SEGMENT")
 	fGSO      = flag.Bool("gso", false, "send decoded packets to local WireGuard with UDP segmentation offload, grouping runs of equal-size packets (Linux 4.18+; helps on a saturated line, issue #46)")
 	fGSOLimit = flag.Int("gso-limit", 64, "with -gso: most packets per group (2..64)")
 )
@@ -42,7 +43,7 @@ var gctr struct {
 }
 
 func parseGSO() error {
-	if !*fGSO {
+	if !*fGSO && !*fWireGSO {
 		return nil
 	}
 	if *fGSOLimit < 2 || *fGSOLimit > 64 {
@@ -58,7 +59,7 @@ func parseGSO() error {
 // newLocalWriter is the writer towards local WireGuard: with -gso, through a gsoWriter.
 func newLocalWriter(s sock) *writer {
 	w := newWriter(s, nil)
-	if gsoOn && w.mmsg {
+	if *fGSO && gsoOn && w.mmsg {
 		w.bw = newGSOWriter(w.bw, *fGSOLimit)
 	}
 	return w
