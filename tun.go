@@ -115,6 +115,7 @@ type replayBitmap struct {
 
 type tunCounters struct {
 	badSize, badSeq, old, duplicate, badTag, badSession             atomic.Uint64
+	badHandshakeMAC                                                 atomic.Uint64
 	reordered, maxLag, handshakes, migrations, controlTx, controlRx atomic.Uint64
 	wireTx, wireRx, wireTxBytes, wireRxBytes                        atomic.Uint64
 	controlTxBytes, controlRxBytes                                  atomic.Uint64
@@ -316,7 +317,7 @@ func authLine() string {
 		return s
 	}
 	a := &tunAuth.c
-	return s + fmt.Sprintf(" auth badsize %d badseq %d old %d duplicate %d badtag %d badsession %d reordered %d maxlag %d sessions %d migrations %d controltx %d controlrx %d wiretx %d/%dB wirerx %d/%dB controltxbytes %d controlrxbytes %d",
-		a.badSize.Load(), a.badSeq.Load(), a.old.Load(), a.duplicate.Load(), a.badTag.Load(), a.badSession.Load(),
+	return s + fmt.Sprintf(" auth badsize %d badseq %d old %d duplicate %d badtag %d badsession %d badhandshakemac %d reordered %d maxlag %d sessions %d migrations %d controltx %d controlrx %d wiretx %d/%dB wirerx %d/%dB controltxbytes %d controlrxbytes %d",
+		a.badSize.Load(), a.badSeq.Load(), a.old.Load(), a.duplicate.Load(), a.badTag.Load(), a.badSession.Load(), a.badHandshakeMAC.Load(),
 		a.reordered.Load(), a.maxLag.Load(), a.handshakes.Load(), a.migrations.Load(), a.controlTx.Load(), a.controlRx.Load(), a.wireTx.Load(), a.wireTxBytes.Load(), a.wireRx.Load(), a.wireRxBytes.Load(), a.controlTxBytes.Load(), a.controlRxBytes.Load())
 }

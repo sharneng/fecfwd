@@ -99,16 +99,15 @@ func TestTunSession(t *testing.T) {
 			if !bytes.Equal(response, h.response) {
 				t.Fatal("retry changed transcript")
 			}
-			// A forged response may invalidate the handshake state, but
-			// cannot install a session. The next exchange must succeed.
+			// A forged response must leave the exact outstanding initiation
+			// usable when the real response arrives, even from another source.
 			bad := bytes.Clone(response)
 			bad[len(bad)-1] ^= 1
-			h.c.open(bad, len(bad), h.sAddr, h.now)
-			if h.c.active != nil || h.c.initState != nil {
-				t.Fatal("forged response activated or kept the failed handshake")
+			attacker := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 99), Port: 54321}
+			h.c.open(bad, len(bad), attacker, h.now)
+			if h.c.active != nil || h.c.initState == nil || h.c.c.badHandshakeMAC.Load() != 1 {
+				t.Fatal("forged response consumed the outstanding handshake")
 			}
-			h.now = h.now.Add(tunRetry)
-			h.begin(t)
 			h.finish(t)
 			c, s := h.c, h.s
 			payload := []byte("test inner FEC payload")
@@ -194,33 +193,79 @@ func TestTunSession(t *testing.T) {
 func TestTunWrongPSKAndMode(t *testing.T) {
 	for _, wrongMode := range []bool{false, true} {
 		c, s := tunTestPeers(t, tunGMAC)
+		mode, psk := s.mode, s.psk
 		if wrongMode {
-			s.mode = tunGCM
+			mode = tunGCM
 		} else {
-			s.psk = bytes.Repeat([]byte{12}, 32)
+			psk = bytes.Repeat([]byte{12}, 32)
 		}
+		s = newTunTransport(false, mode, s.key, s.peerKey, psk)
 		now := time.Now()
 		addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
-		var response []byte
-		s.send = func(p []byte, _ *net.UDPAddr) { response = bytes.Clone(p) }
+		s.send = func([]byte, *net.UDPAddr) { t.Fatal("mismatched link got a response") }
 		c.send = func([]byte, *net.UDPAddr) { t.Fatal("unauthenticated confirmation") }
 		if err := c.startInit(now); err != nil {
 			t.Fatal(err)
 		}
 		s.open(c.initPacket, len(c.initPacket), addr, now)
-		if wrongMode && response != nil {
-			t.Fatal("mode mismatch got response")
-		}
-		if !wrongMode && response == nil {
-			t.Fatal("PSK must be confirmed after response")
-		}
-		if response != nil {
-			c.open(response, len(response), addr, now)
-		}
-		if c.active != nil || s.active != nil {
-			t.Fatal("mismatch activated a session")
+		if c.active != nil || s.active != nil || s.pending != nil || !s.lastAttempt.IsZero() {
+			t.Fatal("mismatch consumed admission or installed a session")
 		}
 	}
+}
+
+func TestTunNoiseConfirmationStillRequired(t *testing.T) {
+	c, s := tunTestPeers(t, tunGMAC)
+	s = newTunTransport(false, s.mode, s.key, s.peerKey, bytes.Repeat([]byte{9}, 32))
+	// Simulate disclosure of the derived admission key only. Passing the MAC
+	// gate still must not bypass Noise's independently configured PSK.
+	s.macKey = c.macKey
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+	now := time.Now()
+	var response []byte
+	s.send = func(b []byte, _ *net.UDPAddr) { response = bytes.Clone(b) }
+	c.send = func([]byte, *net.UDPAddr) { t.Fatal("unexpected confirmation") }
+	if err := c.startInit(now); err != nil {
+		t.Fatal(err)
+	}
+	s.open(c.initPacket, len(c.initPacket), addr, now)
+	if len(response) != tunResponseLen || s.pending == nil || s.active != nil {
+		t.Fatal("expected pending unconfirmed response")
+	}
+	c.open(response, len(response), addr, now)
+	if c.active != nil || s.active != nil {
+		t.Fatal("admission MAC bypassed Noise PSK")
+	}
+}
+
+func TestTunHandshakeAdmissionDoS(t *testing.T) {
+	h := setupTunHandshake(t, tunGMAC)
+	h.finish(t)
+	oldInit, oldResponse := bytes.Clone(h.init), bytes.Clone(h.response)
+	h.now = h.now.Add(tunRekey)
+	// A replayed once-valid initiation cannot consume the admission window.
+	last := h.s.lastAttempt
+	h.s.open(oldInit, len(oldInit), h.cAddr, h.now)
+	if h.s.lastAttempt != last || h.s.pending != nil {
+		t.Fatal("stale initiation consumed admission")
+	}
+	junk := make([]byte, tunInitLen)
+	tunPrefix(junk, tunInit, tunGMAC)
+	attacker := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 99), Port: 9999}
+	h.s.open(junk, len(junk), attacker, h.now)
+	if h.s.lastAttempt != last || h.s.c.badHandshakeMAC.Load() != 1 {
+		t.Fatal("junk initiation consumed admission")
+	}
+	h.now = h.now.Add(100 * time.Millisecond)
+	h.begin(t)
+	// A captured valid response to a different initiation must not consume
+	// the current state, even though it bears a link-keyed MAC.
+	state := h.c.initState
+	h.c.open(oldResponse, len(oldResponse), attacker, h.now)
+	if h.c.initState != state || h.c.c.badHandshakeMAC.Load() != 1 {
+		t.Fatal("old response consumed current handshake")
+	}
+	h.finish(t)
 }
 
 // Compare the compact circular representation with the original sequence
@@ -381,7 +426,9 @@ func TestTunCounterConcurrent(t *testing.T) {
 func TestTunWrongStatic(t *testing.T) {
 	c, s := tunTestPeers(t, tunGMAC)
 	other, _ := tunTestPeers(t, tunGMAC)
-	c.key = other.key
+	c = newTunTransport(true, c.mode, other.key, c.peerKey, c.psk)
+	// A party with the admission key still needs the configured Noise static key.
+	c.macKey = s.macKey
 	now := time.Now()
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
 	s.send = func([]byte, *net.UDPAddr) { t.Fatal("unexpected reply to unknown static") }

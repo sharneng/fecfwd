@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -17,15 +19,16 @@ import (
 )
 
 const (
-	tunInitLen       = 120
-	tunResponseLen   = 72
-	tunRetry         = 2 * time.Second
-	tunHandshakeLife = 20 * time.Second
-	tunRekey         = 2 * time.Minute
-	tunKeyLife       = 4 * time.Minute
-	tunOverlap       = 20 * time.Second
-	tunKeepalive     = 5 * time.Second
-	tunUnresponsive  = 30 * time.Second
+	tunHandshakeMACLen = 16
+	tunInitLen         = 120 + tunHandshakeMACLen
+	tunResponseLen     = 72 + tunHandshakeMACLen
+	tunRetry           = 2 * time.Second
+	tunHandshakeLife   = 20 * time.Second
+	tunRekey           = 2 * time.Minute
+	tunKeyLife         = 4 * time.Minute
+	tunOverlap         = 20 * time.Second
+	tunKeepalive       = 5 * time.Second
+	tunUnresponsive    = 15 * time.Second
 )
 
 type tunSession struct {
@@ -66,6 +69,7 @@ type tunTransport struct {
 	remoteInstance atomic.Uint64
 	key            noise.DHKey
 	peerKey, psk   []byte
+	macKey         [sha256.Size]byte
 
 	remote                    *net.UDPAddr // configured rendezvous for the initiator
 	send                      func([]byte, *net.UDPAddr)
@@ -93,7 +97,48 @@ func newTunTransport(client bool, mode byte, key noise.DHKey, peer, psk []byte) 
 		_, err := rand.Read(instance[:])
 		check(err)
 	}
-	return &tunTransport{client: client, mode: mode, key: key, peerKey: peer, psk: psk, instance: binary.BigEndian.Uint64(instance[:])}
+	// Domain-separate the cheap admission key from the Noise PSK, and bind
+	// the ordered static identities and mode. Only peers provisioned for this
+	// link can generate a new admission tag.
+	initiator, responder := key.Public, peer
+	if !client {
+		initiator, responder = responder, initiator
+	}
+	mac := hmac.New(sha256.New, psk)
+	mac.Write([]byte("fecfwd FT01 handshake admission v1"))
+	mac.Write([]byte{mode})
+	mac.Write(initiator)
+	mac.Write(responder)
+	t := &tunTransport{client: client, mode: mode, key: key, peerKey: peer, psk: psk, instance: binary.BigEndian.Uint64(instance[:])}
+	mac.Sum(t.macKey[:0])
+	return t
+}
+
+// A response tag includes the exact outstanding initiation (including its
+// tag). A captured valid response to an older exchange is therefore useless
+// against a new Noise handshake. Data frames use their existing AEAD tag.
+func (t *tunTransport) handshakeTag(packet, initiation []byte) [sha256.Size]byte {
+	mac := hmac.New(sha256.New, t.macKey[:])
+	mac.Write(initiation)
+	mac.Write(packet)
+	var tag [sha256.Size]byte
+	mac.Sum(tag[:0])
+	return tag
+}
+
+func (t *tunTransport) appendHandshakeTag(packet, initiation []byte) []byte {
+	tag := t.handshakeTag(packet, initiation)
+	return append(packet, tag[:tunHandshakeMACLen]...)
+}
+
+func (t *tunTransport) validHandshakeTag(packet, initiation []byte) bool {
+	n := len(packet) - tunHandshakeMACLen
+	tag := t.handshakeTag(packet[:n], initiation)
+	if !hmac.Equal(packet[n:], tag[:tunHandshakeMACLen]) {
+		t.c.badHandshakeMAC.Add(1)
+		return false
+	}
+	return true
 }
 
 func (t *tunTransport) handshake() (*noise.HandshakeState, error) {
@@ -171,7 +216,7 @@ func (t *tunTransport) startInit(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	t.initState, t.initPacket, t.initAt = h, p, now
+	t.initState, t.initPacket, t.initAt = h, t.appendHandshakeTag(p, nil), now
 	t.initSent = time.Time{}
 	return nil
 }
@@ -243,7 +288,10 @@ func (t *tunTransport) receiveHandshake(b []byte, addr *net.UDPAddr, now time.Ti
 			now.Sub(t.initAt) >= tunHandshakeLife {
 			return nil, nil
 		}
-		body, first, second, err := t.initState.ReadMessage(nil, b[8:])
+		if !t.validHandshakeTag(b, t.initPacket) {
+			return nil, nil
+		}
+		body, first, second, err := t.initState.ReadMessage(nil, b[8:len(b)-tunHandshakeMACLen])
 		if err != nil || len(body) != 16 || first == nil || second == nil {
 			// Some Noise read failures may leave the handshake state partially
 			// advanced. A subsequent tick starts a fresh ephemeral exchange.
@@ -265,6 +313,9 @@ func (t *tunTransport) receiveHandshake(b []byte, addr *net.UDPAddr, now time.Ti
 	if b[4] != tunInit || len(b) != tunInitLen {
 		return nil, nil
 	}
+	if !t.validHandshakeTag(b, nil) {
+		return nil, nil
+	}
 	if t.pending != nil && bytes.Equal(b, t.receivedInit) {
 		if now.Sub(t.responseSent) >= time.Second {
 			t.responseSent = now
@@ -272,16 +323,17 @@ func (t *tunTransport) receiveHandshake(b []byte, addr *net.UDPAddr, now time.Ti
 		}
 		return nil, nil
 	}
-	// Bound public-key work and pending state even under an unauthenticated flood.
+	// Unauthenticated datagrams have already failed the cheap admission tag.
+	// Only fresh identified initiations charge the pending-session budget;
+	// a captured stale initiation cannot prevent a legitimate newer one.
 	if now.Sub(t.lastAttempt) < 250*time.Millisecond {
 		return nil, nil
 	}
-	t.lastAttempt = now
 	h, err := t.handshake()
 	if err != nil {
 		return nil, nil
 	}
-	body, _, _, err := h.ReadMessage(nil, b[8:])
+	body, _, _, err := h.ReadMessage(nil, b[8:len(b)-tunHandshakeMACLen])
 	if err != nil || len(body) != 16 || !bytes.Equal(h.PeerStatic(), t.peerKey) {
 		return nil, nil
 	}
@@ -290,6 +342,7 @@ func (t *tunTransport) receiveHandshake(b []byte, addr *net.UDPAddr, now time.Ti
 	if peerInstance == 0 || stamp <= t.lastStamp || stamp <= t.pendingStamp {
 		return nil, nil
 	}
+	t.lastAttempt = now
 	var idBytes [8]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
 		return nil, nil
@@ -309,6 +362,7 @@ func (t *tunTransport) receiveHandshake(b []byte, addr *net.UDPAddr, now time.Ti
 	}
 	t.pendingStamp = stamp
 	t.pending = newTunSession(id, peerInstance, first, second, false, addr, now)
+	response = t.appendHandshakeTag(response, b)
 	t.receivedInit, t.response, t.responseSent = bytes.Clone(b), response, now
 	return response, addr
 }
