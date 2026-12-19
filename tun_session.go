@@ -20,7 +20,9 @@ import (
 
 const (
 	tunHandshakeMACLen = 16
-	tunInitLen         = 120 + tunHandshakeMACLen
+	tunInitPrefixLen   = 16 // eight-byte kind header plus admission timestamp
+	tunInitLen         = 128 + tunHandshakeMACLen
+	tunInitCacheSize   = 256
 	tunResponseLen     = 72 + tunHandshakeMACLen
 	tunRetry           = 2 * time.Second
 	tunHandshakeLife   = 20 * time.Second
@@ -30,6 +32,35 @@ const (
 	tunKeepalive       = 5 * time.Second
 	tunUnresponsive    = 15 * time.Second
 )
+
+// Remember processed admission tags across pending/session expiry, so a
+// capture cannot make us redo a Noise read when the timestamp watermark is
+// reset. All access is under the transport mutex.
+type tunInitCache struct {
+	tags [tunInitCacheSize][tunHandshakeMACLen]byte
+	seen map[[tunHandshakeMACLen]byte]struct{}
+	next int
+}
+
+func (c *tunInitCache) contains(tag [tunHandshakeMACLen]byte) bool {
+	_, ok := c.seen[tag]
+	return ok
+}
+
+func (c *tunInitCache) add(tag [tunHandshakeMACLen]byte) {
+	if c.contains(tag) {
+		return
+	}
+	if c.seen == nil {
+		c.seen = make(map[[tunHandshakeMACLen]byte]struct{}, tunInitCacheSize)
+	}
+	if len(c.seen) == len(c.tags) {
+		delete(c.seen, c.tags[c.next])
+	}
+	c.tags[c.next] = tag
+	c.seen[tag] = struct{}{}
+	c.next = (c.next + 1) % len(c.tags)
+}
 
 type tunSession struct {
 	id           uint64
@@ -83,6 +114,7 @@ type tunTransport struct {
 	pendingStamp           uint64
 	lastGenerated          uint64
 	lastAttempt            time.Time
+	initCache              tunInitCache
 	response, receivedInit []byte
 	responseSent           time.Time
 	lastKeepalive          time.Time
@@ -210,8 +242,11 @@ func (t *tunTransport) startInit(now time.Time) error {
 	var body [16]byte
 	binary.BigEndian.PutUint64(body[:8], stamp)
 	binary.BigEndian.PutUint64(body[8:], t.instance)
-	prefix := make([]byte, 8)
+	prefix := make([]byte, tunInitPrefixLen)
 	tunPrefix(prefix, tunInit, t.mode)
+	// The outer admission MAC authenticates this timestamp. Noise also
+	// carries an encrypted copy, which must match after static validation.
+	binary.BigEndian.PutUint64(prefix[8:tunInitPrefixLen], stamp)
 	p, _, _, err := h.WriteMessage(prefix, body[:])
 	if err != nil {
 		return err
@@ -323,26 +358,36 @@ func (t *tunTransport) receiveHandshake(b []byte, addr *net.UDPAddr, now time.Ti
 		}
 		return nil, nil
 	}
-	// Unauthenticated datagrams have already failed the cheap admission tag.
-	// Only fresh identified initiations charge the pending-session budget;
-	// a captured stale initiation cannot prevent a legitimate newer one.
-	if now.Sub(t.lastAttempt) < 250*time.Millisecond {
+	// Reject authenticated stale timestamps before any public-key work,
+	// even if the captured initiation's tag has fallen out of the cache.
+	// The duplicate pending response path above is intentionally first.
+	stamp := binary.BigEndian.Uint64(b[8:tunInitPrefixLen])
+	tag := [tunHandshakeMACLen]byte(b[len(b)-tunHandshakeMACLen:])
+	if stamp <= t.lastStamp || stamp <= t.pendingStamp || t.initCache.contains(tag) {
+		t.c.initReplay.Add(1)
 		return nil, nil
 	}
+	// Hard-limit eligible Noise attempts, including failed ones. Neither
+	// invalid MACs nor cached/stale replays consume this budget.
+	if now.Sub(t.lastAttempt) < 250*time.Millisecond {
+		t.c.initLimited.Add(1)
+		return nil, nil
+	}
+	t.lastAttempt = now
+	t.initCache.add(tag)
 	h, err := t.handshake()
 	if err != nil {
 		return nil, nil
 	}
-	body, _, _, err := h.ReadMessage(nil, b[8:len(b)-tunHandshakeMACLen])
+	t.c.initReads.Add(1)
+	body, _, _, err := h.ReadMessage(nil, b[tunInitPrefixLen:len(b)-tunHandshakeMACLen])
 	if err != nil || len(body) != 16 || !bytes.Equal(h.PeerStatic(), t.peerKey) {
 		return nil, nil
 	}
-	stamp := binary.BigEndian.Uint64(body[:8])
 	peerInstance := binary.BigEndian.Uint64(body[8:])
-	if peerInstance == 0 || stamp <= t.lastStamp || stamp <= t.pendingStamp {
+	if peerInstance == 0 || binary.BigEndian.Uint64(body[:8]) != stamp {
 		return nil, nil
 	}
-	t.lastAttempt = now
 	var idBytes [8]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
 		return nil, nil

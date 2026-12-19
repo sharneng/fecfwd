@@ -462,3 +462,88 @@ func TestTunPeerRestartRetiresOldProcess(t *testing.T) {
 		t.Fatal("old process packet accepted")
 	}
 }
+
+func TestTunCapturedInitiationReplayBudget(t *testing.T) {
+	h := setupTunHandshake(t, tunGMAC)
+	h.finish(t)
+	captured := bytes.Clone(h.init)
+	reads := h.s.c.initReads.Load()
+	last := h.s.lastAttempt
+	// Advance well beyond the ordinary rate limit on every replay. The
+	// entire flood eventually outlives the key and resets the watermark.
+	for range 2000 {
+		h.now = h.now.Add(time.Second)
+		h.s.open(captured, len(captured), h.cAddr, h.now)
+	}
+	if h.s.active != nil || h.s.pending != nil || h.s.lastAttempt != last ||
+		h.s.c.initReads.Load() != reads || h.s.c.initReplay.Load() != 2000 {
+		t.Fatal("captured initiation reached Noise or consumed admission")
+	}
+	// A genuine new attempt after the flood succeeds immediately.
+	h.begin(t)
+	h.finish(t)
+}
+
+func TestTunInitCacheEviction(t *testing.T) {
+	h := setupTunHandshake(t, tunGMAC)
+	h.finish(t)
+	old := bytes.Clone(h.init)
+	reads := h.s.c.initReads.Load()
+	// Evict the old tag with distinct entries without changing the live
+	// confirmed timestamp. Old captures still fail cheaply on timestamp.
+	for i := range tunInitCacheSize {
+		var tag [tunHandshakeMACLen]byte
+		binary.BigEndian.PutUint64(tag[:8], uint64(i+1))
+		h.s.initCache.add(tag)
+	}
+	if h.s.initCache.contains([tunHandshakeMACLen]byte(old[len(old)-tunHandshakeMACLen:])) ||
+		len(h.s.initCache.seen) != tunInitCacheSize {
+		t.Fatal("cache is not bounded FIFO")
+	}
+	h.now = h.now.Add(time.Second)
+	h.s.open(old, len(old), h.cAddr, h.now)
+	if h.s.c.initReads.Load() != reads || h.s.pending != nil {
+		t.Fatal("evicted stale capture reached Noise")
+	}
+	h.now = h.now.Add(100 * time.Millisecond)
+	h.begin(t)
+	h.finish(t)
+}
+
+func TestTunInitTimestampBindingAndRateLimit(t *testing.T) {
+	c, s := tunTestPeers(t, tunGMAC)
+	now := time.Now()
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+	var response []byte
+	s.send = func(p []byte, _ *net.UDPAddr) { response = bytes.Clone(p) }
+	if err := c.startInit(now); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a party with the admission MAC key which re-tags a genuine
+	// Noise packet with another timestamp. Noise must authenticate that
+	// exact timestamp too, and failing reads must consume the hard budget.
+	packet := bytes.Clone(c.initPacket[:len(c.initPacket)-tunHandshakeMACLen])
+	stamp := binary.BigEndian.Uint64(packet[8:tunInitPrefixLen])
+	binary.BigEndian.PutUint64(packet[8:tunInitPrefixLen], stamp+1)
+	bad := c.appendHandshakeTag(packet, nil)
+	s.open(bad, len(bad), addr, now)
+	if s.pending != nil || response != nil || s.c.initReads.Load() != 1 || s.lastAttempt != now {
+		t.Fatal("changed admission timestamp accepted or read uncharged")
+	}
+	// A different tagged candidate inside the budget is limited and may
+	// be retried later; it must not get cached before attempting Noise.
+	s.open(c.initPacket, len(c.initPacket), addr, now.Add(100*time.Millisecond))
+	if s.c.initReads.Load() != 1 || s.c.initLimited.Load() != 1 {
+		t.Fatal("rate limit failed to bound tagged reads")
+	}
+	s.open(c.initPacket, len(c.initPacket), addr, now.Add(250*time.Millisecond))
+	if s.c.initReads.Load() != 2 || s.pending == nil || len(response) != tunResponseLen {
+		t.Fatal("legitimate retry did not get admission")
+	}
+	// Exact failed attempt is cached once it reaches Noise, including
+	// cases where its outer timestamp is newer than the pending session.
+	s.open(bad, len(bad), addr, now.Add(time.Second))
+	if s.c.initReads.Load() != 2 {
+		t.Fatal("failed admission tag replay reached Noise")
+	}
+}
