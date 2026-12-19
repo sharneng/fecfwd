@@ -547,3 +547,90 @@ func TestTunInitTimestampBindingAndRateLimit(t *testing.T) {
 		t.Fatal("failed admission tag replay reached Noise")
 	}
 }
+
+func TestTunNewestInitWinsAfterHubRestart(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		for _, tick := range []bool{false, true} {
+			name := "expired"
+			if restart {
+				name = "restart"
+			}
+			if tick {
+				name += "/tick"
+			} else {
+				name += "/arrival"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := setupTunHandshake(t, tunGMAC)
+				h.finish(t)
+				// Capture a sequence of genuine, different past initiations.
+				var captured [8][]byte
+				for i := range captured {
+					if err := h.c.startInit(h.now.Add(time.Duration(i+1) * time.Second)); err != nil {
+						t.Fatal(err)
+					}
+					captured[i] = bytes.Clone(h.c.initPacket)
+				}
+				h.now = h.now.Add(tunKeyLife + time.Second)
+				if err := h.c.startInit(h.now); err != nil {
+					t.Fatal(err)
+				}
+				fresh := bytes.Clone(h.c.initPacket)
+				freshStamp := binary.BigEndian.Uint64(fresh[8:tunInitPrefixLen])
+				if restart {
+					h.s = newTunTransport(false, h.s.mode, h.s.key, h.s.peerKey, h.s.psk)
+				}
+				var response []byte
+				var destination *net.UDPAddr
+				h.s.send = func(p []byte, dst *net.UDPAddr) {
+					response, destination = bytes.Clone(p), dst
+				}
+				h.c.send = func(p []byte, _ *net.UDPAddr) { h.confirm = bytes.Clone(p) }
+				attacker := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 99), Port: 9999}
+				initialReads := h.s.c.initReads.Load()
+
+				// The first captured initiation takes the current Noise read
+				// slot. The real one arrives within that window.
+				h.s.open(captured[0], len(captured[0]), attacker, h.now)
+				if h.s.c.initReads.Load() != initialReads+1 || !sameAddr(destination, attacker) {
+					t.Fatal("first capture did not occupy the test slot")
+				}
+				response, destination = nil, nil
+				h.s.open(fresh, len(fresh), h.cAddr, h.now.Add(100*time.Millisecond))
+				h.s.open(captured[1], len(captured[1]), attacker, h.now.Add(200*time.Millisecond))
+				if response != nil || h.s.c.initReads.Load() != initialReads+1 ||
+					h.s.queuedInit.stamp != freshStamp {
+					t.Fatal("fresh initiation was displaced or exceeded the work budget")
+				}
+				h.now = h.now.Add(tunInitInterval)
+				if tick {
+					// No further packets are necessary for a queued response.
+					h.s.tick(h.now)
+				} else {
+					// The attacker tries to take the next available slot.
+					h.s.open(captured[2], len(captured[2]), attacker, h.now)
+				}
+				if len(response) != tunResponseLen || !sameAddr(destination, h.cAddr) ||
+					h.s.c.initReads.Load() != initialReads+2 || h.s.queuedInit.stamp != 0 {
+					t.Fatal("next slot did not process the queued legitimate initiation")
+				}
+				h.confirm = nil
+				h.c.open(response, len(response), h.sAddr, h.now)
+				if len(h.confirm) != tunOverhead || h.c.active == nil {
+					t.Fatal("client did not confirm")
+				}
+				h.s.open(h.confirm, len(h.confirm), h.cAddr, h.now)
+				if h.s.active == nil || h.s.active.id != h.c.active.id {
+					t.Fatal("fresh handshake failed after restart/expiry")
+				}
+				for _, p := range captured[3:] {
+					h.now = h.now.Add(tunInitInterval)
+					h.s.open(p, len(p), attacker, h.now)
+				}
+				if h.s.c.initReads.Load() != initialReads+2 || h.s.pending != nil {
+					t.Fatal("old captures continued to charge Noise after reconnection")
+				}
+			})
+		}
+	}
+}

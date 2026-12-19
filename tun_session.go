@@ -23,6 +23,7 @@ const (
 	tunInitPrefixLen   = 16 // eight-byte kind header plus admission timestamp
 	tunInitLen         = 128 + tunHandshakeMACLen
 	tunInitCacheSize   = 256
+	tunInitInterval    = 250 * time.Millisecond
 	tunResponseLen     = 72 + tunHandshakeMACLen
 	tunRetry           = 2 * time.Second
 	tunHandshakeLife   = 20 * time.Second
@@ -60,6 +61,16 @@ func (c *tunInitCache) add(tag [tunHandshakeMACLen]byte) {
 	c.tags[c.next] = tag
 	c.seen[tag] = struct{}{}
 	c.next = (c.next + 1) % len(c.tags)
+}
+
+// Hold only the newest MAC-verified candidate while Noise admission is
+// rate-limited. A replay arriving just as the next slot opens cannot steal
+// that slot from a newer initiation already waiting.
+type tunQueuedInit struct {
+	packet [tunInitLen]byte
+	stamp  uint64 // zero: empty
+	addr   *net.UDPAddr
+	at     time.Time
 }
 
 type tunSession struct {
@@ -115,6 +126,7 @@ type tunTransport struct {
 	lastGenerated          uint64
 	lastAttempt            time.Time
 	initCache              tunInitCache
+	queuedInit             tunQueuedInit
 	response, receivedInit []byte
 	responseSent           time.Time
 	lastKeepalive          time.Time
@@ -213,6 +225,9 @@ func (t *tunTransport) activate(s *tunSession, now time.Time) {
 }
 
 func (t *tunTransport) collect(now time.Time) {
+	if t.queuedInit.stamp != 0 && now.Sub(t.queuedInit.at) >= tunHandshakeLife {
+		t.queuedInit = tunQueuedInit{}
+	}
 	if t.previous != nil && (!now.Before(t.previousUntil) || now.Sub(t.previous.created) >= tunKeyLife) {
 		t.previous = nil
 	}
@@ -264,6 +279,9 @@ func (t *tunTransport) tick(now time.Time) {
 	t.mu.Lock()
 	t.collect(now)
 	s := t.active
+	if !t.client {
+		p, dst = t.processQueuedInit(now)
+	}
 	if t.client && (s == nil || now.Sub(s.created) >= tunRekey ||
 		now.Sub(s.lastRx) >= tunUnresponsive || s.next.Load() >= tunRekeyCounter ||
 		s.replay.high >= tunRekeyCounter || t.initState != nil) {
@@ -303,7 +321,7 @@ func (t *tunTransport) start(c *net.UDPConn, remote *net.UDPAddr) {
 		}
 	}
 	go func() {
-		ticker := time.NewTicker(250 * time.Millisecond)
+		ticker := time.NewTicker(tunInitInterval)
 		defer ticker.Stop()
 		t.tick(time.Now())
 		for now := range ticker.C {
@@ -367,10 +385,33 @@ func (t *tunTransport) receiveHandshake(b []byte, addr *net.UDPAddr, now time.Ti
 		t.c.initReplay.Add(1)
 		return nil, nil
 	}
-	// Hard-limit eligible Noise attempts, including failed ones. Neither
-	// invalid MACs nor cached/stale replays consume this budget.
-	if now.Sub(t.lastAttempt) < 250*time.Millisecond {
+	// Save only the highest authenticated timestamp. If no read slot is
+	// available now, tick (or the next arrival) will process this candidate.
+	// Never let an older capture displace a newer queued initiation.
+	if stamp > t.queuedInit.stamp {
+		copy(t.queuedInit.packet[:], b)
+		t.queuedInit.stamp, t.queuedInit.addr, t.queuedInit.at = stamp, addr, now
+	}
+	if now.Sub(t.lastAttempt) < tunInitInterval {
 		t.c.initLimited.Add(1)
+		return nil, nil
+	}
+	return t.processQueuedInit(now)
+}
+
+// processQueuedInit runs under mu on packet arrival and on the existing
+// control ticker. Every Noise attempt, even a failed one, uses a read slot.
+func (t *tunTransport) processQueuedInit(now time.Time) ([]byte, *net.UDPAddr) {
+	if t.queuedInit.stamp == 0 || now.Sub(t.lastAttempt) < tunInitInterval {
+		return nil, nil
+	}
+	q := t.queuedInit
+	t.queuedInit = tunQueuedInit{}
+	b, addr, stamp := q.packet[:], q.addr, q.stamp
+	tag := [tunHandshakeMACLen]byte(b[len(b)-tunHandshakeMACLen:])
+	// Recheck against session state that may have advanced while queued.
+	if now.Sub(q.at) >= tunHandshakeLife || stamp <= t.lastStamp ||
+		stamp <= t.pendingStamp || t.initCache.contains(tag) {
 		return nil, nil
 	}
 	t.lastAttempt = now
