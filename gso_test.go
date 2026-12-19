@@ -138,6 +138,33 @@ func TestGSOFallback(t *testing.T) {
 	}
 }
 
+// A refusal after a sent prefix: the writer resends the rest, the kernel refuses its first group,
+// and -gso turns off and sends that rest plain. Every packet goes out once, in order.
+func TestGSOFallbackAfterPrefix(t *testing.T) {
+	defer gctr.off.Store(false)
+	f := &fakeGSOSend{take: []int{1, 0}, fail: syscall.EINVAL}
+	w := newWriter(sock{}, nil)
+	w.mmsg = true
+	w.bw = newGSOWriter(f, 64)
+	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}
+	ms := gsoMsgs([]int{100, 50, 50, 50, 30, 30}, []net.Addr{to})
+	for _, m := range ms {
+		w.add(m.Buffers[0], to)
+	}
+	w.flush()
+	if !gctr.off.Load() {
+		t.Fatal("-gso still on after EINVAL")
+	}
+	if !slices.Equal(f.groups, []int{1, 1, 1, 1, 1, 1}) {
+		t.Fatalf("datagrams %v, want the prefix then the rest plain", f.groups)
+	}
+	for i := range ms {
+		if !bytes.Equal(f.pkts[i], ms[i].Buffers[0]) {
+			t.Fatalf("packet %d differs", i)
+		}
+	}
+}
+
 func TestGSOFlagLimits(t *testing.T) {
 	old, oldL, oldOn := *fGSO, *fGSOLimit, gsoOn
 	defer func() { *fGSO, *fGSOLimit, gsoOn = old, oldL, oldOn }()

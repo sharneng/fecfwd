@@ -8,7 +8,9 @@ import (
 	"time"
 )
 
-// On real sockets, -gso delivers exactly the packets sent, in order, as separate datagrams.
+// On real sockets, -gso delivers exactly the packets sent, in order, as separate datagrams: to
+// an address (the client's writers) and on a connected socket with no address (a server
+// session's socket to WireGuard).
 func TestGSOLoopback(t *testing.T) {
 	old, oldOn := *fGSO, gsoOn
 	defer func() { *fGSO, gsoOn = old, oldOn }()
@@ -16,44 +18,59 @@ func TestGSOLoopback(t *testing.T) {
 	if err := parseGSO(); err != nil {
 		t.Skipf("no UDP_SEGMENT here: %v", err)
 	}
-	lo := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
-	src, _ := net.ListenUDP("udp4", lo)
-	dst, _ := net.ListenUDP("udp4", lo)
-	defer src.Close()
-	defer dst.Close()
-	dst.SetReadBuffer(8 << 20)
-	w := newLocalWriter(newSock(src))
-	if _, ok := w.bw.(*gsoWriter); !ok {
-		t.Fatal("local writer without gso")
-	}
-	var want [][]byte
-	to := dst.LocalAddr()
-	for i := range 600 {
-		n := 1300
-		if i%50 == 49 {
-			n = 200 + i // a short packet now and then ends a run
+	for _, connected := range []bool{false, true} {
+		lo := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
+		dst, _ := net.ListenUDP("udp4", lo)
+		dst.SetReadBuffer(8 << 20)
+		var src *net.UDPConn
+		var to net.Addr
+		if connected {
+			src, _ = net.DialUDP("udp4", nil, dst.LocalAddr().(*net.UDPAddr))
+		} else {
+			src, _ = net.ListenUDP("udp4", lo)
+			to = dst.LocalAddr()
 		}
-		b := bytes.Repeat([]byte{byte(i)}, n)
-		copy(b, fmt.Sprintf("%05d", i))
-		want = append(want, b)
-		w.add(b, to)
-		if i%100 == 99 {
-			w.flush()
+		w := newLocalWriter(newSock(src))
+		if _, ok := w.bw.(*gsoWriter); !ok {
+			t.Fatal("local writer without gso")
 		}
-	}
-	w.flush()
-	if gctr.grouped.Load() == 0 {
-		t.Fatal("nothing was grouped")
-	}
-	buf := make([]byte, 2048)
-	for i := range want {
-		dst.SetReadDeadline(time.Now().Add(time.Second))
-		n, err := dst.Read(buf)
-		if err != nil {
-			t.Fatalf("packet %d: %v", i, err)
+		grouped0 := gctr.grouped.Load()
+		var want [][]byte
+		for i := range 600 {
+			n := 1300
+			switch {
+			case i%50 == 49:
+				n = 200 + i // a short packet now and then ends a run
+			case i >= 300 && i < 428:
+				n = 96 // two full runs of 64 small packets
+			}
+			b := bytes.Repeat([]byte{byte(i)}, n)
+			copy(b, fmt.Sprintf("%05d", i))
+			want = append(want, b)
+			w.add(b, to)
+			if i%100 == 99 {
+				w.flush()
+			}
 		}
-		if !bytes.Equal(buf[:n], want[i]) {
-			t.Fatalf("packet %d: %d bytes %q, want %d bytes %q", i, n, buf[:5], len(want[i]), want[i][:5])
+		w.flush()
+		if gctr.off.Load() {
+			t.Fatalf("connected %v: -gso turned itself off", connected)
 		}
+		if gctr.grouped.Load() == grouped0 {
+			t.Fatalf("connected %v: nothing was grouped", connected)
+		}
+		buf := make([]byte, 2048)
+		for i := range want {
+			dst.SetReadDeadline(time.Now().Add(time.Second))
+			n, err := dst.Read(buf)
+			if err != nil {
+				t.Fatalf("connected %v: packet %d: %v", connected, i, err)
+			}
+			if !bytes.Equal(buf[:n], want[i]) {
+				t.Fatalf("connected %v: packet %d: %d bytes %q, want %d bytes %q", connected, i, n, buf[:5], len(want[i]), want[i][:5])
+			}
+		}
+		src.Close()
+		dst.Close()
 	}
 }
