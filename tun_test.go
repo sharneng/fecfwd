@@ -2,71 +2,245 @@ package main
 
 import (
 	"bytes"
-	"math/rand"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/binary"
+	randv2 "math/rand/v2"
+	"net"
+	"net/netip"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/flynn/noise"
+	"golang.org/x/net/ipv4"
 )
 
-func TestTunPacketAuthentication(t *testing.T) {
-	for _, alg := range []string{"gmac", "hmac-sha256"} {
-		t.Run(alg, func(t *testing.T) { testTunPacketAuthentication(t, alg) })
+func tunTestPeers(t *testing.T, mode byte) (*tunTransport, *tunTransport) {
+	t.Helper()
+	key := func() noise.DHKey {
+		k, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return noise.DHKey{Private: k.Bytes(), Public: k.PublicKey().Bytes()}
+	}
+	c, s := key(), key()
+	psk := bytes.Repeat([]byte{42}, 32)
+	client := newTunTransport(true, mode, c, s.Public, psk)
+	server := newTunTransport(false, mode, s, c.Public, psk)
+	return client, server
+}
+
+type tunHandshakeTest struct {
+	c, s                    *tunTransport
+	cAddr, sAddr            *net.UDPAddr
+	now                     time.Time
+	init, response, confirm []byte
+}
+
+func setupTunHandshake(t *testing.T, mode byte) *tunHandshakeTest {
+	t.Helper()
+	c, s := tunTestPeers(t, mode)
+	h := &tunHandshakeTest{c: c, s: s, cAddr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}, sAddr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 5678}, now: time.Now()}
+	c.remote = h.sAddr
+	c.send = func(p []byte, _ *net.UDPAddr) { h.confirm = bytes.Clone(p) }
+	s.send = func(p []byte, _ *net.UDPAddr) { h.response = bytes.Clone(p) }
+	h.begin(t)
+	return h
+}
+
+func (h *tunHandshakeTest) begin(t *testing.T) {
+	t.Helper()
+	if err := h.c.startInit(h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.init = bytes.Clone(h.c.initPacket)
+	if len(h.init) != tunInitLen {
+		t.Fatalf("init length %d", len(h.init))
+	}
+	h.response = nil
+	h.s.open(h.init, len(h.init), h.cAddr, h.now)
+	if len(h.response) != tunResponseLen || h.s.pending == nil {
+		t.Fatalf("no pending response: %d", len(h.response))
 	}
 }
 
-func testTunPacketAuthentication(t *testing.T, alg string) {
-	key := bytes.Repeat([]byte{42}, 32)
-	client, server := newTunAuthentication(key, true, alg), newTunAuthentication(key, false, alg)
-	send := newPacketMAC(client.sendKey, alg)
-	payload := []byte("fec packet")
-	packet := func(seq uint64) []byte { return send.seal(make([]byte, len(payload)+macOverhead), payload, seq) }
-	check := func(p []byte, ok bool) {
-		t.Helper()
-		n := server.open(p, len(p))
-		if ok && (n != len(payload) || !bytes.Equal(p[:n], payload)) || !ok && n != -1 {
-			t.Fatalf("accepted length %d, expected success %v", n, ok)
+func (h *tunHandshakeTest) finish(t *testing.T) {
+	t.Helper()
+	h.confirm = nil
+	h.c.open(h.response, len(h.response), h.sAddr, h.now)
+	if len(h.confirm) != tunOverhead || h.c.active == nil {
+		t.Fatal("no confirmation")
+	}
+	h.s.open(bytes.Clone(h.confirm), len(h.confirm), h.cAddr, h.now)
+	if h.s.active == nil || h.s.active.id != h.c.active.id {
+		t.Fatal("session not confirmed")
+	}
+}
+
+func tunTestFrame(t *tunTransport, seq uint64, payload []byte) []byte {
+	s := t.active
+	return tunSeal(s.tx, t.mode, s.id, seq, make([]byte, len(payload)+tunOverhead), payload)
+}
+
+func TestTunSession(t *testing.T) {
+	for _, mode := range []byte{tunGMAC, tunGCM} {
+		t.Run(map[byte]string{tunGMAC: "gmac", tunGCM: "gcm"}[mode], func(t *testing.T) {
+			h := setupTunHandshake(t, mode)
+			if h.s.active != nil {
+				t.Fatal("unconfirmed initiation activated")
+			}
+			// Retry after loss. The responder must replay the same response and
+			// keep its pending session.
+			response := bytes.Clone(h.response)
+			h.now = h.now.Add(tunRetry)
+			h.s.open(h.init, len(h.init), h.cAddr, h.now)
+			if !bytes.Equal(response, h.response) {
+				t.Fatal("retry changed transcript")
+			}
+			// A forged response may invalidate the handshake state, but
+			// cannot install a session. The next exchange must succeed.
+			bad := bytes.Clone(response)
+			bad[len(bad)-1] ^= 1
+			h.c.open(bad, len(bad), h.sAddr, h.now)
+			if h.c.active != nil || h.c.initState != nil {
+				t.Fatal("forged response activated or kept the failed handshake")
+			}
+			h.now = h.now.Add(tunRetry)
+			h.begin(t)
+			h.finish(t)
+			c, s := h.c, h.s
+			payload := []byte("test inner FEC payload")
+			frame := func(seq uint64) []byte { return tunTestFrame(c, seq, payload) }
+			check := func(p []byte, from *net.UDPAddr, good bool) {
+				t.Helper()
+				b := bytes.Clone(p)
+				n := s.open(b, len(b), from, h.now)
+				if good && (n != len(payload) || !bytes.Equal(b[:n], payload)) || !good && n != -1 {
+					t.Fatalf("length %d, want success %v", n, good)
+				}
+			}
+			p := frame(3)
+			if mode == tunGMAC && !bytes.Equal(p[tunHeader:len(p)-tunTag], payload) ||
+				mode == tunGCM && bytes.Equal(p[tunHeader:len(p)-tunTag], payload) {
+				t.Fatal("incorrect encryption mode")
+			}
+			check(p, h.cAddr, true)
+			check(p, h.cAddr, false)
+			check(frame(2), h.cAddr, true)
+			bad = frame(replayWindow + 100)
+			bad[len(bad)-1] ^= 1
+			check(bad, h.cAddr, false)
+			check(frame(3), h.cAddr, false)
+			check(frame(replayWindow+100), h.cAddr, true)
+			check(frame(4), h.cAddr, false)
+			check(frame(0), h.cAddr, false)
+			check(frame(tunMaxCounter+1), h.cAddr, false)
+			newAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 12345}
+			check(frame(replayWindow+99), newAddr, true)
+			if !sameAddr(s.active.peer, h.cAddr) {
+				t.Fatal("reordered packet moved endpoint")
+			}
+			check(frame(replayWindow+101), newAddr, true)
+			if !sameAddr(s.active.peer, newAddr) {
+				t.Fatal("authenticated packet did not roam")
+			}
+			// Direction and mode reflection.
+			reflection := frame(replayWindow + 102)
+			if c.open(bytes.Clone(reflection), len(reflection), h.sAddr, h.now) != -1 {
+				t.Fatal("reflected frame accepted")
+			}
+			reflection[5] ^= 3
+			check(reflection, h.cAddr, false)
+			// Rekey with live traffic. Replay of a prior initiation cannot replace
+			// pending or active keys. Old confirmed data can arrive during overlap,
+			// but cannot move the current endpoint.
+			oldInit := bytes.Clone(h.init)
+			oldFrame := frame(replayWindow + 103)
+			old := s.active
+			h.now = h.now.Add(tunRekey)
+			h.begin(t)
+			if s.active != old {
+				t.Fatal("init retired active session")
+			}
+			pending := s.pending
+			h.now = h.now.Add(time.Second)
+			s.open(oldInit, len(oldInit), newAddr, h.now)
+			if s.pending != pending || s.active != old {
+				t.Fatal("replayed init changed state")
+			}
+			h.finish(t)
+			if s.active == old || s.previous != old {
+				t.Fatal("incorrect overlap")
+			}
+			check(oldFrame, newAddr, true)
+			if !sameAddr(s.active.peer, h.cAddr) {
+				t.Fatal("old session moved endpoint")
+			}
+			h.now = h.now.Add(tunOverlap + time.Second)
+			check(oldFrame, newAddr, false)
+			// A server restart cannot authenticate a recorded transport message.
+			restarted := newTunTransport(false, mode, s.key, s.peerKey, s.psk)
+			restarted.send = func([]byte, *net.UDPAddr) {}
+			restarted.open(oldInit, len(oldInit), newAddr, h.now)
+			if restarted.active != nil || restarted.open(oldFrame, len(oldFrame), newAddr, h.now) != -1 {
+				t.Fatal("restart accepted replay")
+			}
+		})
+	}
+}
+
+func TestTunWrongPSKAndMode(t *testing.T) {
+	for _, wrongMode := range []bool{false, true} {
+		c, s := tunTestPeers(t, tunGMAC)
+		if wrongMode {
+			s.mode = tunGCM
+		} else {
+			s.psk = bytes.Repeat([]byte{12}, 32)
+		}
+		now := time.Now()
+		addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+		var response []byte
+		s.send = func(p []byte, _ *net.UDPAddr) { response = bytes.Clone(p) }
+		c.send = func([]byte, *net.UDPAddr) { t.Fatal("unauthenticated confirmation") }
+		if err := c.startInit(now); err != nil {
+			t.Fatal(err)
+		}
+		s.open(c.initPacket, len(c.initPacket), addr, now)
+		if wrongMode && response != nil {
+			t.Fatal("mode mismatch got response")
+		}
+		if !wrongMode && response == nil {
+			t.Fatal("PSK must be confirmed after response")
+		}
+		if response != nil {
+			c.open(response, len(response), addr, now)
+		}
+		if c.active != nil || s.active != nil {
+			t.Fatal("mismatch activated a session")
 		}
 	}
-	p := packet(2)
-	check(p, true)
-	check(p, false)        // replay
-	check(packet(1), true) // reordered
-	bad := packet(replayWindow + 10)
-	bad[0] ^= 1
-	check(bad, false)       // a forged high sequence must not advance the window
-	check(packet(2), false) // nor clear a previously set bit
-	check(packet(3), true)
-	check(packet(replayWindow+10), true)
-	check(packet(4), false) // expired
-	check(packet(replayWindow+9), true)
-	check(packet(0), false)
-	check(packet(1<<32), false) // exhausted key's counter range
-	p = packet(replayWindow + 11)
-	if client.open(p, len(p)) != -1 {
-		t.Fatal("direction reflection accepted")
-	}
-	check(p[:macOverhead-1], false)
 }
 
-// Compare the compact circular representation against the original sequence
-// array across word boundaries, window wraps, gaps and reordered packets.
+// Compare the compact circular representation with the original sequence
+// array across word boundaries, wraps, gaps and reordered packets.
 func TestTunReplayBitmap(t *testing.T) {
-	key := bytes.Repeat([]byte{53}, 32)
-	client := newTunAuthentication(key, true, "gmac")
-	server := newTunAuthentication(key, false, "gmac")
-	mac := newPacketMAC(client.sendKey, client.alg)
-	if got := len(server.seen) * 8; got != 4096 {
-		t.Fatalf("replay bitmap uses %d bytes, want 4096", got)
+	var r replayBitmap
+	var c tunCounters
+	if got := len(r.seen) * 8; got != 4096 {
+		t.Fatalf("bitmap uses %d bytes", got)
 	}
 	var ref [replayWindow]uint64
 	var high uint64
-	buf := make([]byte, 1+macOverhead)
 	check := func(seq uint64) {
 		t.Helper()
-		want := seq != 0 && (high < replayWindow || seq > high-replayWindow) && ref[seq%replayWindow] != seq
-		p := mac.seal(buf, []byte{1}, seq)
-		if got := server.open(p, len(p)) >= 0; got != want {
-			t.Fatalf("seq %d, high %d: bitmap accepted %v, want %v", seq, high, got, want)
+		want := seq != 0 && seq <= tunMaxCounter && (high < replayWindow || seq > high-replayWindow) && ref[seq%replayWindow] != seq
+		if got := r.admissible(seq, &c); got != want {
+			t.Fatalf("seq %d high %d: got %v want %v", seq, high, got, want)
 		}
 		if want {
+			r.accept(seq, &c)
 			high = max(high, seq)
 			ref[seq%replayWindow] = seq
 		}
@@ -87,15 +261,157 @@ func TestTunReplayBitmap(t *testing.T) {
 	check(high - replayWindow + 1)
 	check(high + 64)
 	check(high - 63)
-	rng := rand.New(rand.NewSource(19))
+	rng := randv2.New(randv2.NewPCG(19, 23))
 	for i := 0; i < 20000; i++ {
-		switch rng.Intn(10) {
+		switch rng.IntN(10) {
 		case 0:
-			check(high + uint64(rng.Intn(2*replayWindow)+1))
+			check(high + uint64(rng.IntN(2*replayWindow)+1))
 		case 1, 2, 3:
-			check(high - uint64(rng.Intn(2*replayWindow)))
+			check(high - uint64(rng.IntN(2*replayWindow)))
 		default:
-			check(high + uint64(rng.Intn(128)+1))
+			check(high + uint64(rng.IntN(128)+1))
 		}
+	}
+}
+
+type tunBatchCapture struct {
+	packets [][]byte
+	limit   int
+}
+
+func (w *tunBatchCapture) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
+	n := min(len(ms), w.limit)
+	for _, m := range ms[:n] {
+		w.packets = append(w.packets, bytes.Clone(m.Buffers[0]))
+	}
+	return n, nil
+}
+
+func TestTunBatchRetryAndCounterLimit(t *testing.T) {
+	for _, mode := range []byte{tunGMAC, tunGCM} {
+		h := setupTunHandshake(t, mode)
+		h.finish(t)
+		cap := &tunBatchCapture{limit: 1}
+		w := &tunWireWriter{t: h.c, bw: cap}
+		ms := []ipv4.Message{{Buffers: [][]byte{[]byte("first")}}, {Buffers: [][]byte{[]byte("second")}}}
+		if n, err := w.WriteBatch(ms, 0); n != 1 || err != nil {
+			t.Fatalf("partial %d %v", n, err)
+		}
+		if n, err := w.WriteBatch(ms[1:], 0); n != 1 || err != nil {
+			t.Fatalf("retry %d %v", n, err)
+		}
+		if a, b := binary.BigEndian.Uint64(cap.packets[0][16:24]), binary.BigEndian.Uint64(cap.packets[1][16:24]); b != a+2 {
+			t.Fatalf("counters %d %d", a, b)
+		}
+		for i, p := range cap.packets {
+			if n := h.s.open(p, len(p), h.cAddr, h.now); n != len(ms[i].Buffers[0]) || !bytes.Equal(p[:n], ms[i].Buffers[0]) {
+				t.Fatal("bad packet")
+			}
+		}
+		if h.c.c.wireTx.Load() != 2 || h.s.c.wireRx.Load() != 2 {
+			t.Fatal("partial send or authenticated receive counters are incorrect")
+		}
+		h.c.active.next.Store(tunMaxCounter - 1)
+		if n, err := w.WriteBatch(ms, 0); n != 0 || err == nil {
+			t.Fatal("sender exceeded key limit")
+		}
+		if n, err := w.WriteBatch(ms[:1], 0); n != 1 || err != nil {
+			t.Fatal("last allowed counter was lost")
+		}
+		if n, err := w.WriteBatch(ms[:1], 0); n != 0 || err == nil {
+			t.Fatal("exhausted key sent another packet")
+		}
+	}
+}
+
+func TestTunIPValidation(t *testing.T) {
+	p := make([]byte, 20)
+	p[0] = 0x45
+	binary.BigEndian.PutUint16(p[2:4], 20)
+	copy(p[12:16], []byte{10, 90, 0, 2})
+	allow := []netip.Prefix{netip.MustParsePrefix("10.90.0.2/32")}
+	if !tunIPOK(p, allow) {
+		t.Fatal("valid IPv4 rejected")
+	}
+	p[15] = 3
+	if tunIPOK(p, allow) || !tunIPOK(p, nil) {
+		t.Fatal("source filter")
+	}
+	p[0] = 0x65
+	if tunIPOK(p, nil) {
+		t.Fatal("IPv6 accepted")
+	}
+}
+
+func TestTunCounterConcurrent(t *testing.T) {
+	s := &tunSession{}
+	const writers = 8
+	const batches = 100
+	const size = 64
+	seen := make(chan uint64, writers*batches)
+	var wg sync.WaitGroup
+	for range writers {
+		wg.Go(func() {
+			for range batches {
+				n, ok := s.reserve(size)
+				if !ok {
+					t.Error("unexpected exhaustion")
+					return
+				}
+				seen <- n
+			}
+		})
+	}
+	wg.Wait()
+	close(seen)
+	used := make(map[uint64]bool)
+	for n := range seen {
+		for i := uint64(0); i < size; i++ {
+			if used[n+i] {
+				t.Fatalf("counter %d reused", n+i)
+			}
+			used[n+i] = true
+		}
+	}
+	if len(used) != writers*batches*size {
+		t.Fatal("wrong reservation count")
+	}
+}
+
+func TestTunWrongStatic(t *testing.T) {
+	c, s := tunTestPeers(t, tunGMAC)
+	other, _ := tunTestPeers(t, tunGMAC)
+	c.key = other.key
+	now := time.Now()
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+	s.send = func([]byte, *net.UDPAddr) { t.Fatal("unexpected reply to unknown static") }
+	if err := c.startInit(now); err != nil {
+		t.Fatal(err)
+	}
+	s.open(c.initPacket, len(c.initPacket), addr, now)
+	if s.pending != nil || s.active != nil {
+		t.Fatal("unknown static peer accepted")
+	}
+}
+
+func TestTunPeerRestartRetiresOldProcess(t *testing.T) {
+	h := setupTunHandshake(t, tunGMAC)
+	h.finish(t)
+	old := tunTestFrame(h.c, 100, []byte("old process"))
+	oldInstance := h.c.instance
+	h.c = newTunTransport(true, tunGMAC, h.c.key, h.c.peerKey, h.c.psk)
+	h.c.remote = h.sAddr
+	h.c.send = func(p []byte, _ *net.UDPAddr) { h.confirm = bytes.Clone(p) }
+	h.now = h.now.Add(2 * time.Second)
+	h.begin(t)
+	if h.s.active.peerInstance != oldInstance {
+		t.Fatal("unconfirmed restart retired peer")
+	}
+	h.finish(t)
+	if h.s.active.peerInstance != h.c.instance || h.s.previous != nil {
+		t.Fatal("restart did not retire old process keys")
+	}
+	if h.s.open(old, len(old), h.cAddr, h.now) != -1 {
+		t.Fatal("old process packet accepted")
 	}
 }

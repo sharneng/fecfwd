@@ -172,14 +172,14 @@ type batchWriter interface {
 }
 
 type writer struct {
-	s    sock
-	bw   batchWriter // s.pc (tests replace it)
-	mmsg bool        // bw sends whole batches: a short count without error is a partial batch
-	msgs []ipv4.Message
-	n    int
-	ob   *obfs // set on the wire side: packets are copied in wire form into obuf
-	auth *packetMAC
-	obuf [][]byte
+	s       sock
+	bw      batchWriter // s.pc (tests replace it)
+	mmsg    bool        // bw sends whole batches: a short count without error is a partial batch
+	msgs    []ipv4.Message
+	n       int
+	ob      *obfs // set on the wire side: packets are copied in wire form into obuf
+	authOvh int
+	obuf    [][]byte
 	// -trace, on the wire writer of an encode loop: per queued packet, its record until sent
 	tr     *stream
 	meta   []txMeta
@@ -241,12 +241,13 @@ func newWriter(s sock, o *obfs) *writer {
 		w.bw, w.mmsg = s.tun, false
 	}
 	if s.wire && tunAuth != nil {
-		w.auth = newPacketMAC(tunAuth.sendKey, tunAuth.alg)
+		w.authOvh = tunOverhead
+		w.bw = &tunWireWriter{t: tunAuth, bw: w.bw}
 	}
 	for i := range w.msgs {
 		w.msgs[i].Buffers = make([][]byte, 1)
 	}
-	if o != nil || w.auth != nil {
+	if o != nil {
 		w.obuf = make([][]byte, len(w.msgs))
 		for i := range w.obuf {
 			w.obuf[i] = make([]byte, bufSize+obfsOvh+1)
@@ -264,11 +265,8 @@ func (w *writer) add(b []byte, to net.Addr) {
 	if w.ob != nil {
 		b = w.ob.wrap(w.obuf[w.n], b)
 	}
-	if w.auth != nil {
-		b = w.auth.seal(w.obuf[w.n], b, tunAuth.counter())
-	}
 	if w.tr != nil {
-		w.meta[w.n].set(inner, len(b))
+		w.meta[w.n].set(inner, len(b)+w.authOvh)
 	}
 	m.Buffers[0], m.Addr = b, to
 	w.n++
@@ -276,12 +274,6 @@ func (w *writer) add(b []byte, to net.Addr) {
 
 // unwire turns a received wire packet into the plain inner packet; -1: not ours, or too long.
 func unwire(buf []byte, n int) int {
-	if tunAuth != nil {
-		n = tunAuth.open(buf, n)
-		if n < 0 {
-			return -1
-		}
-	}
 	if ob == nil {
 		if n > maxInner {
 			ctr.oversize.Add(1)
@@ -406,7 +398,11 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 		if ob != nil {
 			log.Fatal("-wire-gso requires no obfuscation")
 		}
-		w.bw = newGSOWriter(w.bw, *fGSOLimit)
+		if aw, ok := w.bw.(*tunWireWriter); ok {
+			aw.bw = newGSOWriter(aw.bw, *fGSOLimit)
+		} else {
+			w.bw = newGSOWriter(w.bw, *fGSOLimit)
+		}
 	}
 	var tp *txPipe
 	if txPipeMode > 1 {
@@ -458,7 +454,7 @@ func (x *encPath) deadline() time.Time {
 // is due.
 func (x *encPath) idle() {
 	x.addr = x.to()
-	if x.addr != nil && x.e.n > 0 && time.Since(x.e.opened) >= *fTimeout {
+	if (x.addr != nil || tunAuth != nil) && x.e.n > 0 && time.Since(x.e.opened) >= *fTimeout {
 		x.e.flush(x.emit)
 		ctr.flushed.Add(1)
 	}
@@ -492,6 +488,10 @@ func (x *encPath) batch(msgs []ipv4.Message, bufs [][]byte, n int, take func(i i
 			continue
 		}
 		if x.addr == nil || msg.N == 0 {
+			continue
+		}
+		if *fTun != "" && !tunIPOK(bufs[i][hdrLen:hdrLen+msg.N], nil) {
+			tunBadIP.Add(1)
 			continue
 		}
 		e.add(bufs[i], msg.N, x.emit)
@@ -592,8 +592,8 @@ func client(k, mmin, mmax int) {
 	var local sock
 	var wireAddr *net.UDPAddr
 	if *fTun != "" {
-		if la.Port == 0 || ra.Port == 0 || ra.IP == nil || ra.IP.IsUnspecified() {
-			log.Fatal("-tun needs fixed local and peer UDP ports and a peer IP")
+		if la.Port == 0 && (tunAuth == nil || *fServer) || (tunAuth == nil || *fClient) && (ra.Port == 0 || ra.IP == nil || ra.IP.IsUnspecified()) {
+			log.Fatal("-tun hub/unsafe mode needs a local UDP port; initiator/unsafe mode needs a remote IP and port")
 		}
 		tun, err := openTun(*fTun)
 		check(err)
@@ -609,9 +609,16 @@ func client(k, mmin, mmax int) {
 	rc, err := net.ListenUDP("udp4", wireAddr)
 	check(err)
 	remote := newWireSock(rc)
+	if tunAuth != nil {
+		tunAuth.start(rc, ra)
+	}
 	server := unmapped(ra)
-	txs := trc.newStream("client", "tx", addrString(rc.LocalAddr()), ra.String(), 0)
-	rxs := trc.newStream("client", "rx", addrString(rc.LocalAddr()), ra.String(), 0)
+	role := "client"
+	if *fTun != "" && *fServer {
+		role = "server"
+	}
+	txs := trc.newStream(role, "tx", addrString(rc.LocalAddr()), ra.String(), 0)
+	rxs := trc.newStream(role, "rx", addrString(rc.LocalAddr()), ra.String(), 0)
 	rxs.event(tf.EvOpen, 0, 0)
 
 	var wg atomic.Pointer[net.UDPAddr]
@@ -631,7 +638,11 @@ func client(k, mmin, mmax int) {
 	if a != nil {
 		a.tr = txs
 	}
-	go encodeLoop(local, remote, func() net.Addr { return ra }, k, mmax, a, learn, txs, nil)
+	toPeer := func() net.Addr { return ra }
+	if tunAuth != nil {
+		toPeer = tunAuth.endpoint
+	}
+	go encodeLoop(local, remote, toPeer, k, mmax, a, learn, txs, nil)
 
 	// decode: server -> local WireGuard
 	x := &rxPath{rxs: rxs, txs: txs, a: a, rw: newWriter(remote, ob), rb: make([]byte, reportLen), ra: ra, server: server}
@@ -700,15 +711,16 @@ func client(k, mmin, mmax int) {
 // rxPath is the client's decode of received wire packets: unwire, reports, FEC decode, and
 // the reports it sends back. The inline loop and the -pipeline decoder share it.
 type rxPath struct {
-	d        *decoder
-	rxs, txs *stream
-	a        *adapt
-	rw       *writer // reports back to the server
-	rb       []byte
-	lastRep  time.Time
-	ra       *net.UDPAddr
-	server   netip.AddrPort
-	mu       sync.Mutex // the decoder's counters, for the stats line
+	d           *decoder
+	rxs, txs    *stream
+	a           *adapt
+	rw          *writer // reports back to the server
+	rb          []byte
+	lastRep     time.Time
+	tunInstance uint64
+	ra          *net.UDPAddr
+	server      netip.AddrPort
+	mu          sync.Mutex // the decoder's counters, for the stats line
 }
 
 // batch decodes received messages (bufs[i] holds msgs[i]) read at now (tnow: trace clock).
@@ -721,13 +733,33 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 	for i := range msgs {
 		msg := &msgs[i]
 		ua, ok := msg.Addr.(*net.UDPAddr)
-		if !ok || unmapped(ua) != x.server || lossy() {
+		if !ok || (tunAuth == nil && unmapped(ua) != x.server) || lossy() {
 			continue
 		}
-		ln := unwire(bufs[i], msg.N)
+		ln := msg.N
+		if tunAuth != nil {
+			ln = tunAuth.open(bufs[i], ln, ua, now)
+			if ln == 0 {
+				continue
+			} // handshake or keepalive
+		} else {
+			ln = unwire(bufs[i], ln)
+		}
 		if ln < 0 {
 			rxs.traceRx(bufs[i], -1, msg.N, unwireCode(msg.N), tnow)
 			continue
+		}
+		if tunAuth != nil {
+			instance := tunAuth.remoteInstance.Load()
+			if x.tunInstance != instance {
+				if x.tunInstance != 0 {
+					d.restart()
+					if x.a != nil {
+						x.a.restartPeer()
+					}
+				}
+				x.tunInstance = instance
+			}
 		}
 		if isReport(bufs[i], ln) {
 			ctr.reports.Add(1)
@@ -1120,12 +1152,31 @@ func main() {
 	if *fTarget <= 0 || *fTarget >= 100 {
 		log.Fatalf("-target %v: want a percentage between 0 and 100, e.g. 0.1", *fTarget)
 	}
+	// TUN's default payload fits the configured WAN MTU; explicit limits are validated.
+	if *fTun != "" {
+		explicit := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "maxpkt" {
+				explicit = true
+			}
+		})
+		if !explicit {
+			overhead := tunOverhead
+			if *fTunUnsafe {
+				overhead = 0
+			}
+			*fMaxPkt = *fTunPathMTU - 28 - hdrLen - 2 - overhead
+		}
+	}
 	// The wire packet (payload + 10, + 18 with -k) must fit in one UDP datagram.
 	if *fMaxPkt < 1 || *fMaxPkt > 65507-hdrLen-2-obfsOvh {
 		log.Fatalf("-maxpkt %d: want 1..%d", *fMaxPkt, 65507-hdrLen-2-obfsOvh)
 	}
 	setMaxPayload(*fMaxPkt)
 	check(tunSetup())
+	if *fWireGSO && (*fKey != "" || *fKeyFile != "") {
+		log.Fatal("-wire-gso requires no obfuscation")
+	}
 	paceSetup()
 	check(parsePipeline())
 	check(parsePipelineTx())
@@ -1153,7 +1204,7 @@ func main() {
 			*fMinPar = 2
 		}
 	}
-	if *fListen == "" || *fRemote == "" || *fClient == *fServer {
+	if *fListen == "" || (*fRemote == "" && (tunAuth == nil || *fClient)) || *fClient == *fServer {
 		fmt.Fprintln(os.Stderr, "usage: fecfwd -c|-s -l host:port -r host:port [-f k:m | k:min:max]")
 		flag.PrintDefaults()
 		os.Exit(2)
@@ -1174,13 +1225,18 @@ func main() {
 	}
 	traceStart()
 	statusStart()
-	if trc != nil {
+	if trc != nil || tunAuth != nil && tunAuth.trace != nil {
 		// Close the trace files cleanly (close events, buffers written) on SIGTERM or SIGINT.
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 		go func() {
 			<-sig
-			trc.stop()
+			if trc != nil {
+				trc.stop()
+			}
+			if tunAuth != nil {
+				tunAuth.trace.close()
+			}
 			os.Exit(0)
 		}()
 	}

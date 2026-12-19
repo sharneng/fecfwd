@@ -27,9 +27,9 @@ import (
 )
 
 var (
-	fWireGSO  = flag.Bool("wire-gso", false, "TEST: group equal-size wire packets using UDP_SEGMENT")
+	fWireGSO  = flag.Bool("wire-gso", false, "group equal-size wire packets using UDP_SEGMENT (requires no obfuscation)")
 	fGSO      = flag.Bool("gso", false, "send decoded packets to local WireGuard with UDP segmentation offload, grouping runs of equal-size packets (Linux 4.18+; helps on a saturated line, issue #46)")
-	fGSOLimit = flag.Int("gso-limit", 64, "with -gso: most packets per group (2..64)")
+	fGSOLimit = flag.Int("gso-limit", 64, "with -gso or -wire-gso: most packets per group (2..64)")
 )
 
 const gsoMaxBytes = 65507 // a UDP datagram's payload, the group's limit
@@ -50,7 +50,11 @@ func parseGSO() error {
 		return fmt.Errorf("-gso-limit %d: want 2..64", *fGSOLimit)
 	}
 	if err := gsoProbe(); err != nil {
-		return fmt.Errorf("-gso: %v", err)
+		if *fGSO {
+			return fmt.Errorf("-gso: %v", err)
+		}
+		log.Printf("-wire-gso unavailable: %v; using ordinary UDP sends", err)
+		return nil
 	}
 	gsoOn = true
 	return nil

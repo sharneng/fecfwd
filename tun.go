@@ -3,203 +3,281 @@ package main
 import (
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/hmac"
-	"crypto/sha256"
+	"crypto/ecdh"
 	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
-	"hash"
 	"io"
-	"log"
-	"math"
+	"net/netip"
 	"os"
+	"strings"
 	"sync/atomic"
 
+	"github.com/flynn/noise"
 	"golang.org/x/net/ipv4"
 )
 
 var (
-	fTun       = flag.String("tun", "", "EXPERIMENTAL: use a Linux point-to-point TUN device; -l and -r are fixed wire UDP endpoints")
-	fTunKey    = flag.String("tun-auth-keyfile", "", "EXPERIMENTAL: fresh shared 32-byte binary key per test run; opposite -c/-s roles")
-	fTunAlg    = flag.String("tun-auth-alg", "gmac", "EXPERIMENTAL: authentication algorithm, gmac or hmac-sha256")
-	fTunUnsafe = flag.Bool("tun-unsafe", false, "TEST ONLY: permit unauthenticated TUN packets from the fixed UDP peer")
+	fTun          = flag.String("tun", "", "Linux point-to-point IP TUN interface; one process per peer")
+	fTunKey       = flag.String("tun-auth-keyfile", "", "32-byte binary preshared key for Noise IKpsk2")
+	fTunPrivate   = flag.String("tun-private-key", "", "32-byte binary X25519 private key")
+	fTunPeer      = flag.String("tun-peer-key", "", "32-byte binary X25519 peer public key")
+	fTunAlg       = flag.String("tun-auth-alg", "gmac", "TUN protection: gmac (authenticated plaintext) or gcm (encrypted)")
+	fTunUnsafe    = flag.Bool("tun-unsafe", false, "TEST ONLY: permit unauthenticated TUN packets from a fixed UDP peer")
+	fTunPathMTU   = flag.Int("tun-path-mtu", 1500, "IPv4 WAN path MTU for TUN, including outer IP and UDP headers")
+	fTunAllow     = flag.String("tun-allow-src", "", "comma-separated IPv4 source prefixes allowed from the peer (required on hub)")
+	fTunWireTrace = flag.String("tun-wire-trace", "", "optional CSV of authenticated wire counters, FEC IDs and I/O times; diagnostic overhead")
 )
 
 const (
-	macTag      = 16
-	macOverhead = 8 + macTag
-	// Delayed, lossy GSO traffic can reorder more than 10,000 wire datagrams.
-	replayWindow = 32768
+	tunHeader       = 24
+	tunTag          = 16
+	tunOverhead     = tunHeader + tunTag
+	replayWindow    = 32768
+	tunMaxCounter   = uint64(1<<32 - 1)
+	tunRekeyCounter = uint64(1 << 30)
 )
 
-// A fresh key is required for each pair of processes. This experimental protocol does not
-// implement key negotiation or persistent counters across restarts.
-type packetMAC struct {
-	hmac   hash.Hash
-	gmac   cipher.AEAD
-	digest [sha256.Size]byte
-	nonce  [12]byte
+const (
+	tunInit     = 1
+	tunResponse = 2
+	tunData     = 3
+	tunGMAC     = 1
+	tunGCM      = 2
+)
+
+var (
+	tunAuth  *tunTransport
+	tunAllow []netip.Prefix
+	tunBadIP atomic.Uint64
+)
+
+func tunMode(alg string) byte {
+	if alg == "gcm" {
+		return tunGCM
+	}
+	return tunGMAC
 }
 
-func newPacketMAC(key []byte, alg string) *packetMAC {
-	if alg == "hmac-sha256" {
-		return &packetMAC{hmac: hmac.New(sha256.New, key)}
-	}
-	block, err := aes.NewCipher(key)
+// The first 24 bytes are authenticated as AAD in both modes. GMAC also
+// authenticates the plaintext FEC datagram; GCM encrypts it in place.
+func tunAEAD(key [32]byte) cipher.AEAD {
+	block, err := aes.NewCipher(key[:])
 	check(err)
-	gmac, err := cipher.NewGCM(block)
+	aead, err := cipher.NewGCM(block)
 	check(err)
-	return &packetMAC{gmac: gmac}
+	return aead
 }
 
-func (m *packetMAC) hashTag(b []byte) []byte {
-	m.hmac.Reset()
-	m.hmac.Write(b)
-	return m.hmac.Sum(m.digest[:0])[:macTag]
+func tunPrefix(dst []byte, kind, mode byte) {
+	copy(dst[:4], "FT01")
+	dst[4], dst[5], dst[6], dst[7] = kind, mode, 0, 0
 }
 
-func (m *packetMAC) seal(dst, inner []byte, seq uint64) []byte {
-	n := copy(dst, inner)
-	binary.BigEndian.PutUint64(dst[n:n+8], seq)
-	if m.gmac != nil {
-		binary.BigEndian.PutUint64(m.nonce[4:], seq)
-		// Empty plaintext, the FEC packet and counter are authenticated as associated data.
-		m.gmac.Seal(dst[n+8:n+8], m.nonce[:], nil, dst[:n+8])
+func tunValidPrefix(b []byte, mode byte) bool {
+	return len(b) >= 8 && string(b[:4]) == "FT01" && b[5] == mode && b[6] == 0 && b[7] == 0
+}
+
+func tunSeal(a cipher.AEAD, mode byte, id, seq uint64, dst, inner []byte) []byte {
+	tunPrefix(dst, tunData, mode)
+	binary.BigEndian.PutUint64(dst[8:16], id)
+	binary.BigEndian.PutUint64(dst[16:24], seq)
+	var nonce [12]byte
+	binary.BigEndian.PutUint64(nonce[4:], seq)
+	if mode == tunGCM {
+		return a.Seal(dst[:tunHeader], nonce[:], inner, dst[:tunHeader])
+	}
+	n := tunHeader + copy(dst[tunHeader:], inner)
+	return a.Seal(dst[:n], nonce[:], nil, dst[:n])
+}
+
+func tunOpen(a cipher.AEAD, mode byte, b []byte, seq uint64) ([]byte, bool) {
+	var nonce [12]byte
+	binary.BigEndian.PutUint64(nonce[4:], seq)
+	var inner []byte
+	var err error
+	if mode == tunGCM {
+		// Exact overlap with ciphertext is supported by cipher.AEAD.
+		inner, err = a.Open(b[tunHeader:tunHeader], nonce[:], b[tunHeader:], b[:tunHeader])
 	} else {
-		copy(dst[n+8:n+macOverhead], m.hashTag(dst[:n+8]))
+		n := len(b) - tunTag
+		_, err = a.Open(nil, nonce[:], b[n:], b[:n])
+		inner = b[tunHeader:n]
 	}
-	return dst[:n+macOverhead]
+	return inner, err == nil
 }
 
-func (m *packetMAC) verify(b, tag []byte, seq uint64) bool {
-	if m.gmac != nil {
-		binary.BigEndian.PutUint64(m.nonce[4:], seq)
-		_, err := m.gmac.Open(nil, m.nonce[:], tag, b)
-		return err == nil
-	}
-	return hmac.Equal(m.hashTag(b), tag)
+type replayBitmap struct {
+	high uint64
+	seen [replayWindow / 64]uint64
 }
 
-type tunAuthentication struct {
-	sendKey                                 []byte
-	alg                                     string
-	recv                                    *packetMAC // one ordered wire decode stage
-	next                                    atomic.Uint64
-	high                                    uint64
-	seen                                    [replayWindow / 64]uint64
-	badSize, badSeq, old, duplicate, badTag atomic.Uint64
+type tunCounters struct {
+	badSize, badSeq, old, duplicate, badTag, badSession             atomic.Uint64
+	reordered, maxLag, handshakes, migrations, controlTx, controlRx atomic.Uint64
+	wireTx, wireRx, wireTxBytes, wireRxBytes                        atomic.Uint64
+	controlTxBytes, controlRxBytes                                  atomic.Uint64
 }
 
-var tunAuth *tunAuthentication
-
-func newTunAuthentication(key []byte, client bool, alg string) *tunAuthentication {
-	derive := func(label string) []byte {
-		mac := hmac.New(sha256.New, key)
-		mac.Write([]byte(label))
-		return mac.Sum(nil)
+// admissible performs the cheap rejection checks. Only authenticated packets
+// may call accept; forged high counters cannot move the window.
+func (r *replayBitmap) admissible(seq uint64, c *tunCounters) bool {
+	if seq == 0 || seq > tunMaxCounter {
+		c.badSeq.Add(1)
+		return false
 	}
-	tx, rx := derive("fecfwd-tun-v1 "+alg+" client to server"), derive("fecfwd-tun-v1 "+alg+" server to client")
-	if !client {
-		tx, rx = rx, tx
+	if r.high >= replayWindow && seq <= r.high-replayWindow {
+		c.old.Add(1)
+		return false
 	}
-	return &tunAuthentication{sendKey: tx, alg: alg, recv: newPacketMAC(rx, alg)}
+	pos := seq % replayWindow
+	if seq <= r.high && r.seen[pos/64]&(uint64(1)<<(pos%64)) != 0 {
+		c.duplicate.Add(1)
+		return false
+	}
+	return true
 }
 
-func (a *tunAuthentication) counter() uint64 {
-	n := a.next.Add(1)
-	if n > math.MaxUint32 {
-		log.Fatal("experimental TUN authentication key exhausted; restart both peers with a fresh key")
-	}
-	return n
-}
-
-// advance clears only the circular slots newly entering the window. A jump of
-// a whole window or more expires every slot. Called only after authentication.
-func (a *tunAuthentication) advance(seq uint64) {
-	gap := seq - a.high
-	if gap >= replayWindow {
-		clear(a.seen[:])
+func (r *replayBitmap) accept(seq uint64, c *tunCounters) bool {
+	fresh := seq > r.high
+	if fresh {
+		gap := seq - r.high
+		if gap >= replayWindow {
+			clear(r.seen[:])
+		} else {
+			pos := (r.high + 1) % replayWindow
+			for gap > 0 {
+				bit := pos % 64
+				n := min(gap, 64-bit)
+				mask := (uint64(1)<<n - 1) << bit
+				r.seen[pos/64] &^= mask
+				pos = (pos + n) % replayWindow
+				gap -= n
+			}
+		}
+		r.high = seq
 	} else {
-		pos := (a.high + 1) % replayWindow
-		for gap > 0 {
-			bit := pos % 64
-			n := min(gap, 64-bit)
-			mask := (uint64(1)<<n - 1) << bit
-			a.seen[pos/64] &^= mask
-			pos = (pos + n) % replayWindow
-			gap -= n
+		c.reordered.Add(1)
+		lag := r.high - seq
+		for old := c.maxLag.Load(); lag > old; old = c.maxLag.Load() {
+			if c.maxLag.CompareAndSwap(old, lag) {
+				break
+			}
 		}
 	}
-	a.high = seq
+	pos := seq % replayWindow
+	r.seen[pos/64] |= uint64(1) << (pos % 64)
+	return fresh
 }
 
-// open authenticates data, parity and reports before decoding or updating replay state.
-// The window accepts reordered packets, including separated parity, and rejects duplicates.
-func (a *tunAuthentication) open(buf []byte, n int) int {
-	if n < macOverhead || n > len(buf) || n > maxInner+macOverhead {
-		a.badSize.Add(1)
-		return -1
+func readTunKey(path string) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
-	inner := n - macOverhead
-	seq := binary.BigEndian.Uint64(buf[inner : inner+8])
-	pos := seq % replayWindow
-	bit := uint64(1) << (pos % 64)
-	if seq == 0 || seq > math.MaxUint32 {
-		a.badSeq.Add(1)
-		return -1
+	if len(b) != 32 {
+		return nil, fmt.Errorf("%s must contain exactly 32 binary bytes", path)
 	}
-	if a.high >= replayWindow && seq <= a.high-replayWindow {
-		a.old.Add(1)
-		return -1
-	}
-	if seq <= a.high && a.seen[pos/64]&bit != 0 {
-		a.duplicate.Add(1)
-		return -1
-	}
-	if !a.recv.verify(buf[:inner+8], buf[inner+8:n], seq) {
-		a.badTag.Add(1)
-		return -1
-	}
-	if seq > a.high {
-		a.advance(seq)
-	}
-	a.seen[pos/64] |= bit
-	return inner
+	return b, nil
 }
 
 func tunSetup() error {
 	if *fTun == "" {
-		if *fTunKey != "" || *fTunUnsafe {
-			return errors.New("TUN authentication flags require -tun")
+		if *fTunKey != "" || *fTunPrivate != "" || *fTunPeer != "" || *fTunUnsafe || *fTunAllow != "" || *fTunAlg != "gmac" || *fTunWireTrace != "" || *fTunPathMTU != 1500 {
+			return errors.New("TUN options require -tun")
 		}
 		return nil
 	}
-	if (*fTunKey != "") == *fTunUnsafe {
-		return errors.New("-tun requires exactly one of -tun-auth-keyfile or -tun-unsafe")
+	if *fKey != "" || *fKeyFile != "" || *fGSO {
+		return errors.New("-tun does not support obfuscation or local UDP -gso; use -wire-gso")
 	}
-	if *fKey != "" || *fKeyFile != "" || *fPace != "" || *fTrace != "" || *fGSO {
-		return errors.New("experimental -tun does not support obfuscation, pacing, tracing or local UDP GSO")
+	if *fTunAlg != "gmac" && *fTunAlg != "gcm" {
+		return errors.New("-tun-auth-alg must be gmac or gcm")
 	}
-	if *fTunKey != "" {
-		if *fTunAlg != "gmac" && *fTunAlg != "hmac-sha256" {
-			return errors.New("-tun-auth-alg must be gmac or hmac-sha256")
+	if *fTunAllow != "" {
+		for _, token := range strings.Split(*fTunAllow, ",") {
+			p, err := netip.ParsePrefix(token)
+			if err != nil || !p.Addr().Is4() {
+				return fmt.Errorf("-tun-allow-src: invalid IPv4 prefix %q", token)
+			}
+			tunAllow = append(tunAllow, p.Masked())
 		}
-		key, err := os.ReadFile(*fTunKey)
+	}
+	overhead := 0
+	if *fTunUnsafe {
+		if *fTunKey != "" || *fTunPrivate != "" || *fTunPeer != "" || *fTunAlg != "gmac" || *fTunWireTrace != "" {
+			return errors.New("-tun-unsafe cannot use authentication options")
+		}
+	} else {
+		if *fTunKey == "" || *fTunPrivate == "" || *fTunPeer == "" {
+			return errors.New("-tun requires -tun-private-key, -tun-peer-key and -tun-auth-keyfile")
+		}
+		if *fServer && len(tunAllow) == 0 {
+			return errors.New("authenticated hub requires -tun-allow-src")
+		}
+		priv, err := readTunKey(*fTunPrivate)
 		if err != nil {
 			return err
 		}
-		if len(key) != 32 {
-			return fmt.Errorf("-tun-auth-keyfile must contain exactly 32 random bytes")
+		private, err := ecdh.X25519().NewPrivateKey(priv)
+		if err != nil {
+			return err
 		}
-		if maxInner+macOverhead > 65507 {
-			return errors.New("-maxpkt too large for authenticated TUN")
+		peer, err := readTunKey(*fTunPeer)
+		if err != nil {
+			return err
 		}
-		tunAuth = newTunAuthentication(key, *fClient, *fTunAlg)
-		clear(key)
-		bufSize = maxInner + macOverhead + 1
+		public, err := ecdh.X25519().NewPublicKey(peer)
+		if err != nil {
+			return err
+		}
+		if _, err = private.ECDH(public); err != nil {
+			return fmt.Errorf("invalid TUN peer key: %w", err)
+		}
+		psk, err := readTunKey(*fTunKey)
+		if err != nil {
+			return err
+		}
+		if string(private.PublicKey().Bytes()) == string(peer) {
+			return errors.New("TUN local and peer static keys must differ")
+		}
+		tunAuth = newTunTransport(*fClient, tunMode(*fTunAlg), noise.DHKey{Private: priv, Public: private.PublicKey().Bytes()}, peer, psk)
+		overhead = tunOverhead
+	}
+	if *fTunPathMTU < 68 || *fTunPathMTU > 65535 || maxPayload < 68 || maxInner+overhead+28 > *fTunPathMTU {
+		return fmt.Errorf("-maxpkt %d exceeds TUN path budget (inner IP minimum 68; WAN MTU %d, overhead %d)", maxPayload, *fTunPathMTU, hdrLen+2+overhead+28)
+	}
+	// Reserve room for the fixed-size Noise initiation, even with a small inner MTU.
+	bufSize = max(maxInner+overhead+1, tunInitLen+1)
+	if *fTunWireTrace != "" {
+		var err error
+		tunAuth.trace, err = openTunWireTrace(*fTunWireTrace)
+		if err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// IPv4 is the initial deployment scope. Reject malformed/truncated packets
+// and apply the peer source restriction after FEC recovery as well as direct data.
+func tunIPOK(b []byte, allow []netip.Prefix) bool {
+	if len(b) < 20 || len(b) > maxPayload || b[0]>>4 != 4 ||
+		int(b[0]&15)*4 < 20 || int(b[0]&15)*4 > len(b) ||
+		int(binary.BigEndian.Uint16(b[2:4])) != len(b) {
+		return false
+	}
+	if len(allow) == 0 {
+		return true
+	}
+	src := netip.AddrFrom4([4]byte(b[12:16]))
+	for _, p := range allow {
+		if p.Contains(src) {
+			return true
+		}
+	}
+	return false
 }
 
 type tunDevice struct{ *os.File }
@@ -207,6 +285,10 @@ type tunDevice struct{ *os.File }
 func (t *tunDevice) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 	for i := range ms {
 		b := ms[i].Buffers[0]
+		if !tunIPOK(b, tunAllow) {
+			tunBadIP.Add(1)
+			continue
+		}
 		n, err := t.Write(b)
 		if err != nil {
 			return i, err
@@ -218,10 +300,23 @@ func (t *tunDevice) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 	return len(ms), nil
 }
 
+func tunWireOverhead() int {
+	if tunAuth != nil {
+		return tunOverhead
+	}
+	return 0
+}
+
 func authLine() string {
-	if tunAuth == nil {
+	if *fTun == "" {
 		return ""
 	}
-	a := tunAuth
-	return fmt.Sprintf(" | auth badsize %d badseq %d old %d duplicate %d badtag %d", a.badSize.Load(), a.badSeq.Load(), a.old.Load(), a.duplicate.Load(), a.badTag.Load())
+	s := fmt.Sprintf(" | tun badip %d", tunBadIP.Load())
+	if tunAuth == nil {
+		return s
+	}
+	a := &tunAuth.c
+	return s + fmt.Sprintf(" auth badsize %d badseq %d old %d duplicate %d badtag %d badsession %d reordered %d maxlag %d sessions %d migrations %d controltx %d controlrx %d wiretx %d/%dB wirerx %d/%dB controltxbytes %d controlrxbytes %d",
+		a.badSize.Load(), a.badSeq.Load(), a.old.Load(), a.duplicate.Load(), a.badTag.Load(), a.badSession.Load(),
+		a.reordered.Load(), a.maxLag.Load(), a.handshakes.Load(), a.migrations.Load(), a.controlTx.Load(), a.controlRx.Load(), a.wireTx.Load(), a.wireTxBytes.Load(), a.wireRx.Load(), a.wireRxBytes.Load(), a.controlTxBytes.Load(), a.controlRxBytes.Load())
 }

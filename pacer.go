@@ -111,8 +111,8 @@ func newSender(w *writer, p *pool) *sender {
 	if w.ob != nil || w.wraps {
 		s.wrapOvh = obfsOvh
 	}
-	if tunAuth != nil {
-		s.wrapOvh = macOverhead
+	if w.authOvh > 0 {
+		s.wrapOvh = w.authOvh
 	}
 	if paceCfg != nil {
 		s.pc = pace.New(*paceCfg)

@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"time"
 
@@ -29,6 +30,15 @@ func openTun(name string) (*tunDevice, error) {
 	if err = f.SetReadDeadline(time.Time{}); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("TUN needs pollable file: %w", err)
+	}
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if iface.Flags&net.FlagUp == 0 || iface.MTU > maxPayload {
+		f.Close()
+		return nil, fmt.Errorf("TUN %s must be up and have MTU <= %d (current MTU %d)", name, maxPayload, iface.MTU)
 	}
 	return &tunDevice{f}, nil
 }
