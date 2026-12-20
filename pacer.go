@@ -108,12 +108,10 @@ type sender struct {
 
 func newSender(w *writer, p *pool) *sender {
 	s := &sender{w: w, p: p, now: monoNow}
-	if w.ob != nil || w.wraps {
+	if w.obfuscates() {
 		s.wrapOvh = obfsOvh
 	}
-	if w.authOvh > 0 {
-		s.wrapOvh = w.authOvh
-	}
+	s.wrapOvh += w.authOvh
 	if paceCfg != nil {
 		s.pc = pace.New(*paceCfg)
 		w.enq, w.clock, w.waited = make([]int64, len(w.msgs)), s.clock, sendWaited

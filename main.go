@@ -52,7 +52,7 @@ var (
 	fStats    = flag.Duration("stats", 0, "log counters at this interval (0: never)")
 	fDrop     = flag.Float64("drop", 0, "TEST ONLY: drop this share of received FEC packets")
 	fRcvBuf   = flag.Int("rcvbuf", 4<<20, "socket receive buffer, bytes")
-	fKey      = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format)")
+	fKey      = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format; with -tun, \"-\" derives it from the preshared key)")
 	fKeyFile  = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
 	fMaxPkt   = flag.Int("maxpkt", defaultMaxPayload, "largest UDP payload forwarded, bytes; larger ones are dropped (both ends: the same)")
 	fShortEps = flag.Float64("shorteps", 0, "with -f k:min:max: give a short block at least the parity for at most this % of such blocks to fail at the measured loss, capped by max (0: off)")
@@ -203,7 +203,14 @@ type writer struct {
 	handoff bool        // -pipeline-tx: hands packets to the writing stage; no ctr.out
 	wraps   bool        // handoff: the writing stage wraps (-k): charge the obfs overhead
 	halt    func() bool // -pipeline-tx's wire writer: true once reaped; no new send call starts
+	// TUN mode: the TUN writer (bw, unless a test replaced it) and, with -k, each queued
+	// packet's padding, which tw applies after sealing (issue #52)
+	tw   *tunWireWriter
+	pads []int8
 }
+
+// obfuscates reports whether what this writer sends gets -k's wrapping, here or later.
+func (w *writer) obfuscates() bool { return w.ob != nil || w.wraps || w.pads != nil }
 
 // addAt is add for a message queued since at (ns, w.clock).
 func (w *writer) addAt(b []byte, to net.Addr, at int64) {
@@ -242,8 +249,15 @@ func newWriter(s sock, o *obfs) *writer {
 		w.bw, w.mmsg = s.tun, false
 	}
 	if s.wire && tunAuth != nil {
+		// -k in TUN mode (issue #52) is applied outermost, after sealing, by the TUN writer at
+		// the send call. This writer only chooses each packet's padding (pads).
 		w.authOvh = tunOverhead
-		w.bw = &tunWireWriter{t: tunAuth, bw: w.bw}
+		w.tw = &tunWireWriter{t: tunAuth, bw: w.bw, ob: o}
+		w.bw = w.tw
+		if o != nil {
+			w.pads = make([]int8, len(w.msgs))
+		}
+		w.ob, o = nil, nil
 	}
 	for i := range w.msgs {
 		w.msgs[i].Buffers = make([][]byte, 1)
@@ -263,15 +277,24 @@ func (w *writer) add(b []byte, to net.Addr) {
 	}
 	m := &w.msgs[w.n]
 	inner := b
-	if w.ob != nil {
+	pad := 0
+	if w.ob != nil || w.pads != nil {
 		p := -1
 		if w.run != nil && !gctr.off.Load() { // a refused group turned -wire-gso off: per packet
 			p = w.run.pad(len(b), to)
 		}
-		b = w.ob.wrapPad(w.obuf[w.n], b, p)
+		if w.ob != nil {
+			b = w.ob.wrapPad(w.obuf[w.n], b, p)
+			pad = len(b) - len(inner) - obfsPre - 1
+		} else { // TUN: the TUN writer wraps at the send call, with this padding
+			if p < 0 {
+				p = drawPad()
+			}
+			w.pads[w.n], pad = int8(p), p
+		}
 	}
 	if w.tr != nil {
-		w.meta[w.n].set(inner, len(b)+w.authOvh)
+		w.meta[w.n].set(inner, pad)
 	}
 	m.Buffers[0], m.Addr = b, to
 	w.n++
@@ -318,6 +341,9 @@ func (w *writer) flush() {
 		var t, end int64
 		if w.enq != nil {
 			t = w.clock()
+		}
+		if w.pads != nil {
+			w.tw.pads = w.pads[off:w.n]
 		}
 		k, err := w.bw.WriteBatch(w.msgs[off:w.n], 0)
 		if w.called != nil {
@@ -391,7 +417,7 @@ func wireGSO(w *writer) {
 	if !*fWireGSO || !gsoOn || !w.mmsg {
 		return
 	}
-	if w.ob != nil {
+	if w.obfuscates() {
 		w.run = newPadRun(*fGSOLimit, w.authOvh)
 	}
 	if aw, ok := w.bw.(*tunWireWriter); ok {
@@ -750,7 +776,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 		}
 		ln := msg.N
 		if tunAuth != nil {
-			ln = tunAuth.open(bufs[i], ln, ua, now)
+			ln = tunAuth.openWire(bufs[i], ln, ua, now)
 			if ln == 0 {
 				continue
 			} // handshake or keepalive
@@ -1177,7 +1203,7 @@ func main() {
 			if *fTunUnsafe {
 				overhead = 0
 			}
-			*fMaxPkt = *fTunPathMTU - 28 - hdrLen - 2 - overhead
+			*fMaxPkt = *fTunPathMTU - 28 - hdrLen - 2 - overhead - tunKeyOvh()
 		}
 	}
 	// The wire packet (payload + 10, + 18 with -k) must fit in one UDP datagram.
@@ -1226,8 +1252,17 @@ func main() {
 			log.Fatalf("-kfile %s: empty", *fKeyFile)
 		}
 	}
-	if *fKey != "" {
-		ob = newObfs(*fKey)
+	if key := *fKey; key != "" {
+		if key == "-" { // -k - (issue #52): derived from the TUN link's preshared key
+			if tunAuth == nil {
+				log.Fatal("-k -: derives the key from the TUN preshared key; needs -tun with -tun-auth-keyfile")
+			}
+			key = tunAuth.obfsKey()
+		}
+		ob = newObfs(key)
+		if tunAuth != nil {
+			tunAuth.ob = ob
+		}
 	}
 	if startDebug != nil {
 		startDebug()

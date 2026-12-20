@@ -4,6 +4,8 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -191,8 +193,11 @@ func tunSetup() error {
 		}
 		return nil
 	}
-	if *fKey != "" || *fKeyFile != "" || *fGSO {
-		return errors.New("-tun does not support obfuscation or local UDP -gso; use -wire-gso")
+	if *fGSO {
+		return errors.New("-tun does not support local UDP -gso; use -wire-gso")
+	}
+	if *fTunUnsafe && *fKey == "-" {
+		return errors.New("-k - derives the key from the TUN preshared key: not with -tun-unsafe")
 	}
 	if *fTunAlg != "gmac" && *fTunAlg != "gcm" {
 		return errors.New("-tun-auth-alg must be gmac or gcm")
@@ -247,11 +252,12 @@ func tunSetup() error {
 		tunAuth = newTunTransport(*fClient, tunMode(*fTunAlg), noise.DHKey{Private: priv, Public: private.PublicKey().Bytes()}, peer, psk)
 		overhead = tunOverhead
 	}
+	overhead += tunKeyOvh()
 	if *fTunPathMTU < 68 || *fTunPathMTU > 65535 || maxPayload < 68 || maxInner+overhead+28 > *fTunPathMTU {
 		return fmt.Errorf("-maxpkt %d exceeds TUN path budget (inner IP minimum 68; WAN MTU %d, overhead %d)", maxPayload, *fTunPathMTU, hdrLen+2+overhead+28)
 	}
 	// Reserve room for the fixed-size Noise initiation, even with a small inner MTU.
-	bufSize = max(maxInner+overhead+1, tunInitLen+1)
+	bufSize = max(maxInner+overhead+1, tunInitLen+tunKeyOvh()+1)
 	if *fTunWireTrace != "" {
 		var err error
 		tunAuth.trace, err = openTunWireTrace(*fTunWireTrace)
@@ -260,6 +266,22 @@ func tunSetup() error {
 		}
 	}
 	return nil
+}
+
+// tunKeyOvh is -k's worst-case growth of a TUN datagram (issue #52); 0 without -k.
+func tunKeyOvh() int {
+	if *fKey != "" || *fKeyFile != "" {
+		return obfsOvh
+	}
+	return 0
+}
+
+// obfsKey derives -k -'s obfuscation key from the link's preshared key, domain-separated
+// from the Noise and admission keys.
+func (t *tunTransport) obfsKey() string {
+	mac := hmac.New(sha256.New, t.psk)
+	mac.Write([]byte("fecfwd FT01 obfuscation v1"))
+	return string(mac.Sum(nil))
 }
 
 // IPv4 is the initial deployment scope. Reject malformed/truncated packets

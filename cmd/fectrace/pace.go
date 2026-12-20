@@ -231,7 +231,7 @@ func paceInput(set *tracejoin.Set) (at []int64, charge, wire []int, inBytes int6
 		}
 		ovh := h.FixedWireOverhead
 		if h.Obfs {
-			ovh = tf.WrapMaxOvh
+			ovh += tf.WrapMaxOvh
 		}
 		off := (h.BaseMonoUS - p0.BaseMonoUS) * 1000
 		first := true

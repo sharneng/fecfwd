@@ -203,8 +203,8 @@ const WrapMaxOvh = 18
 // WireLen is a TX or RX packet record's UDP payload length: Len, plus with -k (obfs) the
 // 2-byte salt, Pad bytes of padding and the length byte.
 func (h *Header) WireLen(r *Record) int {
-	if h.Obfs {
-		return int(r.Len) + 2 + int(r.Pad) + 1
+	if h.Obfs { // -k outermost: salt, padding and its length byte around the fixed overhead
+		return int(r.Len) + h.FixedWireOverhead + 2 + int(r.Pad) + 1
 	}
 	return int(r.Len) + h.FixedWireOverhead
 }

@@ -107,7 +107,7 @@ func newTxPipe(src sock, w *writer, p *pool, stop <-chan struct{}) *txPipe {
 
 // capture is the encoder's writer: what it "sends" goes to the writing stage.
 func (t *txPipe) capture() *writer {
-	w := &writer{s: t.src, bw: t, mmsg: true, msgs: make([]ipv4.Message, 4*batch), handoff: true, wraps: t.w.ob != nil, authOvh: t.w.authOvh}
+	w := &writer{s: t.src, bw: t, mmsg: true, msgs: make([]ipv4.Message, 4*batch), handoff: true, wraps: t.w.obfuscates(), authOvh: t.w.authOvh}
 	for i := range w.msgs {
 		w.msgs[i].Buffers = make([][]byte, 1)
 	}

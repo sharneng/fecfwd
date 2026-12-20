@@ -50,7 +50,8 @@ func newObfs(key string) *obfs {
 // wrap writes the wire form of inner into dst (cap >= len(inner)+obfsOvh+1) and returns it.
 func (o *obfs) wrap(dst, inner []byte) []byte { return o.wrapPad(dst, inner, -1) }
 
-// wrapPad is wrap with p bytes of padding (0..obfsMax-1); p < 0 draws it at random.
+// wrapPad is wrap with p bytes of padding (0..obfsMax-1); p < 0 draws it at random. inner may
+// already sit at dst[obfsPre:] (the TUN writer seals there): the copy then moves nothing.
 func (o *obfs) wrapPad(dst, inner []byte, p int) []byte {
 	r := rand.Uint64()
 	salt := uint16(r)
@@ -90,8 +91,11 @@ type padRun struct {
 }
 
 func newPadRun(limit, ovh int) *padRun {
-	return &padRun{limit: limit, ovh: ovh, draw: func() int { return rand.IntN(obfsMax) }}
+	return &padRun{limit: limit, ovh: ovh, draw: drawPad}
 }
+
+// drawPad is a random padding length.
+func drawPad() int { return rand.IntN(obfsMax) }
 
 // pad returns the padding for an inner packet of n bytes to to.
 func (r *padRun) pad(n int, to net.Addr) int {
@@ -107,23 +111,35 @@ func (r *padRun) pad(n int, to net.Addr) int {
 // unwrap turns buf[:n] from wire form back into the inner packet at buf[0:], in place.
 // It returns the inner length, or -1 if the packet can't be ours.
 func (o *obfs) unwrap(buf []byte, n int) int {
-	if n < obfsPre+reportLen+1 {
+	inner := o.unmask(buf, n, reportLen)
+	if inner < 0 {
+		return -1
+	}
+	if t := buf[0]; t != tData && t != tParity && t != tReport {
+		return -1 // wrong key, or not ours
+	}
+	return inner
+}
+
+// unmask is unwrap without the check of the inner packet's type: it returns the inner length,
+// or -1 if the padding doesn't fit or the inner packet would be shorter than least. TUN mode
+// (issue #52) uses it directly: its inner packet is the authenticated TUN datagram, whose tag
+// is the real check.
+func (o *obfs) unmask(buf []byte, n, least int) int {
+	if n < obfsPre+least+1 || n > len(buf) {
 		return -1
 	}
 	salt := binary.BigEndian.Uint16(buf)
 	m := o.masks[int(salt)*32:]
 	p := int(buf[n-1] ^ m[obfsXor])
 	inner := n - obfsPre - p - 1
-	if p >= obfsMax || inner < reportLen {
+	if p >= obfsMax || inner < least {
 		return -1
 	}
 	copy(buf, buf[obfsPre:obfsPre+inner])
 	x := min(inner, obfsXor)
 	for i := 0; i < x; i++ {
 		buf[i] ^= m[i]
-	}
-	if t := buf[0]; t != tData && t != tParity && t != tReport {
-		return -1 // wrong key, or not ours
 	}
 	return inner
 }
