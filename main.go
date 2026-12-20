@@ -177,7 +177,8 @@ type writer struct {
 	mmsg    bool        // bw sends whole batches: a short count without error is a partial batch
 	msgs    []ipv4.Message
 	n       int
-	ob      *obfs // set on the wire side: packets are copied in wire form into obuf
+	ob      *obfs   // set on the wire side: packets are copied in wire form into obuf
+	run     *padRun // with ob and -wire-gso: padding per run of equal-size packets (nil: per packet)
 	authOvh int
 	obuf    [][]byte
 	// -trace, on the wire writer of an encode loop: per queued packet, its record until sent
@@ -263,7 +264,11 @@ func (w *writer) add(b []byte, to net.Addr) {
 	m := &w.msgs[w.n]
 	inner := b
 	if w.ob != nil {
-		b = w.ob.wrap(w.obuf[w.n], b)
+		p := -1
+		if w.run != nil && !gctr.off.Load() { // a refused group turned -wire-gso off: per packet
+			p = w.run.pad(len(b), to)
+		}
+		b = w.ob.wrapPad(w.obuf[w.n], b, p)
 	}
 	if w.tr != nil {
 		w.meta[w.n].set(inner, len(b)+w.authOvh)
@@ -380,6 +385,22 @@ func (w *writer) flush() {
 
 // ------------------------------------------------------------ the two directions
 
+// wireGSO sets up -wire-gso on an encode loop's wire writer: its sends go through a gsoWriter
+// and, with -k, its padding is chosen per run (issue #52).
+func wireGSO(w *writer) {
+	if !*fWireGSO || !gsoOn || !w.mmsg {
+		return
+	}
+	if w.ob != nil {
+		w.run = newPadRun(*fGSOLimit, w.authOvh)
+	}
+	if aw, ok := w.bw.(*tunWireWriter); ok {
+		aw.bw = newGSOWriter(aw.bw, *fGSOLimit)
+	} else {
+		w.bw = newGSOWriter(w.bw, *fGSOLimit)
+	}
+}
+
 // encodeLoop reads plain packets from src, encodes, and writes them to dst towards *to.
 // onSrc, if set, is told every packet's source (the client learns WireGuard's address).
 // tx, if set, records what is sent (-trace).
@@ -394,16 +415,7 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 	e.minpar = *fMinPar
 	tx.event(tf.EvOpen, seq, 0)
 	w := newWriter(dst, ob)
-	if *fWireGSO && gsoOn && w.mmsg {
-		if ob != nil {
-			log.Fatal("-wire-gso requires no obfuscation")
-		}
-		if aw, ok := w.bw.(*tunWireWriter); ok {
-			aw.bw = newGSOWriter(aw.bw, *fGSOLimit)
-		} else {
-			w.bw = newGSOWriter(w.bw, *fGSOLimit)
-		}
-	}
+	wireGSO(w)
 	var tp *txPipe
 	if txPipeMode > 1 {
 		// -pipeline-tx: the encoder's writer only hands packets to the writing stage, which
@@ -1174,9 +1186,6 @@ func main() {
 	}
 	setMaxPayload(*fMaxPkt)
 	check(tunSetup())
-	if *fWireGSO && (*fKey != "" || *fKeyFile != "") {
-		log.Fatal("-wire-gso requires no obfuscation")
-	}
 	paceSetup()
 	check(parsePipeline())
 	check(parsePipelineTx())
