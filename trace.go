@@ -666,8 +666,8 @@ type txMeta struct {
 }
 
 // set is called by writer.add for a packet queued on a traced wire writer: inner is the
-// plain packet, wireLen the length of its wire form. Its time is the send call's start.
-func (m *txMeta) set(inner []byte, wireLen int) {
+// plain packet, pad its -k padding (0 without -k). Its time is the send call's start.
+func (m *txMeta) set(inner []byte, pad int) {
 	m.kind = tf.KTxData
 	if inner[0] == tParity {
 		m.kind = tf.KTxParity
@@ -675,10 +675,7 @@ func (m *txMeta) set(inner []byte, wireLen int) {
 	m.seq = binary.BigEndian.Uint32(inner[1:5])
 	m.idx, m.h0, m.h1 = inner[5], inner[6], inner[7]
 	m.inner = uint16(len(inner))
-	m.pad = 0
-	if ob != nil {
-		m.pad = byte(wireLen - len(inner) - obfsPre - 1)
-	}
+	m.pad = byte(pad)
 }
 
 // errClass maps a send error to a trace errno class.
@@ -740,7 +737,7 @@ func rxRecord(buf []byte, inner, wireLen int) tf.Record {
 	} else {
 		r.Len = uint16(inner)
 		if ob != nil {
-			r.Pad = byte(wireLen - inner - obfsPre - 1)
+			r.Pad = byte(wireLen - inner - tunWireOverhead() - obfsPre - 1)
 		}
 		switch {
 		case inner >= hdrLen && buf[0] == tData:

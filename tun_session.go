@@ -115,6 +115,7 @@ type tunTransport struct {
 
 	remote                    *net.UDPAddr // configured rendezvous for the initiator
 	send                      func([]byte, *net.UDPAddr)
+	ob                        *obfs // -k: control packets (handshakes, keepalives) are wrapped too
 	active, previous, pending *tunSession
 	previousUntil             time.Time
 
@@ -308,6 +309,10 @@ func (t *tunTransport) tick(now time.Time) {
 
 func (t *tunTransport) sendControl(p []byte, dst *net.UDPAddr) {
 	if len(p) != 0 && dst != nil {
+		if t.ob != nil {
+			// -k: wrapped like data, with random padding, so the handshakes' fixed sizes vary too
+			p = t.ob.wrap(make([]byte, len(p)+obfsOvh+1), p)
+		}
 		t.c.controlTx.Add(1)
 		t.send(p, dst)
 	}
@@ -453,9 +458,28 @@ func (t *tunTransport) processQueuedInit(now time.Time) ([]byte, *net.UDPAddr) {
 	return response, addr
 }
 
+// openWire is open for a datagram as received: with -k (issue #52) it unmasks it first.
+// The mask only hides fixed bytes; open's tag check is what authenticates.
+// The byte counters count the datagram as received, as the TX counters count it as sent.
+func (t *tunTransport) openWire(b []byte, n int, addr *net.UDPAddr, now time.Time) int {
+	wire := n
+	if t.ob != nil {
+		if n = t.ob.unmask(b, n, 8); n < 0 {
+			t.c.badTag.Add(1)
+			return -1
+		}
+	}
+	return t.openLen(b, n, wire, addr, now)
+}
+
 // open consumes handshakes and empty authenticated keepalives. On data success,
 // it returns the inner length, after moving the FEC packet to the buffer start.
 func (t *tunTransport) open(b []byte, n int, addr *net.UDPAddr, now time.Time) int {
+	return t.openLen(b, n, n, addr, now)
+}
+
+// openLen is open for b[:n] that arrived as a datagram of wire bytes (n, or more with -k).
+func (t *tunTransport) openLen(b []byte, n, wire int, addr *net.UDPAddr, now time.Time) int {
 	if n < 8 || n > len(b) {
 		t.c.badSize.Add(1)
 		return -1
@@ -471,7 +495,7 @@ func (t *tunTransport) open(b []byte, n int, addr *net.UDPAddr, now time.Time) i
 		p, dst := t.receiveHandshake(b, addr, now)
 		t.mu.Unlock()
 		t.c.controlRx.Add(1)
-		t.c.controlRxBytes.Add(uint64(n + 28))
+		t.c.controlRxBytes.Add(uint64(wire + 28))
 		t.sendControl(p, dst)
 		return 0
 	}
@@ -527,11 +551,11 @@ func (t *tunTransport) open(b []byte, n int, addr *net.UDPAddr, now time.Time) i
 	traceRX(inner, "accepted")
 	if len(inner) == 0 {
 		t.c.controlRx.Add(1)
-		t.c.controlRxBytes.Add(uint64(n + 28))
+		t.c.controlRxBytes.Add(uint64(wire + 28))
 		return 0
 	}
 	t.c.wireRx.Add(1)
-	t.c.wireRxBytes.Add(uint64(n + 28))
+	t.c.wireRxBytes.Add(uint64(wire + 28))
 	copy(b, inner)
 	return len(inner)
 }
@@ -547,9 +571,13 @@ func (t *tunTransport) endpoint() net.Addr {
 
 // Each writer owns its scratch buffers. Protection is performed immediately
 // before the kernel/GSO batch rather than when the packet enters the pacer.
+// With -k (issue #52) the sealed datagram is then wrapped, outermost: its
+// 24-byte header is exactly the masked span, so no byte of it is fixed.
 type tunWireWriter struct {
 	t    *tunTransport
 	bw   batchWriter
+	ob   *obfs
+	pads []int8 // with ob: the padding of each packet of the next call (nil: random)
 	msgs []ipv4.Message
 	bufs [][]byte
 }
@@ -566,11 +594,13 @@ func (w *tunWireWriter) WriteBatch(ms []ipv4.Message, flags int) (int, error) {
 	if len(w.msgs) < len(ms) {
 		for len(w.msgs) < len(ms) {
 			w.msgs = append(w.msgs, ipv4.Message{Buffers: make([][]byte, 1)})
-			w.bufs = append(w.bufs, make([]byte, maxInner+tunOverhead))
+			w.bufs = append(w.bufs, make([]byte, maxInner+tunOverhead+obfsOvh+1))
 		}
 	}
 	// Reserve an entire run. Concurrent keepalives/reports have disjoint
 	// counters; the reservation also prevents crossing the hard limit.
+	pads := w.pads
+	w.pads = nil
 	first, ok := s.reserve(len(ms))
 	if !ok {
 		return 0, errors.New("TUN key counter exhausted")
@@ -580,7 +610,16 @@ func (w *tunWireWriter) WriteBatch(ms []ipv4.Message, flags int) (int, error) {
 		if len(b) > maxInner {
 			return 0, syscall.EMSGSIZE
 		}
-		w.msgs[i].Buffers[0] = tunSeal(s.tx, w.t.mode, s.id, first+uint64(i), w.bufs[i], b)
+		if w.ob == nil {
+			w.msgs[i].Buffers[0] = tunSeal(s.tx, w.t.mode, s.id, first+uint64(i), w.bufs[i], b)
+		} else {
+			p := -1
+			if i < len(pads) {
+				p = int(pads[i])
+			}
+			sealed := tunSeal(s.tx, w.t.mode, s.id, first+uint64(i), w.bufs[i][obfsPre:], b)
+			w.msgs[i].Buffers[0] = w.ob.wrapPad(w.bufs[i], sealed, p)
+		}
 		w.msgs[i].Addr = addr
 	}
 	var start int64

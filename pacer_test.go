@@ -287,7 +287,7 @@ func TestReplayMatchesLive(t *testing.T) {
 		var m txMeta
 		buf := make([]byte, inner[j])
 		buf[0] = tData
-		m.set(buf, cs.wire[j])
+		m.set(buf, cs.wire[j]-inner[j]-obfsPre-1) // the writer's padding, from its wire form
 		r := tf.Record{Len: m.inner, Pad: m.pad}
 		charge[j] = pace.Charge(int(r.Len), tf.WrapMaxOvh)
 		if charge[j] < cs.wire[j]+pace.IPUDP {

@@ -497,7 +497,7 @@ func BenchmarkTraceTx(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i += 64 {
 		for j := range metas {
-			metas[j].set(p, len(p)+10)
+			metas[j].set(p, 0)
 		}
 		now := tr.now()
 		tx.traceSent(metas, failed, now, now)
