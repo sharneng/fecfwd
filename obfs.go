@@ -8,12 +8,16 @@ package main
 // inner is the plain fecfwd packet: its 8-byte header, then the payload, whose first
 // 16 bytes are WireGuard's own header (type, receiver index, counter). salt is random
 // per packet; mask[salt] = SHA-256(key | salt), precomputed for all 65,536 salts.
-// p is 0..maxPad-1 random bytes, so sizes vary.
+// p is 0..obfsMax-1 random bytes, so sizes vary: drawn per packet, or with -wire-gso per run
+// of equal-size packets to one address (padRun, issue #52), so that the run has one wire size
+// and UDP segmentation offload can group it. The receiver reads p from each packet either way:
+// the wire format is the same.
 
 import (
 	"crypto/sha256"
 	"encoding/binary"
 	"math/rand/v2"
+	"net"
 )
 
 const (
@@ -44,10 +48,15 @@ func newObfs(key string) *obfs {
 }
 
 // wrap writes the wire form of inner into dst (cap >= len(inner)+obfsOvh+1) and returns it.
-func (o *obfs) wrap(dst, inner []byte) []byte {
+func (o *obfs) wrap(dst, inner []byte) []byte { return o.wrapPad(dst, inner, -1) }
+
+// wrapPad is wrap with p bytes of padding (0..obfsMax-1); p < 0 draws it at random.
+func (o *obfs) wrapPad(dst, inner []byte, p int) []byte {
 	r := rand.Uint64()
 	salt := uint16(r)
-	p := int((r >> 16) % obfsMax) // reduce before int(): int is 32 bits on mips
+	if p < 0 {
+		p = int((r >> 16) % obfsMax) // reduce before int(): int is 32 bits on mips
+	}
 	m := o.masks[int(salt)*32:]
 	n := len(inner)
 	dst = dst[:obfsPre+n+p+1]
@@ -63,6 +72,36 @@ func (o *obfs) wrap(dst, inner []byte) []byte {
 	}
 	dst[obfsPre+n+p] = byte(p) ^ m[obfsXor]
 	return dst
+}
+
+// padRun chooses the padding per run (-k with -wire-gso, issue #52): consecutive packets of
+// one inner size to one address keep one p, so they have one wire size, which the GSO writer
+// groups. A new p is drawn when the size or the address changes, or after a run as long as a
+// group can be (-gso-limit packets, gsoMaxBytes). The salt, and so the masked bytes, still
+// change on every packet. Each writer has its own: runs follow the order of its batches.
+type padRun struct {
+	limit int // -gso-limit
+	ovh   int // bytes added after wrapping (the writer's authOvh)
+	size  int // the run's inner size
+	to    net.Addr
+	p     int
+	left  int // packets the run may still take
+	draw  func() int
+}
+
+func newPadRun(limit, ovh int) *padRun {
+	return &padRun{limit: limit, ovh: ovh, draw: func() int { return rand.IntN(obfsMax) }}
+}
+
+// pad returns the padding for an inner packet of n bytes to to.
+func (r *padRun) pad(n int, to net.Addr) int {
+	if r.left > 0 && n == r.size && sameAddr(to, r.to) {
+		r.left--
+		return r.p
+	}
+	r.size, r.to, r.p = n, to, r.draw()
+	r.left = max(1, min(r.limit, gsoMaxBytes/(obfsPre+n+r.p+1+r.ovh))) - 1
+	return r.p
 }
 
 // unwrap turns buf[:n] from wire form back into the inner packet at buf[0:], in place.

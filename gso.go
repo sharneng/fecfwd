@@ -27,7 +27,7 @@ import (
 )
 
 var (
-	fWireGSO  = flag.Bool("wire-gso", false, "group equal-size wire packets using UDP_SEGMENT (requires no obfuscation)")
+	fWireGSO  = flag.Bool("wire-gso", false, "group equal-size wire packets using UDP_SEGMENT (with -k, padding is chosen per run of equal-size packets, issue #52)")
 	fGSO      = flag.Bool("gso", false, "send decoded packets to local WireGuard with UDP segmentation offload, grouping runs of equal-size packets (Linux 4.18+; helps on a saturated line, issue #46)")
 	fGSOLimit = flag.Int("gso-limit", 64, "with -gso or -wire-gso: most packets per group (2..64)")
 )
