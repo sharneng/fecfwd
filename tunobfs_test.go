@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"crypto/hmac"
+	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +26,8 @@ type tunObfsPeers struct {
 	cAddr, sAddr *net.UDPAddr
 	now          time.Time
 	cSent, sSent [][]byte
+	// the last handshake's datagrams, as sent
+	init, resp, conf []byte
 }
 
 func newTunObfsPeers(t *testing.T, mode byte) *tunObfsPeers {
@@ -68,6 +74,7 @@ func (p *tunObfsPeers) handshake(t *testing.T) {
 	if p.s.active == nil || p.s.active.id != p.c.active.id {
 		t.Fatal("hub: session not confirmed")
 	}
+	p.init, p.resp, p.conf = init, resp, conf
 }
 
 func tunObfsData(i, n int) []byte {
@@ -82,6 +89,13 @@ func TestTunObfsRoundTrip(t *testing.T) {
 	for _, mode := range []byte{tunGMAC, tunGCM} {
 		p := newTunObfsPeers(t, mode)
 		p.handshake(t)
+		// received control bytes count the datagrams as they arrived, outer framing included
+		if got, want := p.s.c.controlRxBytes.Load(), uint64(len(p.init)+28+len(p.conf)+28); got != want {
+			t.Fatalf("mode %d: hub control rx %d bytes, want %d", mode, got, want)
+		}
+		if got, want := p.c.c.controlRxBytes.Load(), uint64(len(p.resp)+28); got != want {
+			t.Fatalf("mode %d: client control rx %d bytes, want %d", mode, got, want)
+		}
 		for _, dir := range []struct {
 			from, to *tunTransport
 			addr     *net.UDPAddr
@@ -95,6 +109,11 @@ func TestTunObfsRoundTrip(t *testing.T) {
 			if n, err := w.WriteBatch(ms, 0); n != len(ms) || err != nil {
 				t.Fatalf("mode %d: sent %d, %v", mode, n, err)
 			}
+			sent := uint64(0)
+			for _, b := range cap.packets {
+				sent += uint64(len(b) + 28)
+			}
+			tx0, rx0 := dir.from.c.wireTxBytes.Load()-sent, dir.to.c.wireRxBytes.Load()
 			for i, b := range cap.packets {
 				if string(b[obfsPre:obfsPre+4]) == "FT01" {
 					t.Fatalf("mode %d: packet %d: plain TUN prefix on the wire", mode, i)
@@ -102,6 +121,10 @@ func TestTunObfsRoundTrip(t *testing.T) {
 				if n := dir.to.openWire(b, len(b), dir.addr, p.now); n != len(ms[i].Buffers[0]) || !bytes.Equal(b[:n], ms[i].Buffers[0]) {
 					t.Fatalf("mode %d: packet %d: openWire gave %d", mode, i, n)
 				}
+			}
+			// a lossless link: data bytes received equal bytes sent, both as datagrams
+			if tx, rx := dir.from.c.wireTxBytes.Load()-tx0, dir.to.c.wireRxBytes.Load()-rx0; tx != sent || rx != sent {
+				t.Fatalf("mode %d: wire bytes tx %d rx %d, want %d", mode, tx, rx, sent)
 			}
 		}
 	}
@@ -282,5 +305,50 @@ func TestTunObfsFlags(t *testing.T) {
 	*fKey = ""
 	if tunKeyOvh() != 0 {
 		t.Errorf("tunKeyOvh %d without -k", tunKeyOvh())
+	}
+}
+
+// In authenticated mode the path MTU must fit the largest control datagram, the initiation
+// (144 bytes, plus -k's 18, plus 28 of IPv4/UDP), not only the largest data packet.
+func TestTunObfsHandshakeMTU(t *testing.T) {
+	defer func(tun, k, kf, priv, peer, psk string, mtu int, client bool, a *tunTransport, mp, bs int) {
+		*fTun, *fKey, *fKeyFile, *fTunPrivate, *fTunPeer, *fTunKey, *fTunPathMTU, *fClient = tun, k, kf, priv, peer, psk, mtu, client
+		tunAuth = a
+		setMaxPayload(mp)
+		bufSize = bs
+	}(*fTun, *fKey, *fKeyFile, *fTunPrivate, *fTunPeer, *fTunKey, *fTunPathMTU, *fClient, tunAuth, maxPayload, bufSize)
+	dir := t.TempDir()
+	write := func(name string, b []byte) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	c, err := ecdh.X25519().GenerateKey(crand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := ecdh.X25519().GenerateKey(crand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*fTun, *fClient, *fKeyFile = "tun0", true, ""
+	*fTunPrivate, *fTunPeer = write("c.private", c.Bytes()), write("s.public", s.PublicKey().Bytes())
+	*fTunKey = write("psk", bytes.Repeat([]byte{9}, 32))
+	setMaxPayload(68) // a small data packet: the initiation is the larger datagram
+	for _, k := range []struct {
+		key string
+		min int
+	}{{"", tunInitLen + 28}, {"-", tunInitLen + obfsOvh + 28}} {
+		*fKey = k.key
+		*fTunPathMTU = k.min
+		if err := tunSetup(); err != nil {
+			t.Errorf("-k %q: path MTU %d refused: %v", k.key, k.min, err)
+		}
+		*fTunPathMTU = k.min - 1
+		if err := tunSetup(); err == nil || !strings.Contains(err.Error(), "handshake") {
+			t.Errorf("-k %q: path MTU %d: %v, want the handshake refusal", k.key, k.min-1, err)
+		}
 	}
 }

@@ -249,6 +249,10 @@ func tunSetup() error {
 		if string(private.PublicKey().Bytes()) == string(peer) {
 			return errors.New("TUN local and peer static keys must differ")
 		}
+		// The largest control datagram, the (wrapped) initiation, must fit the path too.
+		if c := tunInitLen + tunKeyOvh() + 28; c > *fTunPathMTU {
+			return fmt.Errorf("-tun-path-mtu %d: below the %d-byte handshake initiation (IPv4/UDP included)", *fTunPathMTU, c)
+		}
 		tunAuth = newTunTransport(*fClient, tunMode(*fTunAlg), noise.DHKey{Private: priv, Public: private.PublicKey().Bytes()}, peer, psk)
 		overhead = tunOverhead
 	}

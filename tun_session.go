@@ -460,19 +460,26 @@ func (t *tunTransport) processQueuedInit(now time.Time) ([]byte, *net.UDPAddr) {
 
 // openWire is open for a datagram as received: with -k (issue #52) it unmasks it first.
 // The mask only hides fixed bytes; open's tag check is what authenticates.
+// The byte counters count the datagram as received, as the TX counters count it as sent.
 func (t *tunTransport) openWire(b []byte, n int, addr *net.UDPAddr, now time.Time) int {
+	wire := n
 	if t.ob != nil {
 		if n = t.ob.unmask(b, n, 8); n < 0 {
 			t.c.badTag.Add(1)
 			return -1
 		}
 	}
-	return t.open(b, n, addr, now)
+	return t.openLen(b, n, wire, addr, now)
 }
 
 // open consumes handshakes and empty authenticated keepalives. On data success,
 // it returns the inner length, after moving the FEC packet to the buffer start.
 func (t *tunTransport) open(b []byte, n int, addr *net.UDPAddr, now time.Time) int {
+	return t.openLen(b, n, n, addr, now)
+}
+
+// openLen is open for b[:n] that arrived as a datagram of wire bytes (n, or more with -k).
+func (t *tunTransport) openLen(b []byte, n, wire int, addr *net.UDPAddr, now time.Time) int {
 	if n < 8 || n > len(b) {
 		t.c.badSize.Add(1)
 		return -1
@@ -488,7 +495,7 @@ func (t *tunTransport) open(b []byte, n int, addr *net.UDPAddr, now time.Time) i
 		p, dst := t.receiveHandshake(b, addr, now)
 		t.mu.Unlock()
 		t.c.controlRx.Add(1)
-		t.c.controlRxBytes.Add(uint64(n + 28))
+		t.c.controlRxBytes.Add(uint64(wire + 28))
 		t.sendControl(p, dst)
 		return 0
 	}
@@ -544,11 +551,11 @@ func (t *tunTransport) open(b []byte, n int, addr *net.UDPAddr, now time.Time) i
 	traceRX(inner, "accepted")
 	if len(inner) == 0 {
 		t.c.controlRx.Add(1)
-		t.c.controlRxBytes.Add(uint64(n + 28))
+		t.c.controlRxBytes.Add(uint64(wire + 28))
 		return 0
 	}
 	t.c.wireRx.Add(1)
-	t.c.wireRxBytes.Add(uint64(n + 28))
+	t.c.wireRxBytes.Add(uint64(wire + 28))
 	copy(b, inner)
 	return len(inner)
 }
