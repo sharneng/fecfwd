@@ -918,35 +918,6 @@ func unixNow() int64 {
 	return time.Now().Unix()
 }
 
-// sessionAttemptInterval rounds up to a nanosecond, keeping the configured
-// attempts-per-second ceiling even when the rate does not divide a second.
-func sessionAttemptInterval(rate int) time.Duration {
-	return (time.Second-1)/time.Duration(rate) + 1
-}
-
-// admissionBudget is a token bucket in units of time: one allocation attempt
-// spends interval of credit. A monotonic clock replenishes up to capacity.
-// One shared bucket bounds the number of allocation attempts without retaining
-// rate-accounting state for every source, including unsuccessful opens.
-type admissionBudget struct {
-	interval, capacity, credit time.Duration
-	updated                    time.Time
-}
-
-func (b *admissionBudget) take(now time.Time) bool {
-	if b.updated.IsZero() {
-		b.updated = now
-	} else if elapsed := now.Sub(b.updated); elapsed > 0 {
-		b.credit += min(elapsed, b.capacity-b.credit)
-		b.updated = now
-	}
-	if b.credit < b.interval {
-		return false
-	}
-	b.credit -= b.interval
-	return true
-}
-
 // sessionTable reserves capacity from admission until the encoder has finished
 // closing. Every entry in byIP corresponds to a live or closing session.
 // The server mutex guards the table and the shared receive budget.
@@ -955,16 +926,14 @@ type sessionTable struct {
 	closing      map[netip.AddrPort]<-chan struct{}
 	byIP         map[netip.Addr]int
 	limit, perIP int
-	attempts     admissionBudget
+	attempts     workBudget
 	closed       dcount
 }
 
 func newSessionTable(limit, perIP, rate, burst int) *sessionTable {
-	interval := sessionAttemptInterval(rate)
-	capacity := interval * time.Duration(burst)
 	return &sessionTable{live: make(map[netip.AddrPort]*session), closing: make(map[netip.AddrPort]<-chan struct{}),
 		byIP: make(map[netip.Addr]int), limit: limit, perIP: perIP,
-		attempts: admissionBudget{interval: interval, capacity: capacity, credit: capacity}}
+		attempts: newWorkBudget(rate, burst)}
 }
 
 func (t *sessionTable) add(ap netip.AddrPort, s *session) {
@@ -1003,7 +972,7 @@ func (t *sessionTable) admit(ap netip.AddrPort, buf []byte, n int, now time.Time
 		ctr.sessionLimited.Add(1)
 		return nil, nil
 	}
-	if !t.attempts.take(now) {
+	if !t.attempts.take(now, 1) {
 		ctr.sessionRateLimited.Add(1)
 		return nil, nil
 	}
@@ -1024,7 +993,10 @@ func server(k, mmin, mmax int) {
 	check(err)
 	pub := newWireSock(pc)
 
-	p := &pool{receive: &receiveBudget{limit: *fServerRXBytes / bufSize}} // shared receive budget
+	p := &pool{
+		receive:     &receiveBudget{limit: *fServerRXBytes / bufSize},
+		codecBudget: newServerCodecBudget(),
+	} // shared receive budgets
 	r := newReader(pub, 0)
 	rw := newWriter(pub, ob) // reports back to the clients
 	rb := make([]byte, reportLen)
@@ -1196,7 +1168,7 @@ func stats(dec func() (dcount, int)) {
 	for range time.Tick(*fStats) {
 		s := fmt.Sprintf("in %d out %d encoded %d short-blocks %d oversize %d", ctr.in.Load(), ctr.out.Load(), ctr.enc.Load(), ctr.flushed.Load(), ctr.oversize.Load())
 		c, n := dec()
-		s += fmt.Sprintf(" delivered %d rebuilt %d dups %d stale %d bad %d", c.delivered, c.rebuilt, c.dups, c.stale, c.bad)
+		s += fmt.Sprintf(" delivered %d rebuilt %d dups %d stale %d bad %d codec-limited %d", c.delivered, c.rebuilt, c.dups, c.stale, c.bad, c.codecLimited)
 		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load())
 		if n >= 0 {
 			s += fmt.Sprintf(" sessions %d session-limited %d session-rate-limited %d", n, ctr.sessionLimited.Load(), ctr.sessionRateLimited.Load())
@@ -1367,7 +1339,7 @@ func main() {
 		if *fMaxSessions <= 0 || *fMaxSessionsPerIP <= 0 {
 			log.Fatal("-max-sessions and -max-sessions-per-ip must be positive")
 		}
-		if *fSessionRate <= 0 || *fSessionBurst <= 0 || time.Duration(*fSessionBurst) > (1<<63-1)/sessionAttemptInterval(*fSessionRate) {
+		if *fSessionRate <= 0 || *fSessionBurst <= 0 || time.Duration(*fSessionBurst) > (1<<63-1)/workInterval(*fSessionRate) {
 			log.Fatal("-session-rate and -session-burst must be positive, with a burst duration that fits in time.Duration")
 		}
 		if *fServerRXBytes < bufSize {
