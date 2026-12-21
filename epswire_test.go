@@ -184,7 +184,7 @@ func TestEpsWireRoles(t *testing.T) {
 			t.Errorf("server %+v: Δwire %d Δeps %d, want %d and %d", c, w1-w0, e1-e0, want, uint64(extra)*par)
 		}
 		var mu sync.Mutex
-		sessions := newSessionTable(1, 1)
+		sessions := newSessionTable(1, 1, defaultSessionRate, defaultSessionBurst)
 		sessions.add(netip.MustParseAddrPort("192.0.2.9:1"), s)
 		reapIdle(&mu, sessions, unixNow()+1<<40)
 		<-s.done

@@ -39,7 +39,11 @@ import (
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
-const batch = 64
+const (
+	batch               = 64
+	defaultSessionRate  = 4 // new-session allocation attempts per second
+	defaultSessionBurst = 32
+)
 
 var (
 	fClient           = flag.Bool("c", false, "client mode: -l is where local WireGuard sends, -r is the server")
@@ -56,6 +60,8 @@ var (
 	fKeyFile          = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
 	fMaxSessions      = flag.Int("max-sessions", 32, "UDP server: maximum concurrent sessions, including those closing")
 	fMaxSessionsPerIP = flag.Int("max-sessions-per-ip", 8, "UDP server: maximum concurrent sessions per source IPv4 address")
+	fSessionRate      = flag.Int("session-rate", defaultSessionRate, "UDP server: new-session allocation attempts per second")
+	fSessionBurst     = flag.Int("session-burst", defaultSessionBurst, "UDP server: burst capacity for new-session allocation attempts")
 	fServerRXBytes    = flag.Int("server-rx-bytes", 32<<20, "UDP server: total open-block packet buffer budget, bytes")
 	fMaxPkt           = flag.Int("maxpkt", defaultMaxPayload, "largest UDP payload forwarded, bytes; larger ones are dropped (both ends: the same)")
 	fShortEps         = flag.Float64("shorteps", 0, "with -f k:min:max: give a short block at least the parity for at most this % of such blocks to fail at the measured loss, capped by max (0: off)")
@@ -68,7 +74,8 @@ var startDebug func() // set by pprof.go in builds with -tags pprof
 
 type counters struct {
 	in, out, enc, flushed, reports, oversize atomic.Uint64
-	sessionLimited                           atomic.Uint64 // valid frames from new peers denied admission
+	sessionLimited                           atomic.Uint64 // valid frames from new peers denied by session ceilings
+	sessionRateLimited                       atomic.Uint64 // valid new-session attempts denied by the allocation rate budget
 	// Send failures, all sockets (issue #16). sendErrs: errors a send call returned, by trace
 	// errno class. partial: sendmmsg calls that sent a prefix and returned the short count; Linux
 	// discards their cause, so they have no class. abandoned: packets given up on. errq: messages
@@ -911,6 +918,35 @@ func unixNow() int64 {
 	return time.Now().Unix()
 }
 
+// sessionAttemptInterval rounds up to a nanosecond, keeping the configured
+// attempts-per-second ceiling even when the rate does not divide a second.
+func sessionAttemptInterval(rate int) time.Duration {
+	return (time.Second-1)/time.Duration(rate) + 1
+}
+
+// admissionBudget is a token bucket in units of time: one allocation attempt
+// spends interval of credit. A monotonic clock replenishes up to capacity.
+// One shared bucket bounds the number of allocation attempts without retaining
+// rate-accounting state for every source, including unsuccessful opens.
+type admissionBudget struct {
+	interval, capacity, credit time.Duration
+	updated                    time.Time
+}
+
+func (b *admissionBudget) take(now time.Time) bool {
+	if b.updated.IsZero() {
+		b.updated = now
+	} else if elapsed := now.Sub(b.updated); elapsed > 0 {
+		b.credit += min(elapsed, b.capacity-b.credit)
+		b.updated = now
+	}
+	if b.credit < b.interval {
+		return false
+	}
+	b.credit -= b.interval
+	return true
+}
+
 // sessionTable reserves capacity from admission until the encoder has finished
 // closing. Every entry in byIP corresponds to a live or closing session.
 // The server mutex guards the table and the shared receive budget.
@@ -919,12 +955,16 @@ type sessionTable struct {
 	closing      map[netip.AddrPort]<-chan struct{}
 	byIP         map[netip.Addr]int
 	limit, perIP int
+	attempts     admissionBudget
 	closed       dcount
 }
 
-func newSessionTable(limit, perIP int) *sessionTable {
+func newSessionTable(limit, perIP, rate, burst int) *sessionTable {
+	interval := sessionAttemptInterval(rate)
+	capacity := interval * time.Duration(burst)
 	return &sessionTable{live: make(map[netip.AddrPort]*session), closing: make(map[netip.AddrPort]<-chan struct{}),
-		byIP: make(map[netip.Addr]int), limit: limit, perIP: perIP}
+		byIP: make(map[netip.Addr]int), limit: limit, perIP: perIP,
+		attempts: admissionBudget{interval: interval, capacity: capacity, credit: capacity}}
 }
 
 func (t *sessionTable) add(ap netip.AddrPort, s *session) {
@@ -950,7 +990,7 @@ func (t *sessionTable) collectClosed() {
 
 // admit checks a new peer's frame and quotas before the caller creates any
 // socket, decoder or worker. Established sessions bypass admission limits.
-func (t *sessionTable) admit(ap netip.AddrPort, buf []byte, n int, open func() (*session, error)) (*session, error) {
+func (t *sessionTable) admit(ap netip.AddrPort, buf []byte, n int, now time.Time, open func() (*session, error)) (*session, error) {
 	if s := t.live[ap]; s != nil {
 		return s, nil
 	}
@@ -963,7 +1003,11 @@ func (t *sessionTable) admit(ap netip.AddrPort, buf []byte, n int, open func() (
 		ctr.sessionLimited.Add(1)
 		return nil, nil
 	}
-	s, err := open()
+	if !t.attempts.take(now) {
+		ctr.sessionRateLimited.Add(1)
+		return nil, nil
+	}
+	s, err := open() // failed opens also spend an attempt
 	if err != nil {
 		return nil, err
 	}
@@ -987,7 +1031,7 @@ func server(k, mmin, mmax int) {
 	// mu guards sessions and their decoders (the reaper and the stats line read them);
 	// the read loop holds it for each batch, uncontended but for those two.
 	var mu sync.Mutex
-	sessions := newSessionTable(*fMaxSessions, *fMaxSessionsPerIP)
+	sessions := newSessionTable(*fMaxSessions, *fMaxSessionsPerIP, *fSessionRate, *fSessionBurst)
 	var touched, reporting []*session
 	flushTouched := func() {
 		for _, s := range touched {
@@ -1049,7 +1093,7 @@ func server(k, mmin, mmax int) {
 			}
 			ctr.in.Add(1)
 			if s == nil {
-				s, err = sessions.admit(ap, r.bufs[i], ln, func() (*session, error) {
+				s, err = sessions.admit(ap, r.bufs[i], ln, time.Now(), func() (*session, error) {
 					c, err := net.DialUDP("udp4", nil, wgAddr) // connected: only WireGuard's replies
 					if err != nil {
 						return nil, err
@@ -1155,7 +1199,7 @@ func stats(dec func() (dcount, int)) {
 		s += fmt.Sprintf(" delivered %d rebuilt %d dups %d stale %d bad %d", c.delivered, c.rebuilt, c.dups, c.stale, c.bad)
 		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load())
 		if n >= 0 {
-			s += fmt.Sprintf(" sessions %d session-limited %d", n, ctr.sessionLimited.Load())
+			s += fmt.Sprintf(" sessions %d session-limited %d session-rate-limited %d", n, ctr.sessionLimited.Load(), ctr.sessionRateLimited.Load())
 		}
 		if *fDrop > 0 {
 			s += fmt.Sprintf(" testdrop %d", testDrops.Load())
@@ -1322,6 +1366,9 @@ func main() {
 	if *fServer && *fTun == "" {
 		if *fMaxSessions <= 0 || *fMaxSessionsPerIP <= 0 {
 			log.Fatal("-max-sessions and -max-sessions-per-ip must be positive")
+		}
+		if *fSessionRate <= 0 || *fSessionBurst <= 0 || time.Duration(*fSessionBurst) > (1<<63-1)/sessionAttemptInterval(*fSessionRate) {
+			log.Fatal("-session-rate and -session-burst must be positive, with a burst duration that fits in time.Duration")
 		}
 		if *fServerRXBytes < bufSize {
 			log.Fatalf("-server-rx-bytes must allow at least one %d-byte packet buffer", bufSize)

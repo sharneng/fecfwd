@@ -135,7 +135,7 @@ func TestStatusCountersAcrossSessionChurn(t *testing.T) {
 	pub := newSock(pubc)
 	peer := client.LocalAddr().(*net.UDPAddr)
 	var mu sync.Mutex
-	sessions := newSessionTable(1, 1)
+	sessions := newSessionTable(1, 1, defaultSessionRate, defaultSessionBurst)
 	open := func() *session {
 		c, err := net.DialUDP("udp4", nil, wg.LocalAddr().(*net.UDPAddr))
 		if err != nil {

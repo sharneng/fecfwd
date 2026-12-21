@@ -29,7 +29,7 @@ func TestSessionExpiry(t *testing.T) {
 	var mu sync.Mutex
 	streaming := newSession(dial(), pub, &pool{}, peer, 2, 1, 1)
 	idle := newSession(dial(), pub, &pool{}, peer, 2, 1, 1)
-	sessions := newSessionTable(2, 1)
+	sessions := newSessionTable(2, 1, defaultSessionRate, defaultSessionBurst)
 	sessions.add(netip.MustParseAddrPort("192.0.2.1:1000"), streaming)
 	sessions.add(netip.MustParseAddrPort("192.0.2.2:1000"), idle)
 	t.Cleanup(func() {
@@ -85,7 +85,7 @@ func TestSessionAdmissionAndReconnect(t *testing.T) {
 	pub := newSock(pubc)
 	p := &pool{receive: &receiveBudget{limit: 20}}
 	peer := client.LocalAddr().(*net.UDPAddr)
-	sessions := newSessionTable(3, 2)
+	sessions := newSessionTable(3, 2, defaultSessionRate, defaultSessionBurst)
 	var mu sync.Mutex
 	var opened []*session
 	open := func() (*session, error) {
@@ -113,7 +113,7 @@ func TestSessionAdmissionAndReconnect(t *testing.T) {
 	})
 	admit := func(address string, frame []byte) *session {
 		t.Helper()
-		s, err := sessions.admit(netip.MustParseAddrPort(address), frame, len(frame), open)
+		s, err := sessions.admit(netip.MustParseAddrPort(address), frame, len(frame), time.Unix(unixNow(), 0), open)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -180,7 +180,7 @@ func TestSessionClosingReservation(t *testing.T) {
 	p := &pool{receive: &receiveBudget{limit: 2}}
 	s := &session{local: newSock(udp(t)), d: newDecoder(p), stop: make(chan struct{}), done: make(chan struct{})}
 	addr := netip.MustParseAddrPort("192.0.2.1:1001")
-	table := newSessionTable(1, 1)
+	table := newSessionTable(1, 1, defaultSessionRate, defaultSessionBurst)
 	table.add(addr, s)
 	feed(t, s.d, data(1, 0, 10))
 	var mu sync.Mutex
@@ -191,14 +191,14 @@ func TestSessionClosingReservation(t *testing.T) {
 	frame := data(2, 0, 10)
 	called := false
 	open := func() (*session, error) { called = true; return &session{}, nil }
-	if s2, err := table.admit(addr, frame, len(frame), open); s2 != nil || err != nil || called {
+	if s2, err := table.admit(addr, frame, len(frame), time.Unix(unixNow(), 0), open); s2 != nil || err != nil || called {
 		t.Fatal("session admitted while the old worker was still closing")
 	}
 	close(s.done)
-	if s2, err := table.admit(addr, frame, len(frame), func() (*session, error) { return nil, errors.New("dial failed") }); s2 != nil || err == nil || len(table.byIP) != 0 {
+	if s2, err := table.admit(addr, frame, len(frame), time.Unix(unixNow(), 0), func() (*session, error) { return nil, errors.New("dial failed") }); s2 != nil || err == nil || len(table.byIP) != 0 {
 		t.Fatal("failed socket creation leaked an admission slot")
 	}
-	if s2, err := table.admit(addr, frame, len(frame), open); s2 == nil || err != nil || !called {
+	if s2, err := table.admit(addr, frame, len(frame), time.Unix(unixNow(), 0), open); s2 == nil || err != nil || !called {
 		t.Fatal("finished worker did not release its reservation")
 	}
 }
@@ -225,5 +225,56 @@ func TestSharedServerReceiveBudget(t *testing.T) {
 	send(b, s, parityOf(2, 2, 2, 1, sh[2]))
 	if b.rebuilt != 1 || s.got["second"] != 1 || p.receive.held != 0 {
 		t.Fatal("idle session's released budget was not available for valid repair")
+	}
+}
+
+func TestSessionAdmissionRateBudget(t *testing.T) {
+	table := newSessionTable(10, 1, 2, 2)
+	start := time.Unix(1000, 0)
+	frame := data(1, 0, 10)
+	calls := 0
+	open := func() (*session, error) { calls++; return &session{}, nil }
+	fail := func() (*session, error) { calls++; return nil, errors.New("dial failed") }
+	admit := func(address string, now time.Time, open func() (*session, error)) *session {
+		t.Helper()
+		s, err := table.admit(netip.MustParseAddrPort(address), frame, len(frame), now, open)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	// A malformed frame does not spend an allocation attempt.
+	if s, err := table.admit(netip.MustParseAddrPort("192.0.2.1:1001"), nil, 0, start, open); s != nil || err != nil || calls != 0 {
+		t.Fatal("malformed frame consumed admission work")
+	}
+	a := admit("192.0.2.1:1001", start, open)
+	if a == nil || admit("192.0.2.1:1002", start, open) != nil || calls != 1 {
+		t.Fatal("concurrent source ceiling did not precede the rate check")
+	}
+	if s, err := table.admit(netip.MustParseAddrPort("192.0.2.2:1001"), frame, len(frame), start, fail); s != nil || err == nil || calls != 2 {
+		t.Fatal("failed socket open was not attempted")
+	}
+	if admit("192.0.2.3:1001", start, open) != nil || calls != 2 {
+		t.Fatal("failed open did not spend the remaining burst credit")
+	}
+	if admit("192.0.2.1:1001", start, open) != a || calls != 2 {
+		t.Fatal("rate exhaustion disturbed an established session")
+	}
+	if admit("192.0.2.3:1001", start.Add(499*time.Millisecond), open) != nil {
+		t.Fatal("credit refilled early")
+	}
+	if admit("192.0.2.3:1001", start.Add(500*time.Millisecond), open) == nil || calls != 3 {
+		t.Fatal("credit failed to replenish")
+	}
+	if admit("192.0.2.4:1001", start, open) != nil || calls != 3 {
+		t.Fatal("backward clock movement created credit")
+	}
+	later := start.Add(time.Minute)
+	if admit("192.0.2.4:1001", later, open) == nil || admit("192.0.2.5:1001", later, open) == nil ||
+		admit("192.0.2.6:1001", later, open) != nil || calls != 5 {
+		t.Fatal("idle refill exceeded or lost the configured burst")
+	}
+	if len(table.byIP) != 4 || len(table.live) != 4 || len(table.closing) != 0 {
+		t.Fatal("failed or limited attempts retained source state")
 	}
 }
