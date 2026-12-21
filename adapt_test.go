@@ -135,8 +135,17 @@ func TestLossLateAndRestart(t *testing.T) {
 	}
 	d := newDecoder(&pool{})
 	feed(d, gen(7, 1000))
+	checkRetained := func() {
+		t.Helper()
+		if d.held() != holdBlocks || d.bufferCount != holdBlocks {
+			t.Fatalf("stream retained %d buffers (counted %d), want %d", d.held(), d.bufferCount, holdBlocks)
+		}
+	}
+	checkRetained()
 	feed(d, gen(7+1<<30, 1000)) // restart, far ahead
-	feed(d, gen(5, 1000))       // restart, far behind
+	checkRetained()
+	feed(d, gen(5, 1000)) // restart, far behind
+	checkRetained()
 	if d.lost != 0 || d.expected != 3*(1000-holdBlocks) {
 		t.Fatalf("restarts: expected %d lost %d", d.expected, d.lost)
 	}

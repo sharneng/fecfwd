@@ -70,7 +70,7 @@ func inlineOut(t *testing.T, wire [][]byte, from *net.UDPAddr) [][]byte {
 		buf := make([]byte, bufSize)
 		copy(buf, p)
 		msgs := []ipv4.Message{{N: len(p), Addr: from}}
-		x.batch(msgs, [][]byte{buf}, time.Now(), 0, out, func(int, bool) {})
+		x.batch(msgs, [][]byte{buf}, time.Now(), 0, out, func(int, bool) bool { return true })
 		x.rw.n = 0
 	}
 	return got
@@ -174,8 +174,8 @@ func (g *pipeRig) ledger(t *testing.T, bufs [][]byte) {
 		}
 		seen[k] = true
 	}
-	if made, _ := g.p.sp.counts(); len(seen) != made {
-		t.Fatalf("reclaimed %d buffers, %d made", len(seen), made)
+	if made, _ := g.p.sp.counts(); len(seen) != made-g.p.sp.discarded {
+		t.Fatalf("reclaimed %d buffers, %d made, %d discarded", len(seen), made, g.p.sp.discarded)
 	}
 }
 
@@ -274,6 +274,87 @@ func TestPipeStopReclaims(t *testing.T) {
 		time.Sleep(time.Duration(rng.Intn(3000)) * time.Microsecond)
 		g.ledger(t, g.p.close(g.src))
 		<-done
+	}
+}
+
+// A slow writer must apply retirement-budget backpressure before the message queue fills.
+// Use a small budget so normal traffic exercises the ownership limit without large allocations.
+func TestPipeRetirementBudget(t *testing.T) {
+	for _, stages := range []int{2, 3} {
+		for _, resume := range []bool{true, false} {
+			t.Run(fmt.Sprintf("stages%d/resume=%v", stages, resume), func(t *testing.T) {
+				g := newPipeRig(t, stages, true)
+				p := g.p
+				p.retireLimit = 8
+				p.x.d.bufferLimit = 4
+				p.sp.maxFree = 16
+				if err := g.src.SetReadBuffer(2 << 20); err != nil {
+					t.Fatal(err)
+				}
+				var wire [][]byte
+				for seq := uint32(1); seq <= 40; seq++ {
+					payloads := [][]byte{[]byte(fmt.Sprintf("a%02d", seq)), []byte(fmt.Sprintf("b%02d", seq))}
+					shards := shardsFor(2, 1, 8, payloads, 0)
+					// Each short block has an ordinary recoverable loss. This completes
+					// repairs even on platforms that receive one datagram per call.
+					wire = append(wire, dataOf(seq, 0, payloads[0]), parityOf(seq, 2, 2, 1, shards[2]))
+				}
+				want := inlineOut(t, wire, g.tx.LocalAddr().(*net.UDPAddr))
+				p.start()
+				var once sync.Once
+				stop := func() { once.Do(func() { g.ledger(t, p.close(g.src)) }) }
+				t.Cleanup(stop)
+				g.send(t, wire)
+				waitFor(t, "retirement budget reached", func() bool { return p.retired.Load() >= p.retireLimit })
+
+				// Count all live packet buffers, including reader slots, caches, repair,
+				// and the writer's inaccessible retirement lists. A single packet can
+				// transfer the open-block budget and need extra repair space.
+				slots := batch
+				if stages == 3 {
+					slots *= pipeSlots
+				}
+				bound := slots + 2*spoolChunk + p.sp.maxFree + 2*p.x.d.bufferLimit + int(p.retireLimit)
+				for end := time.Now().Add(25 * time.Millisecond); time.Now().Before(end); {
+					p.sp.mu.Lock()
+					live := p.sp.made - p.sp.discarded
+					p.sp.mu.Unlock()
+					if live > bound {
+						t.Fatalf("retained %d bytes, bound %d", live*bufSize, bound*bufSize)
+					}
+					if p.retired.Load() > p.retireLimit+int64(2*p.x.d.bufferLimit) || len(p.freeMsg) == 0 {
+						t.Fatal("retirement backlog exceeded the budget or filled the message queue")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				waitFor(t, "stats lock available during backpressure", func() bool {
+					if !p.x.mu.TryLock() {
+						return false
+					}
+					defer p.x.mu.Unlock()
+					return p.x.d.bufferCount <= p.x.d.bufferLimit
+				})
+				if g.rec.count() != 0 {
+					t.Fatal("a gated writer unexpectedly finished a send")
+				}
+				if resume {
+					close(g.rec.gate)
+					waitFor(t, "all packets", func() bool { return g.rec.count() >= len(want) })
+					waitFor(t, "retirements drained", func() bool { return p.retired.Load() == 0 })
+				}
+				stop()
+				if resume {
+					if len(g.rec.got) != len(want) {
+						t.Fatalf("sent %d packets, want %d", len(g.rec.got), len(want))
+					}
+					for i, got := range g.rec.got {
+						if !bytes.Equal(got, want[i]) {
+							t.Fatalf("packet %d corrupted or out of order", i)
+						}
+					}
+				}
+			})
+		}
 	}
 }
 

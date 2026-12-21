@@ -164,7 +164,9 @@ func (r *reader) read(p *pool) (int, error) {
 }
 
 // take marks message i's buffer as kept by the caller.
-func (r *reader) take(i int) { r.bufs[i] = nil }
+func (r *reader) take(i int) {
+	r.bufs[i], r.msgs[i].Buffers[0] = nil, nil
+}
 
 // batchWriter sends a batch: on Linux sendmmsg, elsewhere one message per call.
 type batchWriter interface {
@@ -405,6 +407,14 @@ func (w *writer) flush() {
 	}
 	if !w.handoff {
 		ctr.out.Add(uint64(w.n))
+	}
+	w.drop() // settled messages must not retain packet buffers after the pool releases them
+}
+
+// drop clears packet references after a send or when a stopped writer abandons its queue.
+func (w *writer) drop() {
+	for i := range w.n {
+		w.msgs[i].Buffers[0], w.msgs[i].Addr = nil, nil
 	}
 	w.n = 0
 }
@@ -709,10 +719,18 @@ func client(k, mmin, mmax int) {
 		pm.latency(w)
 		out = func(b []byte) { w.addAt(b, to, at) }
 	}
-	took := func(i int, kept bool) {
+	took := func(i int, kept bool) bool {
 		if kept {
 			r.take(i)
 		}
+		if len(p.pending)*bufSize >= receiveRetireBytes {
+			// Limit pending buffers even within a batch. The writer may block.
+			x.mu.Unlock()
+			w.flush()
+			p.release()
+			x.mu.Lock()
+		}
+		return true
 	}
 	prof := profStage("inline")
 	for {
@@ -763,8 +781,9 @@ type rxPath struct {
 
 // batch decodes received messages (bufs[i] holds msgs[i]) read at now (tnow: trace clock).
 // Decoded packets go to out. took(i, kept) follows each packet the decoder was given: kept,
-// the decoder keeps bufs[i] (the caller must not reuse it).
-func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow int64, out func([]byte), took func(i int, kept bool)) {
+// the decoder keeps bufs[i] (the caller must not reuse it). A false return from took stops
+// the batch once ownership of that input is settled.
+func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow int64, out func([]byte), took func(i int, kept bool) bool) {
 	d, rxs := x.d, x.rxs
 	got := false
 	x.mu.Lock()
@@ -814,10 +833,13 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 		if rxs != nil {
 			rec = rxRecord(bufs[i], ln, msg.N)
 		}
-		took(i, d.packet(bufs[i], ln, out))
+		kept := d.packet(bufs[i], ln, out)
 		if rxs != nil {
 			rec.Code = rxCode(bad, dups, stale, d)
 			rxs.rec(&rec, tnow)
+		}
+		if !took(i, kept) {
+			break
 		}
 	}
 	if got && now.Sub(x.lastRep) >= reportEvery {
@@ -904,6 +926,13 @@ func server(k, mmin, mmax int) {
 	sessions := map[netip.AddrPort]*session{}
 	var closed dcount // counters of reaped sessions
 	var touched, reporting []*session
+	flushTouched := func() {
+		for _, s := range touched {
+			s.w.flush()
+		}
+		touched = touched[:0]
+		p.release()
+	}
 	go reap(&mu, sessions, &closed)
 	go stats(func() (dcount, int) {
 		mu.Lock()
@@ -985,6 +1014,11 @@ func server(k, mmin, mmax int) {
 			if s.w.n > 0 && (len(touched) == 0 || touched[len(touched)-1] != s) {
 				touched = append(touched, s)
 			}
+			if len(p.pending)*bufSize >= receiveRetireBytes {
+				mu.Unlock()
+				flushTouched()
+				mu.Lock()
+			}
 		}
 		for _, s := range reporting {
 			if tnow.Sub(s.lastRep) >= reportEvery {
@@ -997,11 +1031,7 @@ func server(k, mmin, mmax int) {
 		}
 		reporting = reporting[:0]
 		mu.Unlock()
-		for _, s := range touched {
-			s.w.flush()
-		}
-		touched = touched[:0]
-		p.release()
+		flushTouched()
 	}
 }
 

@@ -507,9 +507,9 @@ func Join(p Pair, grace int64) *Result {
 					top, started = r.Seq, true
 				} else if d := int32(r.Seq - top); d > 0 {
 					top = r.Seq // newer, or a sender restart far ahead: the decoder follows both
-				} else if -d >= ringSize {
+				} else if d <= -ringSize {
 					top = r.Seq // a sender restart far behind: the decoder follows it
-				} else if -d >= holdBlocks {
+				} else if d <= -holdBlocks {
 					late = true
 				}
 				rx = append(rx, rxPkt{key: key(r.Seq, r.Idx), t: wall(f, r.Time), late: late, stale: stale, ok: true})

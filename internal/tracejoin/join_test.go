@@ -186,12 +186,14 @@ func TestJoinLateDataDoesNotRepair(t *testing.T) {
 // A sender restart far behind the receiver's newest block: the decoder follows it, so the new
 // session's packets are in time, not late.
 func TestJoinRestartBehind(t *testing.T) {
-	blocks := append(singles(10_000, 50), singles(100, 200)...)
-	r := joinOf(t, blocks, nil)
-	if r.Count[Late] != 0 || r.Count[Delivered] != 250 {
-		t.Errorf("after a restart: delivered %d, late %d", r.Count[Delivered], r.Count[Late])
+	for _, next := range []uint32{100, 10_049 + 1<<31} {
+		blocks := append(singles(10_000, 50), singles(next, 200)...)
+		r := joinOf(t, blocks, nil)
+		if r.Count[Late] != 0 || r.Count[Delivered] != 250 {
+			t.Errorf("after restart to %d: delivered %d, late %d", next, r.Count[Delivered], r.Count[Late])
+		}
+		consistent(t, r)
 	}
-	consistent(t, r)
 }
 
 // The only recorded receipt of a data packet is a duplicate (the original fell outside the RX

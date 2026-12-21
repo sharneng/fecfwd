@@ -14,16 +14,19 @@ package main
 // Buffers. A decoded packet points into a buffer the decoder owns (one it kept in its ring,
 // or a received one it emitted and let go, the late-data case). So the decoder never hands a
 // buffer straight back to the reader: every buffer it lets go of that a sent packet may point
-// at is retired, in the last message of its batch, after every packet that may point at it.
+// at is retired at a packet boundary, after every packet that may point at it.
 // The writer sends a message's packets, and only then gives its retirements to the shared
 // pool, where the reader and decoder refill from. Channels are FIFO, so no buffer is reused
 // while a queued packet still points at it. A received buffer the decoder neither kept nor
 // emitted from stays in its slot for the next read.
 //
-// Bounds. pipeSlots slots and pipeMsgs messages circulate, each through a free and a full
-// channel with room for all of them, so sends never block: a stage only waits to receive
-// (a slot, a message, or the socket). Buffers in flight are bounded by the slots' buffers plus
-// the decoder's ring, as without -pipeline; messages only point into them.
+// Bounds. Besides the decoder's open-block budget, the pipeline applies a retirement budget
+// at packet boundaries. It publishes pending retirements and waits for the writer when that
+// budget is reached. One packet in progress may release or repair a block, so the bound on
+// open + retiring buffers is below bufferLimit + retireLimit + maxShards buffers (each
+// bufSize bytes). The rest are bounded by pipeSlots*batch receive buffers, two spoolChunk
+// local caches, and the shared free cache. The writer never waits for the decoder to release
+// a buffer.
 //
 // Stop (tests): close stop and the sockets, join the stages, then reclaim. A stage that sees
 // stop keeps what it holds and returns, without waiting on another; reclaim, run when no stage
@@ -78,9 +81,11 @@ const (
 
 // spool is the buffer pool the pipeline's stages share.
 type spool struct {
-	mu   sync.Mutex
-	free [][]byte
-	made int // buffers ever allocated
+	mu        sync.Mutex
+	free      [][]byte
+	made      int // buffers ever allocated
+	maxFree   int // receive cache limit; zero means unrestricted
+	discarded int // buffers no longer retained by the shared pool
 }
 
 // take appends up to n free buffers to dst, allocating one if none is free.
@@ -105,7 +110,14 @@ func (s *spool) give(bs [][]byte) {
 		return
 	}
 	s.mu.Lock()
-	s.free = append(s.free, bs...)
+	if s.maxFree != 0 {
+		n := min(len(bs), s.maxFree-len(s.free))
+		s.discarded += len(bs) - n
+		s.free = append(s.free, bs[:n]...)
+		clear(bs) // no reference to discarded buffers survives the ownership transfer
+	} else {
+		s.free = append(s.free, bs...)
+	}
 	s.mu.Unlock()
 }
 
@@ -162,6 +174,10 @@ type rxPipe struct {
 	wcur  []*rxMsg // the writer's, while sending
 
 	dprof *stageProf // the decoding stage's (-pipe-prof; nil: off)
+
+	retireLimit int64         // outstanding retirement buffers allowed before backpressure
+	retired     atomic.Int64  // published retirement buffers, until the writer settles them
+	retireWake  chan struct{} // writer signals when retirements fall below the limit
 }
 
 var curPipe atomic.Pointer[rxPipe]
@@ -170,7 +186,7 @@ func newRxPipe(stages int, src sock, w *writer, x *rxPath, sp *spool, peer func(
 	p := &rxPipe{stages: stages, src: src, w: w, x: x, sp: sp, rp: pool{src: sp}, peer: peer,
 		freeSlot: make(chan *rxSlot, pipeSlots), fullSlot: make(chan *rxSlot, pipeSlots),
 		freeMsg: make(chan *rxMsg, pipeMsgs), fullMsg: make(chan *rxMsg, pipeMsgs),
-		stop: make(chan struct{})}
+		stop: make(chan struct{}), retireLimit: int64(receiveRetireBytes / bufSize), retireWake: make(chan struct{}, 1)}
 	for range pipeSlots {
 		s := &rxSlot{msgs: make([]ipv4.Message, batch), bufs: make([][]byte, batch)}
 		for i := range s.msgs {
@@ -369,46 +385,71 @@ func (p *rxPipe) decode(s *rxSlot) bool {
 		}
 		emitted = true
 	}
-	var retire [][]byte
-	took := func(i int, kept bool) {
-		switch {
-		case kept:
-			s.bufs[i] = nil // the decoder's now
-		case emitted && !p.dead:
-			// late data, sent from this buffer: reuse it only once sent
-			retire = append(retire, s.bufs[i])
-			s.bufs[i] = nil
+	d := p.x.d
+	took := func(i int, kept bool) bool {
+		if kept || emitted {
+			if !kept {
+				// Late data was sent from the input buffer without retaining it for FEC.
+				d.p.put(s.bufs[i])
+			}
+			s.bufs[i], s.msgs[i].Buffers[0] = nil, nil
 		}
 		emitted = false
+		if p.dead {
+			return false // reclaim finds both the held and the pending buffers
+		}
+		if p.retired.Load()+int64(len(d.p.pending)) >= p.retireLimit {
+			// All output referencing these retirements has been queued. Let the
+			// writer settle it before decoding more, without blocking the stats line.
+			p.x.mu.Unlock()
+			ok := p.publishRetirements()
+			p.x.mu.Lock()
+			return ok
+		}
+		return true
 	}
 	p.x.batch(s.msgs[:s.n], s.bufs, s.now, s.tnow, out, took)
-	if p.dead {
-		// Late-data buffers this batch already took out of the slot: hand them to the decoder's
-		// pool, where reclaim finds them (no stage runs by then).
-		for _, b := range retire {
-			p.x.d.p.put(b)
-		}
+	if p.dead || !p.publishRetirements() {
 		return false
 	}
-	// What the decoder let go of (evicted, completed and rebuilt blocks) goes last, after every
-	// packet that may point at it.
+	p.x.rw.flush()
+	return true
+}
+
+// publishRetirements runs only at a packet boundary, with the decoder lock released.
+// Retirement follows the last message that could point into any of these buffers.
+func (p *rxPipe) publishRetirements() bool {
 	d := p.x.d
 	m := p.cur
 	if pm != nil {
-		pm.dpend.observe(int64(len(d.p.pending) + len(retire)))
+		pm.dpend.observe(int64(len(d.p.pending)))
 	}
 	for _, x := range d.p.pending {
 		m.retire = append(m.retire, x.b)
 	}
+	if len(d.p.pending) > 0 {
+		p.retired.Add(int64(len(d.p.pending)))
+	}
 	clear(d.p.pending)
 	d.p.pending = d.p.pending[:0]
-	m.retire = append(m.retire, retire...)
 	if len(m.b) > 0 || len(m.retire) > 0 {
 		if !p.publish() {
 			return false
 		}
 	}
-	p.x.rw.flush()
+	if p.retired.Load() < p.retireLimit {
+		return true
+	}
+	t := p.dprof.mark()
+	defer p.dprof.add(phOut, t)
+	for p.retired.Load() >= p.retireLimit {
+		select {
+		case <-p.retireWake:
+		case <-p.stop:
+			p.dead = true
+			return false
+		}
+	}
 	return true
 }
 
@@ -464,11 +505,21 @@ func (p *rxPipe) writeLoop() {
 			pm.retired.add(-retired)
 		}
 		for _, m := range ms {
-			p.sp.give(m.retire)
 			clear(m.b)
 			clear(m.to)
+			n := int64(len(m.retire))
+			p.sp.give(m.retire)
 			clear(m.retire)
 			m.b, m.to, m.retire, m.at, m.bytes = m.b[:0], m.to[:0], m.retire[:0], m.at[:0], 0
+			if n > 0 {
+				left := p.retired.Add(-n)
+				if left < p.retireLimit && left+n >= p.retireLimit {
+					select {
+					case p.retireWake <- struct{}{}:
+					default: // a prior notification is still pending
+					}
+				}
+			}
 			p.freeMsg <- m // room for every message: never blocks
 		}
 		p.wcur = nil
@@ -500,8 +551,8 @@ func (p *rxPipe) reclaim() [][]byte {
 		for i, b := range s.bufs {
 			if b != nil {
 				all = append(all, b)
-				s.bufs[i] = nil
 			}
+			s.bufs[i], s.msgs[i].Buffers[0] = nil, nil
 		}
 	}
 	msg := func(m *rxMsg) {
@@ -509,6 +560,8 @@ func (p *rxPipe) reclaim() [][]byte {
 			return
 		}
 		all = append(all, m.retire...)
+		clear(m.b)
+		clear(m.retire)
 		m.b, m.to, m.retire, m.at = m.b[:0], m.to[:0], m.retire[:0], m.at[:0]
 	}
 	slot(p.rslot)
@@ -536,15 +589,26 @@ func (p *rxPipe) reclaim() [][]byte {
 	for _, x := range d.p.pending {
 		all = append(all, x.b)
 	}
+	clear(d.p.pending)
 	d.p.pending = d.p.pending[:0]
 	all = append(all, d.p.free...)
+	clear(d.p.free)
 	d.p.free = d.p.free[:0]
 	all = append(all, p.rp.free...)
+	clear(p.rp.free)
 	p.rp.free = p.rp.free[:0]
 	p.sp.mu.Lock()
 	all = append(all, p.sp.free...)
-	p.sp.free = append(p.sp.free[:0], all...)
+	// No stage will use the pool again. Its cache must remain bounded even
+	// after a stop; the returned ledger includes every still-owned buffer.
+	clear(p.sp.free)
+	n := len(all)
+	if p.sp.maxFree != 0 {
+		n = min(n, p.sp.maxFree)
+	}
+	p.sp.free = append(p.sp.free[:0], all[:n]...)
 	p.sp.mu.Unlock()
+	p.retired.Store(0)
 	return slices.Clip(all)
 }
 
