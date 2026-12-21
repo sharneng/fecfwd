@@ -78,9 +78,11 @@ const (
 
 // spool is the buffer pool the pipeline's stages share.
 type spool struct {
-	mu   sync.Mutex
-	free [][]byte
-	made int // buffers ever allocated
+	mu        sync.Mutex
+	free      [][]byte
+	made      int // buffers ever allocated
+	maxFree   int // receive cache limit; zero means unrestricted
+	discarded int // buffers no longer retained by the shared pool
 }
 
 // take appends up to n free buffers to dst, allocating one if none is free.
@@ -105,6 +107,11 @@ func (s *spool) give(bs [][]byte) {
 		return
 	}
 	s.mu.Lock()
+	if s.maxFree != 0 {
+		n := min(len(bs), s.maxFree-len(s.free))
+		s.discarded += len(bs) - n
+		bs = bs[:n]
+	}
 	s.free = append(s.free, bs...)
 	s.mu.Unlock()
 }
@@ -509,6 +516,8 @@ func (p *rxPipe) reclaim() [][]byte {
 			return
 		}
 		all = append(all, m.retire...)
+		clear(m.b)
+		clear(m.retire)
 		m.b, m.to, m.retire, m.at = m.b[:0], m.to[:0], m.retire[:0], m.at[:0]
 	}
 	slot(p.rslot)
@@ -536,14 +545,24 @@ func (p *rxPipe) reclaim() [][]byte {
 	for _, x := range d.p.pending {
 		all = append(all, x.b)
 	}
+	clear(d.p.pending)
 	d.p.pending = d.p.pending[:0]
 	all = append(all, d.p.free...)
+	clear(d.p.free)
 	d.p.free = d.p.free[:0]
 	all = append(all, p.rp.free...)
+	clear(p.rp.free)
 	p.rp.free = p.rp.free[:0]
 	p.sp.mu.Lock()
 	all = append(all, p.sp.free...)
-	p.sp.free = append(p.sp.free[:0], all...)
+	// No stage will use the pool again. Its cache must remain bounded even
+	// after a stop; the returned ledger includes every still-owned buffer.
+	clear(p.sp.free)
+	n := len(all)
+	if p.sp.maxFree != 0 {
+		n = min(n, p.sp.maxFree)
+	}
+	p.sp.free = append(p.sp.free[:0], all[:n]...)
 	p.sp.mu.Unlock()
 	return slices.Clip(all)
 }

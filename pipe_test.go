@@ -174,8 +174,8 @@ func (g *pipeRig) ledger(t *testing.T, bufs [][]byte) {
 		}
 		seen[k] = true
 	}
-	if made, _ := g.p.sp.counts(); len(seen) != made {
-		t.Fatalf("reclaimed %d buffers, %d made", len(seen), made)
+	if made, _ := g.p.sp.counts(); len(seen) != made-g.p.sp.discarded {
+		t.Fatalf("reclaimed %d buffers, %d made, %d discarded", len(seen), made, g.p.sp.discarded)
 	}
 }
 

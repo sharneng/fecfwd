@@ -44,8 +44,12 @@ const (
 	// 100 Mbit/s of 1300-byte packets (512 until v0.1.1 gave only 256). ~80 bytes a block.
 	ringSize   = 4096
 	holdBlocks = 64 // an incomplete block keeps its buffers until this many newer blocks exist
-	tData      = 0xD1
-	tParity    = 0xF2
+	// Bound the decoder's packet buffers independently of the sequence window,
+	// including at large -maxpkt values. Free receive buffers have their own cap.
+	receiveBufferBytes = 32 << 20
+	receiveCacheBytes  = 8 << 20
+	tData              = 0xD1
+	tParity            = 0xF2
 )
 
 // Packet sizes, set from -maxpkt by setMaxPayload:
@@ -71,6 +75,7 @@ func setMaxPayload(n int) {
 // at them has been sent. One pool per goroutine: no locking.
 type pool struct {
 	free    [][]byte
+	maxFree int // receive cache limit in buffers; zero means unrestricted
 	pending []pend
 	mark    uint64
 	src     *spool // -pipeline: refill from this shared pool, in chunks (nil: allocate)
@@ -86,7 +91,9 @@ func (p *pool) freed(b []byte) {
 		p.ret = append(p.ret, b)
 		return
 	}
-	p.free = append(p.free, b)
+	if p.maxFree == 0 || len(p.free) < p.maxFree {
+		p.free = append(p.free, b)
+	}
 }
 
 type pend struct {
@@ -97,6 +104,7 @@ type pend struct {
 func (p *pool) get() []byte {
 	if n := len(p.free); n > 0 {
 		b := p.free[n-1]
+		p.free[n-1] = nil
 		p.free = p.free[:n-1]
 		return b
 	}
@@ -357,17 +365,19 @@ func (b *block) delivered(i int) bool { return b.deliv[i>>6]&(1<<(i&63)) != 0 }
 func (b *block) deliver(i int)        { b.deliv[i>>6] |= 1 << (i & 63) }
 
 type decoder struct {
-	ring    [ringSize]block
-	top     uint32
-	started bool
-	age     int // blocks since the start (or a sender restart), up to holdBlocks: blocks before it aren't accounted (negative: none)
-	lastN   int // shards and data packets of the last block accounted: the size assumed for a gap
-	lastK   int
-	cs      codecs
-	p       *pool
-	slots   []*[256][]byte // free slot arrays for open blocks
-	sh      [][]byte
-	miss    []int
+	ring        [ringSize]block
+	top         uint32
+	started     bool
+	age         int // blocks since the start (or a sender restart), up to holdBlocks: blocks before it aren't accounted
+	lastN       int // shards and data packets of the last block accounted: the size assumed for a gap
+	lastK       int
+	cs          codecs
+	p           *pool
+	slots       []*[256][]byte // free slot arrays for open blocks
+	bufferLimit int            // max packet buffers owned by open blocks, including repair
+	bufferCount int
+	sh          [][]byte
+	miss        []int
 	// counters
 	delivered, rebuilt, dups, stale, bad uint64
 	// wire loss, accounted per block once it is holdBlocks behind (see account)
@@ -398,7 +408,12 @@ func (a *dcount) add(b dcount) {
 }
 
 func newDecoder(p *pool) *decoder {
-	return &decoder{cs: codecs{}, p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1}
+	p.maxFree = receiveCacheBytes / bufSize
+	if p.src != nil {
+		p.src.maxFree = p.maxFree // set before the receive pipeline starts
+	}
+	return &decoder{cs: codecs{}, p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1,
+		bufferLimit: min(holdBlocks*maxShards, receiveBufferBytes/bufSize)}
 }
 
 // restart discards a previous sender's block state while retaining cumulative
@@ -452,10 +467,13 @@ func (d *decoder) drop(b *block) {
 	for i, x := range b.bufs {
 		if x != nil {
 			d.p.put(x)
+			d.bufferCount--
 			b.bufs[i] = nil
 		}
 	}
-	d.slots = append(d.slots, b.bufs)
+	if len(d.slots) < holdBlocks {
+		d.slots = append(d.slots, b.bufs)
+	}
 	b.bufs = nil
 }
 
@@ -540,29 +558,29 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 	}
 	typ, seq, idx := buf[0], binary.BigEndian.Uint32(buf[1:5]), int(buf[5])
 	if d.started {
-		if diff := int32(seq - d.top); diff > 0 {
-			if diff >= ringSize/2 {
-				// A sender restart (new random sequence), not a loss: evict, account nothing.
-				d.age = -ringSize
-				d.advance(seq)
-				d.age = 0
-			} else {
-				d.advance(seq)
-			}
-		} else if -diff >= ringSize/2 {
-			// Too old, or the sender restarted with a new sequence: follow it if far off.
-			if -diff < ringSize {
-				d.stale++
-				return false
-			}
-			d.top, d.age = seq, 0
+		diff := int32(seq - d.top)
+		switch {
+		case diff >= ringSize/2 || diff <= -ringSize:
+			// A sender restart: release all previous block state without charging loss.
+			d.restart()
+		case diff > 0:
+			d.advance(seq)
+		case diff <= -ringSize/2:
+			d.stale++
+			return false
 		}
-	} else {
+	}
+	if !d.started {
 		d.top, d.started = seq, true
 	}
 	b := &d.ring[seq%ringSize]
 	if !b.used || b.seq != seq {
 		d.recycle(b, seq)
+	}
+	// A reordered block may first arrive after its retention window. It still
+	// contributes data and duplicate/loss accounting, but cannot reopen for FEC.
+	if int32(d.top-seq) >= holdBlocks {
+		b.evicted = true
 	}
 	if b.has(idx) {
 		d.dups++
@@ -599,15 +617,24 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 		}
 		b.k, b.m, b.size = int(buf[6]), int(buf[7]), n-hdrLen
 	}
+	if d.bufferCount == d.bufferLimit {
+		// Stop retaining this block for repair. Received data has already been
+		// delivered, and its masks remain for duplicate and loss accounting.
+		d.drop(b)
+		b.evicted = true
+		return false
+	}
 	if b.bufs == nil {
 		if n := len(d.slots); n > 0 {
 			b.bufs = d.slots[n-1]
+			d.slots[n-1] = nil
 			d.slots = d.slots[:n-1]
 		} else {
 			b.bufs = new([256][]byte)
 		}
 	}
 	b.bufs[idx] = buf
+	d.bufferCount++
 	b.got++
 	if b.k > 0 && b.got >= b.k {
 		if !d.rebuild(b, out) {
@@ -633,13 +660,18 @@ func (d *decoder) rebuild(b *block, out func([]byte)) bool {
 		b.done = true
 		return true
 	}
+	if len(miss) > d.bufferLimit-d.bufferCount {
+		return false // not enough room to allocate every missing data shard
+	}
 	sh := d.sh[:k+m]
+	defer clear(sh) // scratch references must not keep released packet buffers alive
 	for i := 0; i < k+m; i++ {
 		x := b.bufs[i]
 		switch {
 		case x == nil && i < k:
 			nb := d.p.get()
 			b.bufs[i] = nb
+			d.bufferCount++
 			sh[i] = nb[6:6] // empty with capacity: the library fills it in place
 		case x == nil:
 			sh[i] = nil
