@@ -69,12 +69,19 @@ func setMaxPayload(n int) {
 	bufSize = maxInner + obfsOvh + 1
 }
 
+// receiveBudget is shared by the UDP server's decoders under the server lock.
+// It bounds open-block packet storage across all live sessions.
+type receiveBudget struct {
+	limit, held int
+}
+
 // pool hands out packet buffers. Buffers given back with put() become reusable only
 // after release(), i.e. after the pending writes that may still point at them are done.
 // With a send queue (-pace), put stamps each buffer with mark, the number of packets queued
 // so far, and releaseTo(n) frees only buffers stamped n or less: every packet that could point
 // at them has been sent. One pool per goroutine: no locking.
 type pool struct {
+	receive *receiveBudget
 	free    [][]byte
 	maxFree int // receive cache limit in buffers; zero means unrestricted
 	pending []pend
@@ -468,7 +475,7 @@ func (d *decoder) drop(b *block) {
 	for i, x := range b.bufs {
 		if x != nil {
 			d.p.put(x)
-			d.bufferCount--
+			d.countBuffers(-1)
 			b.bufs[i] = nil
 		}
 	}
@@ -476,6 +483,31 @@ func (d *decoder) drop(b *block) {
 		d.slots = append(d.slots, b.bufs)
 	}
 	b.bufs = nil
+}
+
+// countBuffers updates both the decoder's and the optional server-wide budget.
+func (d *decoder) countBuffers(n int) {
+	d.bufferCount += n
+	if q := d.p.receive; q != nil {
+		q.held += n
+	}
+}
+
+func (d *decoder) canRetain(n int) bool {
+	if n > d.bufferLimit-d.bufferCount {
+		return false
+	}
+	q := d.p.receive
+	return q == nil || n <= q.limit-q.held
+}
+
+// discard releases an idle session's decoder. The server's reader may already
+// be flushing packets pointing into these buffers, so let those references
+// expire instead of returning the buffers to the shared pool for reuse.
+func (d *decoder) discard() {
+	d.countBuffers(-d.bufferCount)
+	clear(d.ring[:])
+	d.slots, d.sh, d.cs = nil, nil, nil
 }
 
 // dropAll lets go of every buffer the decoder holds (-pipeline's reclaim, after stop).
@@ -524,30 +556,38 @@ func (d *decoder) advance(seq uint32) {
 	d.top = seq
 }
 
-// valid checks a packet's own fields, and its block's k and m if the decoder holds that block,
-// before anything changes: a rejected packet touches nothing but the bad counter.
-func (d *decoder) valid(buf []byte, n int) bool {
-	if n < hdrLen || n > maxInner {
+// validFrame checks the wire header and length without allocating or using session state.
+func validFrame(buf []byte, n int) bool {
+	if n < hdrLen || n > maxInner || n > len(buf) {
 		return false
 	}
-	seq, idx := binary.BigEndian.Uint32(buf[1:5]), int(buf[5])
-	bk, bm, bsize := 0, 0, 0
-	if b := &d.ring[seq%ringSize]; b.used && b.seq == seq {
-		bk, bm, bsize = b.k, b.m, b.size
-	}
+	idx := int(buf[5])
 	switch buf[0] {
 	case tData:
 		l := int(binary.BigEndian.Uint16(buf[6:8]))
-		return l == n-hdrLen && l <= maxPayload && idx < maxShards && (bk == 0 || idx < bk)
+		return l > 0 && l == n-hdrLen && l <= maxPayload && idx < maxShards
 	case tParity:
 		k, m := int(buf[6]), int(buf[7])
-		// A shard is the 2-byte length and a payload of at least 1 byte (empty ones aren't sent);
-		// all parity of a block has the same size.
-		size := n - hdrLen
-		return k > 0 && m > 0 && k+m <= maxShards && idx >= k && idx < k+m && size >= 3 &&
-			(bk == 0 || (bk == k && bm == m && bsize == size))
+		// A shard is the 2-byte length and a payload of at least 1 byte (empty ones aren't sent).
+		return k > 0 && m > 0 && k+m <= maxShards && idx >= k && idx < k+m && n-hdrLen >= 3
 	}
 	return false
+}
+
+// valid also checks a known block's k, m and shard size before anything changes.
+func (d *decoder) valid(buf []byte, n int) bool {
+	if !validFrame(buf, n) {
+		return false
+	}
+	seq := binary.BigEndian.Uint32(buf[1:5])
+	b := &d.ring[seq%ringSize]
+	if !b.used || b.seq != seq || b.k == 0 {
+		return true
+	}
+	if buf[0] == tData {
+		return int(buf[5]) < b.k
+	}
+	return int(buf[6]) == b.k && int(buf[7]) == b.m && n-hdrLen == b.size
 }
 
 // packet handles one received wire packet in buf[:n]. Payloads to deliver go to out.
@@ -557,6 +597,11 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 		d.bad++
 		return false
 	}
+	return d.packetValid(buf, n, out)
+}
+
+// packetValid handles a frame whose own and block-specific fields have been checked.
+func (d *decoder) packetValid(buf []byte, n int, out func([]byte)) bool {
 	typ, seq, idx := buf[0], binary.BigEndian.Uint32(buf[1:5]), int(buf[5])
 	if d.started {
 		diff := int32(seq - d.top)
@@ -618,7 +663,7 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 		}
 		b.k, b.m, b.size = int(buf[6]), int(buf[7]), n-hdrLen
 	}
-	if d.bufferCount == d.bufferLimit {
+	if !d.canRetain(1) {
 		// Stop retaining this block for repair. Received data has already been
 		// delivered, and its masks remain for duplicate and loss accounting.
 		d.drop(b)
@@ -635,7 +680,7 @@ func (d *decoder) packet(buf []byte, n int, out func([]byte)) bool {
 		}
 	}
 	b.bufs[idx] = buf
-	d.bufferCount++
+	d.countBuffers(1)
 	b.got++
 	if b.k > 0 && b.got >= b.k {
 		if !d.rebuild(b, out) {
@@ -661,7 +706,7 @@ func (d *decoder) rebuild(b *block, out func([]byte)) bool {
 		b.done = true
 		return true
 	}
-	if len(miss) > d.bufferLimit-d.bufferCount {
+	if !d.canRetain(len(miss)) {
 		return false // not enough room to allocate every missing data shard
 	}
 	sh := d.sh[:k+m]
@@ -672,7 +717,7 @@ func (d *decoder) rebuild(b *block, out func([]byte)) bool {
 		case x == nil && i < k:
 			nb := d.p.get()
 			b.bufs[i] = nb
-			d.bufferCount++
+			d.countBuffers(1)
 			sh[i] = nb[6:6] // empty with capacity: the library fills it in place
 		case x == nil:
 			sh[i] = nil

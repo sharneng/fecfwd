@@ -42,21 +42,24 @@ import (
 const batch = 64
 
 var (
-	fClient   = flag.Bool("c", false, "client mode: -l is where local WireGuard sends, -r is the server")
-	fServer   = flag.Bool("s", false, "server mode: -l is the public FEC port, -r is local WireGuard")
-	fListen   = flag.String("l", "", "listen address, host:port")
-	fRemote   = flag.String("r", "", "remote address, host:port")
-	fFEC      = flag.String("f", "20:10", "FEC for what this end sends: k:m (m=0: none), or k:min:max to adapt m to the measured loss")
-	fTarget   = flag.Float64("target", 100*defaultTarget, "with -f k:min:max: aim for at most this % of data lost after repair")
-	fTimeout  = flag.Duration("timeout", 4*time.Millisecond, "close a partly filled block after this long")
-	fStats    = flag.Duration("stats", 0, "log counters at this interval (0: never)")
-	fDrop     = flag.Float64("drop", 0, "TEST ONLY: drop this share of received FEC packets")
-	fRcvBuf   = flag.Int("rcvbuf", 4<<20, "socket receive buffer, bytes")
-	fKey      = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format; with -tun, \"-\" derives it from the preshared key)")
-	fKeyFile  = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
-	fMaxPkt   = flag.Int("maxpkt", defaultMaxPayload, "largest UDP payload forwarded, bytes; larger ones are dropped (both ends: the same)")
-	fShortEps = flag.Float64("shorteps", 0, "with -f k:min:max: give a short block at least the parity for at most this % of such blocks to fail at the measured loss, capped by max (0: off)")
-	fMinPar   = flag.Int("minpar", -1, "parity floor for a short block that gets parity: at least this many parity packets, capped by max (-1: 2 with -f k:min:max, else 0)")
+	fClient           = flag.Bool("c", false, "client mode: -l is where local WireGuard sends, -r is the server")
+	fServer           = flag.Bool("s", false, "server mode: -l is the public FEC port, -r is local WireGuard")
+	fListen           = flag.String("l", "", "listen address, host:port")
+	fRemote           = flag.String("r", "", "remote address, host:port")
+	fFEC              = flag.String("f", "20:10", "FEC for what this end sends: k:m (m=0: none), or k:min:max to adapt m to the measured loss")
+	fTarget           = flag.Float64("target", 100*defaultTarget, "with -f k:min:max: aim for at most this % of data lost after repair")
+	fTimeout          = flag.Duration("timeout", 4*time.Millisecond, "close a partly filled block after this long")
+	fStats            = flag.Duration("stats", 0, "log counters at this interval (0: never)")
+	fDrop             = flag.Float64("drop", 0, "TEST ONLY: drop this share of received FEC packets")
+	fRcvBuf           = flag.Int("rcvbuf", 4<<20, "socket receive buffer, bytes")
+	fKey              = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format; with -tun, \"-\" derives it from the preshared key)")
+	fKeyFile          = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
+	fMaxSessions      = flag.Int("max-sessions", 32, "UDP server: maximum concurrent sessions, including those closing")
+	fMaxSessionsPerIP = flag.Int("max-sessions-per-ip", 8, "UDP server: maximum concurrent sessions per source IPv4 address")
+	fServerRXBytes    = flag.Int("server-rx-bytes", 32<<20, "UDP server: total open-block packet buffer budget, bytes")
+	fMaxPkt           = flag.Int("maxpkt", defaultMaxPayload, "largest UDP payload forwarded, bytes; larger ones are dropped (both ends: the same)")
+	fShortEps         = flag.Float64("shorteps", 0, "with -f k:min:max: give a short block at least the parity for at most this % of such blocks to fail at the measured loss, capped by max (0: off)")
+	fMinPar           = flag.Int("minpar", -1, "parity floor for a short block that gets parity: at least this many parity packets, capped by max (-1: 2 with -f k:min:max, else 0)")
 )
 
 var ob *obfs // nil: no obfuscation
@@ -65,6 +68,7 @@ var startDebug func() // set by pprof.go in builds with -tags pprof
 
 type counters struct {
 	in, out, enc, flushed, reports, oversize atomic.Uint64
+	sessionLimited                           atomic.Uint64 // valid frames from new peers denied admission
 	// Send failures, all sockets (issue #16). sendErrs: errors a send call returned, by trace
 	// errno class. partial: sendmmsg calls that sent a prefix and returned the short count; Linux
 	// discards their cause, so they have no class. abandoned: packets given up on. errq: messages
@@ -907,6 +911,66 @@ func unixNow() int64 {
 	return time.Now().Unix()
 }
 
+// sessionTable reserves capacity from admission until the encoder has finished
+// closing. Every entry in byIP corresponds to a live or closing session.
+// The server mutex guards the table and the shared receive budget.
+type sessionTable struct {
+	live         map[netip.AddrPort]*session
+	closing      map[netip.AddrPort]<-chan struct{}
+	byIP         map[netip.Addr]int
+	limit, perIP int
+	closed       dcount
+}
+
+func newSessionTable(limit, perIP int) *sessionTable {
+	return &sessionTable{live: make(map[netip.AddrPort]*session), closing: make(map[netip.AddrPort]<-chan struct{}),
+		byIP: make(map[netip.Addr]int), limit: limit, perIP: perIP}
+}
+
+func (t *sessionTable) add(ap netip.AddrPort, s *session) {
+	t.live[ap] = s
+	t.byIP[ap.Addr()]++
+}
+
+// collectClosed releases admission slots only after the worker has ended.
+func (t *sessionTable) collectClosed() {
+	for ap, done := range t.closing {
+		select {
+		case <-done:
+			delete(t.closing, ap)
+			ip := ap.Addr()
+			t.byIP[ip]--
+			if t.byIP[ip] == 0 {
+				delete(t.byIP, ip)
+			}
+		default:
+		}
+	}
+}
+
+// admit checks a new peer's frame and quotas before the caller creates any
+// socket, decoder or worker. Established sessions bypass admission limits.
+func (t *sessionTable) admit(ap netip.AddrPort, buf []byte, n int, open func() (*session, error)) (*session, error) {
+	if s := t.live[ap]; s != nil {
+		return s, nil
+	}
+	if !validFrame(buf, n) || !ap.Addr().Is4() || ap.Port() == 0 {
+		t.closed.bad++
+		return nil, nil
+	}
+	t.collectClosed()
+	if t.closing[ap] != nil || len(t.live)+len(t.closing) >= t.limit || t.byIP[ap.Addr()] >= t.perIP {
+		ctr.sessionLimited.Add(1)
+		return nil, nil
+	}
+	s, err := open()
+	if err != nil {
+		return nil, err
+	}
+	t.add(ap, s)
+	return s, nil
+}
+
 func server(k, mmin, mmax int) {
 	la, err := net.ResolveUDPAddr("udp4", *fListen)
 	check(err)
@@ -916,32 +980,32 @@ func server(k, mmin, mmax int) {
 	check(err)
 	pub := newWireSock(pc)
 
-	p := &pool{} // decode side buffers, all sessions
+	p := &pool{receive: &receiveBudget{limit: *fServerRXBytes / bufSize}} // shared receive budget
 	r := newReader(pub, 0)
 	rw := newWriter(pub, ob) // reports back to the clients
 	rb := make([]byte, reportLen)
 	// mu guards sessions and their decoders (the reaper and the stats line read them);
 	// the read loop holds it for each batch, uncontended but for those two.
 	var mu sync.Mutex
-	sessions := map[netip.AddrPort]*session{}
-	var closed dcount // counters of reaped sessions
+	sessions := newSessionTable(*fMaxSessions, *fMaxSessionsPerIP)
 	var touched, reporting []*session
 	flushTouched := func() {
 		for _, s := range touched {
 			s.w.flush()
 		}
+		clear(touched)
 		touched = touched[:0]
 		p.release()
 	}
-	go reap(&mu, sessions, &closed)
+	go reap(&mu, sessions)
 	go stats(func() (dcount, int) {
 		mu.Lock()
 		defer mu.Unlock()
-		c := closed
-		for _, s := range sessions {
+		c := sessions.closed
+		for _, s := range sessions.live {
 			c.add(s.d.counts())
 		}
-		return c, len(sessions)
+		return c, len(sessions.live)
 	})
 
 	for {
@@ -966,12 +1030,12 @@ func server(k, mmin, mmax int) {
 			ap := unmapped(ua)
 			ln := unwire(r.bufs[i], msg.N)
 			if ln < 0 {
-				if s := sessions[ap]; s != nil {
+				if s := sessions.live[ap]; s != nil {
 					s.rx.traceRx(r.bufs[i], -1, msg.N, unwireCode(msg.N), ttr)
 				}
 				continue // not ours: no session for it
 			}
-			s := sessions[ap]
+			s := sessions.live[ap]
 			if isReport(r.bufs[i], ln) {
 				ctr.reports.Add(1)
 				if s != nil {
@@ -983,29 +1047,39 @@ func server(k, mmin, mmax int) {
 				}
 				continue // never opens a session
 			}
+			ctr.in.Add(1)
 			if s == nil {
-				c, err := net.DialUDP("udp4", nil, wgAddr) // connected: only WireGuard's replies
+				s, err = sessions.admit(ap, r.bufs[i], ln, func() (*session, error) {
+					c, err := net.DialUDP("udp4", nil, wgAddr) // connected: only WireGuard's replies
+					if err != nil {
+						return nil, err
+					}
+					return newSession(c, pub, p, ua, k, mmin, mmax), nil
+				})
 				if err != nil {
 					log.Printf("new session %v: %v", ap, err)
+				}
+				if s == nil {
 					continue
 				}
-				s = newSession(c, pub, p, ua, k, mmin, mmax)
-				sessions[ap] = s
-				log.Printf("session %v -> local %v", ap, c.LocalAddr())
-			}
-			s.touch()
-			ctr.in.Add(1)
-			if !s.got {
-				s.got = true
-				reporting = append(reporting, s)
+				log.Printf("session %v -> local %v", ap, s.local.c.LocalAddr())
 			}
 			var rec tf.Record
 			bad, dups, stale := s.d.bad, s.d.dups, s.d.stale
 			if s.rx != nil {
 				rec = rxRecord(r.bufs[i], ln, msg.N)
 			}
-			if s.d.packet(r.bufs[i], ln, s.out) {
-				r.take(i)
+			if s.d.valid(r.bufs[i], ln) {
+				s.touch()
+				if !s.got {
+					s.got = true
+					reporting = append(reporting, s)
+				}
+				if s.d.packetValid(r.bufs[i], ln, s.out) {
+					r.take(i)
+				}
+			} else {
+				s.d.bad++
 			}
 			if s.rx != nil {
 				rec.Code = rxCode(bad, dups, stale, s.d)
@@ -1029,6 +1103,7 @@ func server(k, mmin, mmax int) {
 			}
 			s.got = false
 		}
+		clear(reporting)
 		reporting = reporting[:0]
 		mu.Unlock()
 		flushTouched()
@@ -1041,27 +1116,30 @@ const idleAfter = 10 * time.Minute
 // a new address). Closing the socket ends the session's encode loop (net.ErrClosed). Before
 // 2026-12-06 the loop logged and retried every 10 ms forever instead (found on a live hub:
 // ~100 log lines/s).
-func reap(mu *sync.Mutex, sessions map[netip.AddrPort]*session, closed *dcount) {
+func reap(mu *sync.Mutex, sessions *sessionTable) {
 	for range time.Tick(time.Minute) {
-		reapIdle(mu, sessions, closed, unixNow())
+		reapIdle(mu, sessions, unixNow())
 	}
 }
 
-func reapIdle(mu *sync.Mutex, sessions map[netip.AddrPort]*session, closed *dcount, now int64) {
+func reapIdle(mu *sync.Mutex, sessions *sessionTable, now int64) {
 	cut := now - int64(idleAfter/time.Second)
 	mu.Lock()
 	defer mu.Unlock()
-	for ap, s := range sessions {
+	for ap, s := range sessions.live {
 		if s.active.Load() < cut {
 			close(s.stop) // -pipeline-tx: send nothing more
 			s.local.c.Close()
 			s.tx.close()
 			s.rx.close()
-			closed.add(s.d.counts()) // keep the server's totals monotonic
-			delete(sessions, ap)
+			sessions.closed.add(s.d.counts()) // keep the server's totals monotonic
+			s.d.discard()
+			delete(sessions.live, ap)
+			sessions.closing[ap] = s.done
 			log.Printf("session %v closed (idle)", ap)
 		}
 	}
+	sessions.collectClosed()
 }
 
 // stats logs the counters every -stats. dec returns the decoder counters (on a server,
@@ -1077,7 +1155,7 @@ func stats(dec func() (dcount, int)) {
 		s += fmt.Sprintf(" delivered %d rebuilt %d dups %d stale %d bad %d", c.delivered, c.rebuilt, c.dups, c.stale, c.bad)
 		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load())
 		if n >= 0 {
-			s += fmt.Sprintf(" sessions %d", n)
+			s += fmt.Sprintf(" sessions %d session-limited %d", n, ctr.sessionLimited.Load())
 		}
 		if *fDrop > 0 {
 			s += fmt.Sprintf(" testdrop %d", testDrops.Load())
@@ -1241,6 +1319,14 @@ func main() {
 		log.Fatalf("-maxpkt %d: want 1..%d", *fMaxPkt, 65507-hdrLen-2-obfsOvh)
 	}
 	setMaxPayload(*fMaxPkt)
+	if *fServer && *fTun == "" {
+		if *fMaxSessions <= 0 || *fMaxSessionsPerIP <= 0 {
+			log.Fatal("-max-sessions and -max-sessions-per-ip must be positive")
+		}
+		if *fServerRXBytes < bufSize {
+			log.Fatalf("-server-rx-bytes must allow at least one %d-byte packet buffer", bufSize)
+		}
+	}
 	check(tunSetup())
 	paceSetup()
 	check(parsePipeline())

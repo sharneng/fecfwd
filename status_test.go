@@ -135,8 +135,7 @@ func TestStatusCountersAcrossSessionChurn(t *testing.T) {
 	pub := newSock(pubc)
 	peer := client.LocalAddr().(*net.UDPAddr)
 	var mu sync.Mutex
-	var closed dcount
-	sessions := map[netip.AddrPort]*session{}
+	sessions := newSessionTable(1, 1)
 	open := func() *session {
 		c, err := net.DialUDP("udp4", nil, wg.LocalAddr().(*net.UDPAddr))
 		if err != nil {
@@ -144,12 +143,13 @@ func TestStatusCountersAcrossSessionChurn(t *testing.T) {
 		}
 		s := newSession(c, pub, &pool{}, peer, 2, 1, 1) // fixed 2:1
 		mu.Lock()
-		sessions[netip.MustParseAddrPort("192.0.2.1:1000")] = s
+		sessions.collectClosed()
+		sessions.add(netip.MustParseAddrPort("192.0.2.1:1000"), s)
 		mu.Unlock()
 		return s
 	}
 	reapAll := func(s *session) {
-		reapIdle(&mu, sessions, &closed, unixNow()+1<<40)
+		reapIdle(&mu, sessions, unixNow()+1<<40)
 		<-s.done
 	}
 	send := func(s *session, n int) {

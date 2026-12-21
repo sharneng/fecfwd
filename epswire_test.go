@@ -184,8 +184,9 @@ func TestEpsWireRoles(t *testing.T) {
 			t.Errorf("server %+v: Δwire %d Δeps %d, want %d and %d", c, w1-w0, e1-e0, want, uint64(extra)*par)
 		}
 		var mu sync.Mutex
-		var closed dcount
-		reapIdle(&mu, map[netip.AddrPort]*session{netip.MustParseAddrPort("192.0.2.9:1"): s}, &closed, unixNow()+1<<40)
+		sessions := newSessionTable(1, 1)
+		sessions.add(netip.MustParseAddrPort("192.0.2.9:1"), s)
+		reapIdle(&mu, sessions, unixNow()+1<<40)
 		<-s.done
 		if _, w2, e2 := stc.wire.load(); w2 != w1 || e2 != e1 {
 			t.Errorf("server %+v: reaping changed the totals: %d/%d, was %d/%d", c, w2, e2, w1, e1)
