@@ -48,6 +48,7 @@ const (
 	// including at large -maxpkt values. Free receive buffers have their own cap.
 	receiveBufferBytes = 32 << 20
 	receiveCacheBytes  = 8 << 20
+	receiveRetireBytes = 8 << 20 // released by the decoder, but potentially still used by a writer
 	tData              = 0xD1
 	tParity            = 0xF2
 )

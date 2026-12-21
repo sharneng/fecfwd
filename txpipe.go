@@ -320,11 +320,3 @@ func (t *txPipe) writeLoop() {
 		ms = ms[:0]
 	}
 }
-
-// drop forgets the queued packets without sending them (a stopped session).
-func (w *writer) drop() {
-	for i := range w.n {
-		w.msgs[i].Buffers[0], w.msgs[i].Addr = nil, nil
-	}
-	w.n = 0
-}
