@@ -586,6 +586,7 @@ func (p *rxPipe) reclaim() [][]byte {
 	}
 	d := p.x.d
 	d.dropAll()
+	d.cs.clear()
 	for _, x := range d.p.pending {
 		all = append(all, x.b)
 	}

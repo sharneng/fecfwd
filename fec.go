@@ -81,12 +81,13 @@ type receiveBudget struct {
 // so far, and releaseTo(n) frees only buffers stamped n or less: every packet that could point
 // at them has been sent. One pool per goroutine: no locking.
 type pool struct {
-	receive *receiveBudget
-	free    [][]byte
-	maxFree int // receive cache limit in buffers; zero means unrestricted
-	pending []pend
-	mark    uint64
-	src     *spool // -pipeline: refill from this shared pool, in chunks (nil: allocate)
+	receive     *receiveBudget
+	codecBudget *serverCodecBudget // optional shared receive codec budget
+	free        [][]byte
+	maxFree     int // receive cache limit in buffers; zero means unrestricted
+	pending     []pend
+	mark        uint64
+	src         *spool // -pipeline: refill from this shared pool, in chunks (nil: allocate)
 	// -pipeline-tx: a released buffer goes to ret, not free: a packet the writing stage has yet
 	// to send may point at it (the encoder hands ret on after the packets it has given up)
 	retire bool
@@ -155,13 +156,20 @@ func (c codecs) get(k, m int) reedsolomon.Encoder {
 	if e, ok := c[key]; ok {
 		return e
 	}
-	e, err := reedsolomon.New(k, m, reedsolomon.WithMaxGoroutines(1), reedsolomon.WithInversionCache(false))
+	e, err := newCodec(k, m)
 	if err != nil {
 		panic(err)
 	}
-	noTable16(e)
 	c[key] = e
 	return e
+}
+
+func newCodec(k, m int) (reedsolomon.Encoder, error) {
+	e, err := reedsolomon.New(k, m, reedsolomon.WithMaxGoroutines(1), reedsolomon.WithInversionCache(false))
+	if err == nil {
+		noTable16(e)
+	}
+	return e, err
 }
 
 // noTable16 sets reedsolomon's private skip2B flag (v1.14.2: reedSolomon.o.skip2B).
@@ -379,7 +387,7 @@ type decoder struct {
 	age         int // blocks since the start (or a sender restart), up to holdBlocks: blocks before it aren't accounted
 	lastN       int // shards and data packets of the last block accounted: the size assumed for a gap
 	lastK       int
-	cs          codecs
+	cs          receiveCodecs
 	p           *pool
 	slots       []*[256][]byte // free slot arrays for open blocks
 	bufferLimit int            // max packet buffers owned by open blocks, including repair
@@ -388,6 +396,7 @@ type decoder struct {
 	miss        []int
 	// counters
 	delivered, rebuilt, dups, stale, bad uint64
+	codecLimited                         uint64 // repairs skipped when codec cache or construction work has no room
 	// wire loss, accounted per block once it is holdBlocks behind (see account)
 	expected, lost, unrecovered, late uint64
 	lateData                          uint64 // late data packets of blocks not rebuilt: unrecovered, net
@@ -396,11 +405,12 @@ type decoder struct {
 // dcount is a snapshot of decoder counters, summed over a server's sessions.
 type dcount struct {
 	delivered, rebuilt, dups, stale, bad uint64
+	codecLimited                         uint64
 	expected, lost, unrecovered, late    uint64
 }
 
 func (d *decoder) counts() dcount {
-	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad, d.expected, d.lost, d.unrecovered, d.late}
+	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad, d.codecLimited, d.expected, d.lost, d.unrecovered, d.late}
 }
 
 func (a *dcount) add(b dcount) {
@@ -409,6 +419,7 @@ func (a *dcount) add(b dcount) {
 	a.dups += b.dups
 	a.stale += b.stale
 	a.bad += b.bad
+	a.codecLimited += b.codecLimited
 	a.expected += b.expected
 	a.lost += b.lost
 	a.unrecovered += b.unrecovered
@@ -420,12 +431,13 @@ func newDecoder(p *pool) *decoder {
 	if p.src != nil {
 		p.src.maxFree = p.maxFree // set before the receive pipeline starts
 	}
-	return &decoder{cs: codecs{}, p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1,
+	return &decoder{cs: newReceiveCodecs(p.codecBudget), p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1,
 		bufferLimit: min(holdBlocks*maxShards, receiveBufferBytes/bufSize)}
 }
 
 // restart discards a previous sender's block state while retaining cumulative
-// counters and returning buffers through the normal pool ownership path.
+// counters and returning buffers through the normal pool ownership path. Keep
+// the codec cache and construction budget across restarts.
 func (d *decoder) restart() {
 	for i := range d.ring {
 		d.drop(&d.ring[i])
@@ -507,7 +519,8 @@ func (d *decoder) canRetain(n int) bool {
 func (d *decoder) discard() {
 	d.countBuffers(-d.bufferCount)
 	clear(d.ring[:])
-	d.slots, d.sh, d.cs = nil, nil, nil
+	d.slots, d.sh = nil, nil
+	d.cs.clear()
 }
 
 // dropAll lets go of every buffer the decoder holds (-pipeline's reclaim, after stop).
@@ -697,9 +710,12 @@ func (d *decoder) packetValid(buf []byte, n int, out func([]byte)) bool {
 func (d *decoder) rebuild(b *block, out func([]byte)) bool {
 	k, m, size := b.k, b.m, b.size
 	miss := d.miss[:0]
+	largest := 0
 	for i := 0; i < k; i++ {
 		if b.bufs[i] == nil {
 			miss = append(miss, i)
+		} else {
+			largest = max(largest, int(binary.BigEndian.Uint16(b.bufs[i][6:8])))
 		}
 	}
 	if len(miss) == 0 {
@@ -708,6 +724,19 @@ func (d *decoder) rebuild(b *block, out func([]byte)) bool {
 	}
 	if !d.canRetain(len(miss)) {
 		return false // not enough room to allocate every missing data shard
+	}
+	if largest+2 > size {
+		d.bad++
+		return false
+	}
+	codec, err := d.cs.get(k, m, time.Now())
+	if err != nil {
+		d.bad++
+		return false
+	}
+	if codec == nil {
+		d.codecLimited++
+		return false
 	}
 	sh := d.sh[:k+m]
 	defer clear(sh) // scratch references must not keep released packet buffers alive
@@ -723,17 +752,13 @@ func (d *decoder) rebuild(b *block, out func([]byte)) bool {
 			sh[i] = nil
 		case i < k:
 			l := int(binary.BigEndian.Uint16(x[6:8]))
-			if 2+l > size {
-				d.bad++
-				return false
-			}
 			clear(x[hdrLen+l : 6+size])
 			sh[i] = x[6 : 6+size]
 		default:
 			sh[i] = x[hdrLen : hdrLen+size]
 		}
 	}
-	if err := d.cs.get(k, m).ReconstructData(sh); err != nil {
+	if err := codec.ReconstructData(sh); err != nil {
 		d.bad++
 		return false
 	}
