@@ -50,6 +50,7 @@ var (
 	fServer           = flag.Bool("s", false, "server mode: -l is the public FEC port, -r is local WireGuard")
 	fListen           = flag.String("l", "", "listen address, host:port")
 	fRemote           = flag.String("r", "", "remote address, host:port")
+	fLocalPeer        = flag.String("local-peer", "", "UDP client: authorized local sender and return destination, IPv4 host:port (empty: learn from valid local datagrams)")
 	fFEC              = flag.String("f", "20:10", "FEC for what this end sends: k:m (m=0: none), or k:min:max to adapt m to the measured loss")
 	fTarget           = flag.Float64("target", 100*defaultTarget, "with -f k:min:max: aim for at most this % of data lost after repair")
 	fTimeout          = flag.Duration("timeout", 4*time.Millisecond, "close a partly filled block after this long")
@@ -74,6 +75,7 @@ var startDebug func() // set by pprof.go in builds with -tags pprof
 
 type counters struct {
 	in, out, enc, flushed, reports, oversize atomic.Uint64
+	localSrcRejected                         atomic.Uint64 // local UDP datagrams refused by the client source policy
 	sessionLimited                           atomic.Uint64 // valid frames from new peers denied by session ceilings
 	sessionRateLimited                       atomic.Uint64 // valid new-session attempts denied by the allocation rate budget
 	// Send failures, all sockets (issue #16). sendErrs: errors a send call returned, by trace
@@ -449,12 +451,13 @@ func wireGSO(w *writer) {
 }
 
 // encodeLoop reads plain packets from src, encodes, and writes them to dst towards *to.
-// onSrc, if set, is told every packet's source (the client learns WireGuard's address).
+// acceptSrc, if set, checks the source of a valid local payload before it is encoded.
+// The client uses this to authorize or learn WireGuard's local endpoint.
 // tx, if set, records what is sent (-trace).
 //
 // stop, if set, is closed by the server's reaper before it closes src: with -pipeline-tx,
 // nothing more is sent after it, and what is queued is dropped.
-func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc func(net.Addr), tx *stream, stop <-chan struct{}) {
+func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, acceptSrc func(net.Addr) bool, tx *stream, stop <-chan struct{}) {
 	p := &pool{}
 	seq := rand.Uint32()
 	e := newEncoder(k, m, seq, p, a)
@@ -475,7 +478,7 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 	snd.a = a
 	register(snd)
 	defer unregister(snd)
-	x := &encPath{e: e, snd: snd, to: to, onSrc: onSrc}
+	x := &encPath{e: e, snd: snd, to: to, acceptSrc: acceptSrc}
 	x.emit = func(b []byte) { snd.push(b, x.addr) }
 	e.emitEps = func(b []byte) { snd.pushEps(b, x.addr) }
 	if tp != nil {
@@ -488,12 +491,12 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, onSrc fun
 // encPath is an encode loop's state and steps: the inline loop and -pipeline-tx's encoding
 // stage run the same code.
 type encPath struct {
-	e     *encoder
-	snd   *sender
-	to    func() net.Addr
-	onSrc func(net.Addr)
-	addr  net.Addr
-	emit  func([]byte)
+	e         *encoder
+	snd       *sender
+	to        func() net.Addr
+	acceptSrc func(net.Addr) bool
+	addr      net.Addr
+	emit      func([]byte)
 }
 
 // deadline is when the loop must act without input: the open block's timeout, or the next
@@ -538,19 +541,25 @@ func (x *encPath) batch(msgs []ipv4.Message, bufs [][]byte, n int, take func(i i
 	var enc uint64
 	for i := 0; i < n; i++ {
 		msg := &msgs[i]
-		if x.onSrc != nil {
-			x.onSrc(msg.Addr)
-			x.addr = x.to()
-		}
 		if msg.N > maxPayload {
 			ctr.oversize.Add(1) // or truncated: the buffer holds more than maxPayload
 			continue
 		}
-		if x.addr == nil || msg.N == 0 {
+		if msg.N <= 0 {
 			continue
 		}
 		if *fTun != "" && !tunIPOK(bufs[i][hdrLen:hdrLen+msg.N], nil) {
 			tunBadIP.Add(1)
+			continue
+		}
+		if x.acceptSrc != nil && !x.acceptSrc(msg.Addr) {
+			ctr.localSrcRejected.Add(1)
+			continue
+		}
+		if x.acceptSrc != nil || tunAuth != nil {
+			x.addr = x.to()
+		}
+		if x.addr == nil {
 			continue
 		}
 		e.add(bufs[i], msg.N, x.emit)
@@ -643,7 +652,7 @@ func lossy() bool {
 
 // ------------------------------------------------------------ client
 
-func client(k, mmin, mmax int) {
+func client(k, mmin, mmax int, configuredPeer *net.UDPAddr) {
 	la, err := net.ResolveUDPAddr("udp4", *fListen)
 	check(err)
 	ra, err := net.ResolveUDPAddr("udp4", *fRemote)
@@ -680,18 +689,11 @@ func client(k, mmin, mmax int) {
 	rxs := trc.newStream(role, "rx", addrString(rc.LocalAddr()), ra.String(), 0)
 	rxs.event(tf.EvOpen, 0, 0)
 
-	var wg atomic.Pointer[net.UDPAddr]
+	peer := newLocalPeer(configuredPeer)
+	acceptSrc := peer.accept
 	if local.tun != nil {
-		wg.Store(ra) // fixed peer, and the local writer ignores the destination address
-	}
-	learn := func(a net.Addr) {
-		ua, ok := a.(*net.UDPAddr)
-		if !ok {
-			return
-		}
-		if cur := wg.Load(); cur == nil || unmapped(cur) != unmapped(ua) {
-			wg.Store(ua)
-		}
+		peer.addr.Store(ra) // fixed TUN destination; its device writer ignores the address
+		acceptSrc = nil     // TUN has no UDP sender to learn or authorize
 	}
 	a := adaptFor(k, mmin, mmax)
 	if a != nil {
@@ -701,7 +703,7 @@ func client(k, mmin, mmax int) {
 	if tunAuth != nil {
 		toPeer = tunAuth.endpoint
 	}
-	go encodeLoop(local, remote, toPeer, k, mmax, a, learn, txs, nil)
+	go encodeLoop(local, remote, toPeer, k, mmax, a, acceptSrc, txs, nil)
 
 	// decode: server -> local WireGuard
 	x := &rxPath{rxs: rxs, txs: txs, a: a, rw: newWriter(remote, ob), rb: make([]byte, reportLen), ra: ra, server: server}
@@ -718,7 +720,7 @@ func client(k, mmin, mmax int) {
 		return x.d.counts(), -1
 	})
 	if pipeMode > 1 {
-		newRxPipe(pipeMode, remote, newLocalWriter(local), x, sp, func() *net.UDPAddr { return wg.Load() }).start()
+		newRxPipe(pipeMode, remote, newLocalWriter(local), x, sp, peer.addr.Load).start()
 		select {} // the pipeline runs for the life of the process
 	}
 	r := newReader(remote, 0)
@@ -756,7 +758,7 @@ func client(k, mmin, mmax int) {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		if a := wg.Load(); a != nil {
+		if a := peer.addr.Load(); a != nil {
 			to = a
 		} else {
 			continue
@@ -900,7 +902,7 @@ func newSession(c *net.UDPConn, pub sock, p *pool, peer *net.UDPAddr, k, mmin, m
 		// WireGuard sending to the client keeps the session too (a stream the client only
 		// receives). A client that re-dialled gets a new session, and WireGuard, roaming to
 		// its socket, stops sending to the old one, which then expires.
-		encodeLoop(s.local, pub, func() net.Addr { return peer }, k, mmax, s.a, func(net.Addr) { s.touch() }, s.tx, s.stop)
+		encodeLoop(s.local, pub, func() net.Addr { return peer }, k, mmax, s.a, func(net.Addr) bool { s.touch(); return true }, s.tx, s.stop)
 		close(s.done)
 	}()
 	return s
@@ -1172,6 +1174,8 @@ func stats(dec func() (dcount, int)) {
 		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load())
 		if n >= 0 {
 			s += fmt.Sprintf(" sessions %d session-limited %d session-rate-limited %d", n, ctr.sessionLimited.Load(), ctr.sessionRateLimited.Load())
+		} else if *fTun == "" {
+			s += fmt.Sprintf(" local-src-rejected %d", ctr.localSrcRejected.Load())
 		}
 		if *fDrop > 0 {
 			s += fmt.Sprintf(" testdrop %d", testDrops.Load())
@@ -1307,6 +1311,8 @@ func check(err error) {
 func main() {
 	flag.Parse()
 	log.SetFlags(0)
+	configuredPeer, err := resolveLocalPeer(*fLocalPeer, *fClient && !*fServer, *fTun != "")
+	check(err)
 	k, mmin, mmax, err := parseFEC(*fFEC)
 	check(err)
 	adaptive = mmin < mmax
@@ -1420,7 +1426,7 @@ func main() {
 		}()
 	}
 	if *fClient || *fTun != "" {
-		client(k, mmin, mmax)
+		client(k, mmin, mmax, configuredPeer)
 	} else {
 		server(k, mmin, mmax)
 	}
