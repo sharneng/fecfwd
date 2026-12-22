@@ -25,6 +25,8 @@ import (
 //     does all file I/O, so a slow, full or failed disk never blocks forwarding
 //     or holds a session lock. Records that find the queue full are dropped and
 //     counted in a later trace-dropped line; after a write error tracing stops.
+//     Status messages are logged by that goroutine too, never under a lock the
+//     forwarding path takes, so a stalled log output cannot block forwarding.
 
 const (
 	tunTraceHeader     = "event,start_ns,end_ns,session,counter,kind,block,shard,result\n"
@@ -59,6 +61,7 @@ type tunWireTrace struct {
 	budget   int64  // file size limit, bytes
 	reserved int64  // bytes queued so far, header included
 	full     bool   // budget reached; the trace-budget line is queued
+	noteFull bool   // the writer has yet to log that the budget was reached
 	failed   bool   // the writer failed; tracing is off
 	closed   bool
 	rejects  [len(tunTraceRejects)]tunTraceAgg
@@ -66,7 +69,17 @@ type tunWireTrace struct {
 	kick     chan struct{}
 	finished chan struct{}
 	w        io.WriteCloser
+	logf     func(format string, v ...any) // never called with t.mu held or by the forwarding path
 }
+
+// tunTraceQueued says what became of a line offered to the queue.
+type tunTraceQueued int
+
+const (
+	tunTraceAdded     tunTraceQueued = iota
+	tunTraceNoRoom                   // the queue is full; the caller decides what is lost
+	tunTraceExhausted                // the file budget is reached; tracing has stopped
+)
 
 func openTunWireTrace(path string, budget int64) (*tunWireTrace, error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -78,6 +91,11 @@ func openTunWireTrace(path string, budget int64) (*tunWireTrace, error) {
 
 // newTunWireTrace starts the writer goroutine for w. budget is raised to tunTraceMinBudget.
 func newTunWireTrace(w io.WriteCloser, budget int64) *tunWireTrace {
+	return newTunWireTraceLog(w, budget, log.Printf)
+}
+
+// newTunWireTraceLog is newTunWireTrace with status messages sent to logf.
+func newTunWireTraceLog(w io.WriteCloser, budget int64, logf func(string, ...any)) *tunWireTrace {
 	t := &tunWireTrace{
 		pending:  make([]byte, 0, tunTraceQueue),
 		spare:    make([]byte, 0, tunTraceQueue),
@@ -85,6 +103,7 @@ func newTunWireTrace(w io.WriteCloser, budget int64) *tunWireTrace {
 		kick:     make(chan struct{}, 1),
 		finished: make(chan struct{}),
 		w:        w,
+		logf:     logf,
 	}
 	t.pending = append(t.pending, tunTraceHeader...)
 	t.reserved = int64(len(tunTraceHeader))
@@ -125,16 +144,19 @@ func (t *tunWireTrace) record(event string, start, end int64, id, seq uint64, in
 			}
 		}
 	}
-	t.queueLine(event, start, end, id, seq, kind, uint64(block), uint64(shard), result)
+	if t.queueLine(event, start, end, id, seq, kind, uint64(block), uint64(shard), result) == tunTraceNoRoom {
+		// Only packet records count as dropped; summaries keep their counts and retry.
+		t.dropped.add(start)
+	}
 }
 
 func (t *tunWireTrace) off() bool {
 	return t.full || t.failed || t.closed
 }
 
-// queueLine appends one CSV record to the queue within the byte budget, and
-// reports whether it did. t.mu is held.
-func (t *tunWireTrace) queueLine(event string, start, end int64, id, seq uint64, kind string, block, shard uint64, result string) bool {
+// queueLine offers one CSV record to the queue within the byte budget. It
+// changes no counts: the caller accounts for a line that did not fit. t.mu is held.
+func (t *tunWireTrace) queueLine(event string, start, end int64, id, seq uint64, kind string, block, shard uint64, result string) tunTraceQueued {
 	b := append(t.line[:0], event...)
 	b = append(b, ',')
 	b = strconv.AppendInt(b, start, 10)
@@ -156,20 +178,19 @@ func (t *tunWireTrace) queueLine(event string, start, end int64, id, seq uint64,
 	t.line = b
 	// The queue and the file both keep room for the trace-budget line.
 	if len(t.pending)+len(b)+tunTraceTrailer > cap(t.pending) {
-		t.dropped.add(start)
 		t.wake()
-		return false
+		return tunTraceNoRoom
 	}
 	if t.reserved+int64(len(b))+tunTraceTrailer > t.budget {
 		t.exhaust(start)
-		return false
+		return tunTraceExhausted
 	}
 	t.pending = append(t.pending, b...)
 	t.reserved += int64(len(b))
 	if len(t.pending) >= cap(t.pending)/2 {
 		t.wake()
 	}
-	return true
+	return tunTraceAdded
 }
 
 // exhaust ends the trace at its budget with a trace-budget line. t.mu is held,
@@ -186,25 +207,22 @@ func (t *tunWireTrace) exhaust(now int64) {
 	t.line = b
 	t.pending = append(t.pending, b...)
 	t.reserved += int64(len(b))
-	log.Printf("TUN wire trace: reached its %d byte budget; tracing stopped", t.budget)
+	t.noteFull = true // logged by the writer, outside t.mu
 	t.wake()
 }
 
 // summarize queues the rejected-frame and dropped-record counts since the last
-// summary; a count that does not fit waits for the next one. t.mu is held.
+// summary. A summary that finds the queue full keeps its count unchanged and is
+// retried at the next summary; it is never counted as a dropped record. t.mu is held.
 func (t *tunWireTrace) summarize() {
 	for i := range t.rejects {
 		a := &t.rejects[i]
-		if a.n != 0 && !t.full && t.queueLine("rx-rejected", a.first, a.last, 0, a.n, "summary", 0, 0, tunTraceRejects[i]) {
+		if a.n != 0 && !t.full && t.queueLine("rx-rejected", a.first, a.last, 0, a.n, "summary", 0, 0, tunTraceRejects[i]) == tunTraceAdded {
 			*a = tunTraceAgg{}
 		}
 	}
-	if a := t.dropped; a.n != 0 && !t.full {
-		if t.queueLine("trace-dropped", a.first, a.last, 0, a.n, "summary", 0, 0, "queue-full") {
-			t.dropped = tunTraceAgg{}
-		} else if !t.full {
-			t.dropped.n-- // the summary's own drop is not a record
-		}
+	if a := &t.dropped; a.n != 0 && !t.full && t.queueLine("trace-dropped", a.first, a.last, 0, a.n, "summary", 0, 0, "queue-full") == tunTraceAdded {
+		*a = tunTraceAgg{}
 	}
 }
 
@@ -215,7 +233,7 @@ func (t *tunWireTrace) wake() {
 	}
 }
 
-// writer does all file I/O, and never holds t.mu while writing.
+// writer does all file I/O and all logging, and never holds t.mu for either.
 func (t *tunWireTrace) writer() {
 	defer close(t.finished)
 	for range t.kick {
@@ -223,16 +241,21 @@ func (t *tunWireTrace) writer() {
 		buf := t.pending
 		t.pending, t.spare = t.spare[:0], nil
 		closing, failed := t.closed, t.failed
+		noteFull := t.noteFull
+		t.noteFull = false
 		t.mu.Unlock()
+		if noteFull {
+			t.logf("TUN wire trace: reached its %d byte budget; tracing stopped", t.budget)
+		}
 		var err error
 		if len(buf) > 0 && !failed {
 			_, err = t.w.Write(buf)
 		}
 		t.mu.Lock()
 		t.spare = buf[:0]
-		if err != nil && !t.failed {
+		failedNow := err != nil && !t.failed
+		if failedNow {
 			t.failed = true
-			log.Printf("TUN wire trace: %v; tracing stopped", err)
 		}
 		more := false
 		if closing && !t.failed {
@@ -243,6 +266,9 @@ func (t *tunWireTrace) writer() {
 			more = len(t.pending) > 0
 		}
 		t.mu.Unlock()
+		if failedNow {
+			t.logf("TUN wire trace: %v; tracing stopped", err)
+		}
 		if more {
 			t.wake()
 			continue
@@ -250,7 +276,7 @@ func (t *tunWireTrace) writer() {
 		if closing {
 			// Nothing else is queued after close, so this write was the last.
 			if cerr := t.w.Close(); cerr != nil && err == nil && !failed {
-				log.Printf("TUN wire trace: %v", cerr)
+				t.logf("TUN wire trace: %v", cerr)
 			}
 			return
 		}
@@ -290,6 +316,7 @@ func (t *tunWireTrace) close() {
 	select {
 	case <-t.finished:
 	case <-time.After(tunTraceCloseWait):
-		log.Printf("TUN wire trace: file still busy after %v; not waiting", tunTraceCloseWait)
+		// The writer may itself be stuck in logf; never wait on the log here.
+		go t.logf("TUN wire trace: file still busy after %v; not waiting", tunTraceCloseWait)
 	}
 }

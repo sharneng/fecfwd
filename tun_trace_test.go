@@ -234,6 +234,139 @@ func TestTunTraceBlockedWriter(t *testing.T) {
 	}
 }
 
+// A summary that finds the queue full keeps its count and is retried later;
+// it never adds to the count of dropped packet records.
+func TestTunTraceSummaryRetry(t *testing.T) {
+	sink := newTraceSink()
+	sink.gate = make(chan struct{})
+	tr := newTunWireTrace(sink, 1<<30)
+	tr.flush() // the header write blocks
+	<-sink.started
+	// Short tx lines fill the queue; the summaries' lines are all longer, so
+	// none of them fits in the room the last dropped record left.
+	var sent uint64
+	for {
+		tr.record("tx", 1, 1, 7, sent, nil, "sent")
+		sent++
+		tr.mu.Lock()
+		d := tr.dropped.n
+		tr.mu.Unlock()
+		if d >= 3 {
+			break
+		}
+	}
+	const late = int64(1) << 62
+	for i := 0; i < 5; i++ {
+		tr.record("rx", late, late, 0, 0, nil, "invalid-tag")
+	}
+	for i := 0; i < 7; i++ {
+		tr.record("rx", late, late, 0, 0, nil, "unknown-session")
+	}
+	tr.mu.Lock()
+	queued, dropped := len(tr.pending), tr.dropped
+	tr.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		tr.flush() // every summary is deferred
+	}
+	tr.mu.Lock()
+	if len(tr.pending) != queued || tr.dropped != dropped ||
+		tr.rejects[0].n != 7 || tr.rejects[1].n != 0 || tr.rejects[2].n != 5 {
+		t.Fatalf("after deferred summaries: queue %d (was %d), dropped %+v (was %+v), rejects %+v",
+			len(tr.pending), queued, tr.dropped, dropped, tr.rejects)
+	}
+	tr.mu.Unlock()
+	close(sink.gate)
+	tr.close()
+	var tx, lost uint64
+	rejected := map[string]uint64{}
+	for _, l := range sink.lines(t) {
+		switch field(t, l, 0) {
+		case "tx":
+			tx++
+		case "trace-dropped":
+			lost += counter(t, l)
+		case "rx-rejected":
+			rejected[field(t, l, 8)] += counter(t, l)
+		default:
+			t.Errorf("unexpected line %q", l)
+		}
+	}
+	if lost != dropped.n || tx+lost != sent {
+		t.Errorf("%d written + %d reported dropped (counted %d), want %d sent", tx, lost, dropped.n, sent)
+	}
+	if rejected["invalid-tag"] != 5 || rejected["unknown-session"] != 7 || len(rejected) != 2 {
+		t.Errorf("rejected summaries %v", rejected)
+	}
+}
+
+// Status logging never runs under a lock the forwarding path takes: with the
+// log output stalled, forwarding, session control and the trace lock all
+// carry on through budget exhaustion and a write error.
+func TestTunTraceStalledLog(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		budget int64
+		err    error
+	}{
+		{"budget", tunTraceMinBudget, nil},
+		{"write error", 1 << 20, errors.New("disk full")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := setupTunHandshake(t, tunGMAC)
+			h.finish(t)
+			gate := make(chan struct{})
+			entered := make(chan string, 16)
+			logf := func(format string, v ...any) {
+				entered <- format
+				<-gate
+			}
+			sink := newTraceSink()
+			sink.err = tc.err
+			tr := newTunWireTraceLog(sink, tc.budget, logf)
+			h.s.trace = tr
+			payload := []byte("inner")
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for i := uint64(1); i <= 2000; i++ {
+					p := tunTestFrame(h.c, i+10, payload)
+					if n := h.s.open(p, len(p), h.cAddr, h.now); n != len(payload) {
+						t.Errorf("frame %d: %d", i, n)
+						return
+					}
+					if i%100 == 0 {
+						tr.flush()
+					}
+				}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("no status message logged")
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("forwarding blocked behind the stalled log")
+			}
+			h.s.mu.Lock()
+			h.s.collect(h.now)
+			h.s.mu.Unlock()
+			tr.mu.Lock()
+			off := tr.off()
+			tr.mu.Unlock()
+			if !off {
+				t.Fatal("tracing still on")
+			}
+			close(gate)
+			tr.close()
+			if !sink.closed {
+				t.Error("file not closed")
+			}
+		})
+	}
+}
+
 // After a write error tracing stops; forwarding and close carry on.
 func TestTunTraceWriteError(t *testing.T) {
 	h := setupTunHandshake(t, tunGMAC)
