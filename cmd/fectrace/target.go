@@ -53,13 +53,15 @@ func targetReplay(files, explicit []string, grace time.Duration, minpar int, war
 		if !lb.ok {
 			continue
 		}
-		sweepLeg(lb, o, targets, maxes, tie)
+		if err := sweepLeg(lb, o, targets, maxes, tie); err != nil {
+			return fmt.Errorf("%s: %v", l.name(), err)
+		}
 	}
 	fmt.Println("\n(unrecovered data: pessimistic mapping unless shown chain-60s/chain-episode/pessimistic; all fixed-feedback estimates)")
 	return nil
 }
 
-func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bool) {
+func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bool) error {
 	l := lb.legRun
 	if len(maxes) == 0 {
 		maxes = []int{l.cfg.Max}
@@ -119,12 +121,11 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bo
 		kb, kd, mbytes(legWire), clock(from), clock(to), recU, pctF(float64(recU), float64(kd)))
 	if kd == 0 || legWire == 0 {
 		fmt.Println("   INSUFFICIENT COVERAGE: no blocks every candidate replayed without regrouping")
-		return
+		return nil
 	}
-	wf, nb, err := tracejoin.BinsFor(from, to+1, 2) // the recorded bins and one candidate's
+	wf, nb, err := targetBins(lb.bs, from, to+1)
 	if err != nil {
-		fmt.Printf("   skipped: %v\n", err)
-		return
+		return err
 	}
 	rec := tracejoin.WireBins(l.r, wf, nb)
 	for _, c := range cs {
@@ -138,7 +139,9 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bo
 	fmt.Printf("   replica check: the control (recorded settings) replays %.1f unrecovered on these blocks against %d recorded (pessimistic; exact where parity is as recorded)\n",
 		unrec(ct, tracejoin.Pessimistic), recU)
 	fmt.Printf("   recorded wire load: %s\n", rateLine(rec))
-	mainTable(lb, o, cs, ctl, keep, legWire, from, to)
+	if err := mainTable(lb, o, cs, ctl, keep, legWire, from, to); err != nil {
+		return err
+	}
 
 	// The curve.
 	fmt.Println("   the curve (P: pessimistic):")
@@ -205,7 +208,11 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bo
 			us   int64
 			name string
 		}{{100_000, "100 ms"}, {1_000_000, "1 s"}} {
-			s := tracejoin.WindowStats(tracejoin.AlignedUnrec(lb.bs, c.fail[2], w.us))
+			aw, err := tracejoin.AlignedUnrec(lb.bs, c.fail[2], w.us)
+			if err != nil {
+				return err
+			}
+			s := tracejoin.WindowStats(aw)
 			line += fmt.Sprintf(" | %s: %d with any, %d >= 10, %d >= 100, max %.0f, p99.9 of those with any %.0f", w.name, s.Any, s.Ten, s.Hundred, s.Max, s.P999)
 		}
 		rs := tracejoin.LossRuns(l.r, lb.bs, c.fail[2])
@@ -235,11 +242,23 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bo
 		}
 		fmt.Println(line)
 	}
+	return nil
+}
+
+// targetBins plans one leg's target sweep: the recorded wire bins and one candidate's over
+// [from, last], and the 100 ms windows of unrecovered data (the 1 s ones are fewer, and made
+// after), each with the scratch of their percentiles. It returns the wire bins' start and count.
+func targetBins(bs []tracejoin.RBlock, from, last int64) (int64, int, error) {
+	var d tracejoin.DenseBudget
+	if err := d.Windows(bs, 100_000, 1); err != nil {
+		return 0, 0, err
+	}
+	return d.Bins(from, last, 2)
 }
 
 // mainTable is #36's main figure: unrecovered data outside the episode minutes (each -episode
 // widened to whole minutes), with the episode minutes on their own.
-func mainTable(lb *legBlocks, o burstOpts, cs []*sweepCand, ctl int, keep []bool, legWire, from, to int64) {
+func mainTable(lb *legBlocks, o burstOpts, cs []*sweepCand, ctl int, keep []bool, legWire, from, to int64) error {
 	var mins []tracejoin.Episode
 	for _, ep := range o.episodes {
 		mins = append(mins, ep.Minutes())
@@ -281,7 +300,11 @@ func mainTable(lb *legBlocks, o burstOpts, cs []*sweepCand, ctl int, keep []bool
 				uOut += u
 			}
 		}
-		w := tracejoin.WindowStats(tracejoin.AlignedUnrec(lb.bs, out, 1_000_000))
+		aw, err := tracejoin.AlignedUnrec(lb.bs, out, 1_000_000)
+		if err != nil {
+			return err
+		}
+		w := tracejoin.WindowStats(aw)
 		mark := ""
 		if i == ctl {
 			mark = " (control: as recorded)"
@@ -289,4 +312,5 @@ func mainTable(lb *legBlocks, o burstOpts, cs []*sweepCand, ctl int, keep []bool
 		fmt.Printf("     %-30s | %10.0f (%s) | %+14.1f%% | %23d | %8.0f (%s)%s\n", c.short(), uOut, pctF(uOut, float64(dOut)),
 			100*(float64(wire(c))/float64(wire(cs[ctl]))-1), w.Hundred, uIn, pctF(uIn, float64(dIn)), mark)
 	}
+	return nil
 }

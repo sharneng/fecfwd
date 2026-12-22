@@ -159,7 +159,7 @@ func TestBinsOnsetRates(t *testing.T) {
 		}
 		r.Packets = append(r.Packets, p)
 	}
-	b := LossBins(r)
+	b := mustLossBins(t, r)
 	if l, n := b.Loss(t0, t0+60_000_000); n != 60_000 || math.Abs(l-0.1) > 1e-9 {
 		t.Errorf("loss %v over %d", l, n)
 	}
@@ -189,7 +189,7 @@ func TestForcedAndBestCase(t *testing.T) {
 	bs, _ := Blocks(r)
 	ep := Episode{r.Packets[0].TX, r.Packets[len(r.Packets)-1].TX + 1000}
 	lm := NewLossModel(r, []Episode{ep})
-	bins := LossBins(r)
+	bins := mustLossBins(t, r)
 	bu := Forced(bs, []Episode{ep}, []int{4, 8, 20}, bins, 20, lm)
 	var rec, f4, f8, f20 float64
 	var blocks int
@@ -335,7 +335,7 @@ func TestEligibleStopsAtEpisodeEnd(t *testing.T) {
 		}
 		r.Packets = append(r.Packets, p)
 	}
-	bins := LossBins(r)
+	bins := mustLossBins(t, r)
 	ep := Episode{t0 + 60_000_000, t0 + 70_000_000}
 	o := OnsetRule{Rise: 0.1, Ratio: 1.5, Base: 60_000_000, Pkts: 10}
 	run := &CtlRun{Cfg: CtlConfig{BK: 20, Max: 20}, Samples: []Sample{

@@ -324,12 +324,16 @@ type Bins struct {
 const binUS = 10_000
 
 // LossBins bins r's judged packets.
-func LossBins(r *Result) *Bins {
+func LossBins(r *Result) (*Bins, error) {
 	b := &Bins{cn: []int64{0}, clost: []int64{0}}
 	if len(r.Packets) == 0 {
-		return b
+		return b, nil
 	}
-	b.From = r.Packets[0].TX - r.Packets[0].TX%binUS
+	from, _, err := Span(r.Packets[0].TX, r.Packets[0].TX, binUS)
+	if err != nil {
+		return nil, fmt.Errorf("loss bins: %v", err)
+	}
+	b.From = from
 	type judged struct {
 		bin  int64
 		lost bool
@@ -340,7 +344,11 @@ func LossBins(r *Result) *Bins {
 		if p.Outcome != Delivered && p.Outcome != Late && p.Outcome != Lost {
 			continue
 		}
-		js = append(js, judged{(p.TX - b.From) / binUS, p.Outcome == Lost})
+		j, ok := relIndex(p.TX, b.From, binUS)
+		if !ok {
+			return nil, fmt.Errorf("loss bins: packet at %d µs is out of range", p.TX)
+		}
+		js = append(js, judged{j, p.Outcome == Lost})
 	}
 	sort.SliceStable(js, func(i, j int) bool { return js[i].bin < js[j].bin }) // Join's order already
 	for _, x := range js {
@@ -354,13 +362,16 @@ func LossBins(r *Result) *Bins {
 			b.clost[k]++
 		}
 	}
-	return b
+	return b, nil
 }
 
 // Loss is the loss over [from, to): rate and judged packets.
 func (b *Bins) Loss(from, to int64) (float64, int) {
 	// Bin numbers, clamped as the dense bins were: from before From starts at bin 0.
-	bin := func(t int64) int64 { return max(0, (t-b.From)/binUS) }
+	bin := func(t int64) int64 {
+		j, _ := relIndex(t, b.From, binUS) // exact for binUS ≥ 2
+		return max(0, j)
+	}
 	i, j := bin(from), bin(to)
 	if from < b.From {
 		i = 0
@@ -722,11 +733,11 @@ func TallyCap(bs []RBlock, run *CapRun, keep []bool, eps []Episode, m *LossModel
 			t[mp].add(b, mc, m, mp)
 		}
 		bin := func(t int64, d int) {
-			if j := (t - wireFrom) / binUS; j >= 0 && j < int64(nbins) {
-				if k := len(res.Wire); k > 0 && res.Wire[k-1].Bin == int(j) {
+			if j, ok := binAt(t, wireFrom, binUS, nbins); ok {
+				if k := len(res.Wire); k > 0 && res.Wire[k-1].Bin == j {
 					res.Wire[k-1].Bytes += int64(d)
 				} else {
-					res.Wire = append(res.Wire, WireChange{int(j), int64(d)})
+					res.Wire = append(res.Wire, WireChange{j, int64(d)})
 				}
 			}
 		}
@@ -774,7 +785,7 @@ func WireBins(r *Result, from int64, n int) []int64 {
 		if p.Outcome == SendFailed {
 			continue
 		}
-		if j := (p.TX - from) / binUS; j >= 0 && j < int64(n) {
+		if j, ok := binAt(p.TX, from, binUS, n); ok {
 			w[j] += int64(p.Wire)
 		}
 	}
@@ -793,7 +804,10 @@ type RateStats struct {
 // Rates aggregates bins (bytes per 10 ms) into windows of win bins.
 func Rates(bins []int64, win int, limits ...float64) RateStats {
 	rs := RateStats{Win: win, Limits: limits, Above: make([]int, len(limits))}
-	var r []float64
+	if win < 1 {
+		return rs
+	}
+	r := make([]float64, 0, len(bins)/win) // the RatesScratch a replay plans for
 	for i := 0; i+win <= len(bins); i += win {
 		var s int64
 		for _, v := range bins[i : i+win] {
@@ -831,24 +845,4 @@ func NewlyAbove(rec, cand []int64, win int, limit float64) int {
 		}
 	}
 	return n
-}
-
-// MaxBinBytes bounds the dense 10 ms wire bins a replay allocates at once (all its arrays).
-// Trace timestamps come from the files: a set whose packets lie far apart is refused rather
-// than binned. 1 GiB holds, for instance, five arrays over 37 hours.
-const MaxBinBytes = 1 << 30
-
-// BinsFor returns the 10 ms bin start and count covering [from, to), for a replay that holds
-// arrays arrays of them at once; an error if that is over MaxBinBytes.
-func BinsFor(from, to int64, arrays int) (int64, int, error) {
-	if to < from {
-		return 0, 0, fmt.Errorf("wire bins: span ends (%d µs) before it starts (%d µs)", to, from)
-	}
-	from -= from % binUS
-	n := (to-from)/binUS + 1
-	if arrays < 1 || n > MaxBinBytes/8/int64(arrays) {
-		return 0, 0, fmt.Errorf("wire bins: a %.1f h span needs %d arrays of %d 10 ms bins, over the %d MiB limit; replay fewer or shorter traces",
-			float64(to-from)/3.6e9, arrays, n, MaxBinBytes>>20)
-	}
-	return from, int(n), nil
 }

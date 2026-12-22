@@ -457,7 +457,11 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 			r.Reports, r.ReportsRx, r.Adapts, r.TXGaps, r.RXGaps)
 		if stats {
 			fmt.Printf("   %-26s %9s %9s %9s %9s %10s %10s %6s\n", "window (UTC)", "sent", "lost", "unknown", "late", "loss", "unrecov", "run")
-			for _, w := range r.Windows(window.Microseconds()) {
+			ws, err := r.Windows(window.Microseconds())
+			if err != nil {
+				return fmt.Errorf("%s: %v", h.Leg, err)
+			}
+			for _, w := range ws {
 				s := 0
 				for _, c := range w.Count {
 					s += c

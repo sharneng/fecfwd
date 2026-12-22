@@ -4,6 +4,9 @@ import (
 	"encoding/csv"
 	"io"
 	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/sharneng/fecfwd/internal/tracejoin"
 )
@@ -21,15 +24,24 @@ func newPacketCSV(w io.Writer) (*packetCSV, error) {
 	return c, c.w.Write(packetCSVHeader)
 }
 
-// cellText returns s for a text cell. A value starting with =, +, -, @, a tab or a carriage
-// return is one a spreadsheet may evaluate as a formula: it gets a leading apostrophe, which
-// spreadsheets show as text. Numeric columns are written as numbers and need none.
+// formulaStart holds the characters that start a spreadsheet formula, with the full-width and
+// small forms that Unicode compatibility normalization (NFKC) turns into them.
+const formulaStart = "=+-@" + "\uFF1D\uFF0B\uFF0D\uFF20" + "\uFE66\uFE62\uFE63\uFE6B"
+
+// cellText returns s for a text cell. A spreadsheet may evaluate a value as a formula if it
+// starts with a formula character, or does once an import trims or normalizes what comes first,
+// so any value whose first character is a formula character (any width), white space, a control
+// or format character (tab, CR, LF, NUL, BOM, zero-width space...) or invalid UTF-8 gets a
+// leading apostrophe, which spreadsheets show as text. Ordinary labels are unchanged. Numeric
+// columns are written as numbers and need none.
 func cellText(s string) string {
-	if s != "" {
-		switch s[0] {
-		case '=', '+', '-', '@', '\t', '\r':
-			return "'" + s
-		}
+	if s == "" {
+		return s
+	}
+	r, size := utf8.DecodeRuneInString(s)
+	if strings.ContainsRune(formulaStart, r) || unicode.IsSpace(r) || unicode.IsControl(r) ||
+		unicode.Is(unicode.Cf, r) || r == utf8.RuneError && size <= 1 {
+		return "'" + s
 	}
 	return s
 }

@@ -236,7 +236,7 @@ func TestAlignedWindowsIgnoreKeep(t *testing.T) {
 		bs = append(bs, RBlock{K: 20, Close: base + c}) // 20 unrecovered each, 100 in all
 	}
 	kept, excl := []float64{0, 1, 1, 1, 1, 1}, []float64{-1, 1, 1, 1, 1, 1}
-	a, b := WindowStats(AlignedUnrec(bs, kept, 1_000_000)), WindowStats(AlignedUnrec(bs, excl, 1_000_000))
+	a, b := WindowStats(mustAligned(t, bs, kept, 1_000_000)), WindowStats(mustAligned(t, bs, excl, 1_000_000))
 	if a != b || a.Hundred != 0 || a.Max != 60 {
 		t.Errorf("with the clean block %+v, without %+v; want max 60 (seconds 1 and 2: 60, 40)", a, b)
 	}

@@ -43,11 +43,7 @@ func TestPacketCSVStructureAndFormulas(t *testing.T) {
 	}
 	for i, row := range rows[1:] {
 		leg := legs[i/len(r.Packets)]
-		want := leg
-		switch leg[0] {
-		case '=', '+', '-', '@', '\t', '\r':
-			want = "'" + leg
-		}
+		want := cellText(leg)
 		if len(row) != len(packetCSVHeader) || row[0] != want || row[1] != "up" {
 			t.Fatalf("row %d: %q, want leg %q", i, row, want)
 		}
@@ -55,6 +51,27 @@ func TestPacketCSVStructureAndFormulas(t *testing.T) {
 	// Numbers stay numbers: a negative delay variation is not prefixed.
 	if dv := rows[3][9]; dv != "-300" {
 		t.Errorf("delay variation %q", dv)
+	}
+}
+
+// Values a spreadsheet import could trim or normalize into a formula are made inert; ordinary
+// labels, including ones with a formula character later on, are unchanged.
+func TestCellTextNormalized(t *testing.T) {
+	for _, s := range []string{
+		"=1+1", "+1", "-2", "@SUM(A1)", "\t=1", "\r=1", "\n=1", "\x00=1", "\x7f=1",
+		" =1+1", "  @A1", "\u00a0=1", "\u3000=1", "\u2028=1", // spaces an import may trim
+		"\ufeff=1", "\u200b=1", "\u200e=1", // format characters: BOM, zero-width space, LRM
+		"\uff1d1+1", "\uff0b1", "\uff0d1", "\uff20A1", "\ufe661", "\ufe621", "\ufe631", "\ufe6bA1", // NFKC forms
+		"\xff=1", // invalid UTF-8
+	} {
+		if got := cellText(s); got != "'"+s {
+			t.Errorf("cellText(%q) = %q, want it prefixed", s, got)
+		}
+	}
+	for _, s := range []string{"", "dhsn", "vlax up", "us_lax", "cn_dhsn", "lab,=X", "a=b", "x-1", "10.99.58.1", "über", "线路一", "'quoted"} {
+		if got := cellText(s); got != s {
+			t.Errorf("cellText(%q) = %q, want it unchanged", s, got)
+		}
 	}
 }
 

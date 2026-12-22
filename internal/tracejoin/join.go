@@ -795,32 +795,43 @@ type Window struct {
 
 // Windows splits the result into windows of w µs (send time), from the first packet's. Only
 // windows with packets are returned, so a long gap between packets (or timestamps far apart in
-// a malformed trace) costs nothing; MaxRun still follows a run of losses across windows.
-func (r *Result) Windows(w int64) []Window {
-	if len(r.Packets) == 0 || w <= 0 {
-		return nil
+// a malformed trace) costs nothing; MaxRun still follows a run of losses across windows. It is
+// an error if w < 1 or a window's number or start is out of the int64 range.
+func (r *Result) Windows(w int64) ([]Window, error) {
+	if w < 1 {
+		return nil, fmt.Errorf("window %d µs, want at least 1", w)
+	}
+	if len(r.Packets) == 0 {
+		return nil, nil
 	}
 	t0 := r.Packets[0].TX
 	var out []Window
 	at := map[int64]int{} // window number → index in out
-	get := func(t int64) int {
-		n := (t - t0) / w
-		if t < t0 && (t-t0)%w != 0 {
-			n-- // floor, for packets out of order
+	get := func(t int64) (int, error) {
+		n, ok := relIndex(t, t0, w) // floor, for packets out of order
+		if !ok {
+			return 0, fmt.Errorf("packet at %d µs is out of range of windows from %d µs", t, t0)
 		}
 		i, ok := at[n]
 		if !ok {
+			from, ok := windowStart(t, t0, w)
+			if !ok {
+				return 0, fmt.Errorf("window of the packet at %d µs starts out of range", t)
+			}
 			i = len(out)
 			at[n] = i
-			out = append(out, Window{From: t0 + n*w})
+			out = append(out, Window{From: from})
 		}
-		return i
+		return i, nil
 	}
 	// Indexes, not pointers: out grows. (A run's window is where it starts.)
 	run, runW := 0, 0
 	for i := range r.Packets {
 		pk := &r.Packets[i]
-		xi := get(pk.TX)
+		xi, err := get(pk.TX)
+		if err != nil {
+			return nil, err
+		}
 		x := &out[xi]
 		x.Count[pk.Outcome]++
 		if !pk.Parity {
@@ -843,5 +854,5 @@ func (r *Result) Windows(w int64) []Window {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].From < out[j].From })
-	return out
+	return out, nil
 }
