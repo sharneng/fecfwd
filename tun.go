@@ -30,6 +30,7 @@ var (
 	fTunPathMTU   = flag.Int("tun-path-mtu", 1500, "IPv4 WAN path MTU for TUN, including outer IP and UDP headers")
 	fTunAllow     = flag.String("tun-allow-src", "", "comma-separated IPv4 source prefixes allowed from the peer (required on hub)")
 	fTunWireTrace = flag.String("tun-wire-trace", "", "optional CSV of authenticated wire counters, FEC IDs and I/O times; diagnostic overhead")
+	fTunTraceMax  = flag.Int64("tun-wire-trace-max", tunTraceDefaultMax, "with -tun-wire-trace: largest trace file, bytes; tracing stops there")
 )
 
 const (
@@ -188,7 +189,7 @@ func readTunKey(path string) ([]byte, error) {
 
 func tunSetup() error {
 	if *fTun == "" {
-		if *fTunKey != "" || *fTunPrivate != "" || *fTunPeer != "" || *fTunUnsafe || *fTunAllow != "" || *fTunAlg != "gmac" || *fTunWireTrace != "" || *fTunPathMTU != 1500 {
+		if *fTunKey != "" || *fTunPrivate != "" || *fTunPeer != "" || *fTunUnsafe || *fTunAllow != "" || *fTunAlg != "gmac" || *fTunWireTrace != "" || *fTunPathMTU != 1500 || *fTunTraceMax != tunTraceDefaultMax {
 			return errors.New("TUN options require -tun")
 		}
 		return nil
@@ -262,9 +263,15 @@ func tunSetup() error {
 	}
 	// Reserve room for the fixed-size Noise initiation, even with a small inner MTU.
 	bufSize = max(maxInner+overhead+1, tunInitLen+tunKeyOvh()+1)
+	if *fTunWireTrace == "" && *fTunTraceMax != tunTraceDefaultMax {
+		return errors.New("-tun-wire-trace-max requires -tun-wire-trace")
+	}
+	if *fTunTraceMax < tunTraceMinBudget {
+		return fmt.Errorf("-tun-wire-trace-max must be at least %d bytes", tunTraceMinBudget)
+	}
 	if *fTunWireTrace != "" {
 		var err error
-		tunAuth.trace, err = openTunWireTrace(*fTunWireTrace)
+		tunAuth.trace, err = openTunWireTrace(*fTunWireTrace, *fTunTraceMax)
 		if err != nil {
 			return err
 		}
