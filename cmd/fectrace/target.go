@@ -121,7 +121,11 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bo
 		fmt.Println("   INSUFFICIENT COVERAGE: no blocks every candidate replayed without regrouping")
 		return
 	}
-	wf, nb := tracejoin.BinsFor(from, to+1)
+	wf, nb, err := tracejoin.BinsFor(from, to+1, 2) // the recorded bins and one candidate's
+	if err != nil {
+		fmt.Printf("   skipped: %v\n", err)
+		return
+	}
 	rec := tracejoin.WireBins(l.r, wf, nb)
 	for _, c := range cs {
 		c.t = tracejoin.TallyCap(lb.bs, &c.run, keep, o.episodes, lb.lm, wf, nb)
@@ -153,9 +157,7 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bo
 		}
 		added := c.t.In[2].AddedWire + c.t.Out[2].AddedWire
 		mine := append([]int64(nil), rec...)
-		for k := range mine {
-			mine[k] += c.t.Wire[k]
-		}
+		c.t.AddWire(mine)
 		r1, r100 := tracejoin.Rates(mine, 100), tracejoin.Rates(mine, 10)
 		u := unrec(c, tracejoin.Pessimistic)
 		mark := ""

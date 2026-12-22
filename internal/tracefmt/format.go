@@ -200,6 +200,40 @@ type Record struct {
 // padding and the length byte (fecfwd's obfsOvh).
 const WrapMaxOvh = 18
 
+// TunWireOverhead is the fixed wire overhead an authenticated -tun stream records: fecfwd's
+// TUN header and tag (tunOverhead). Without -tun it is 0.
+const TunWireOverhead = 40
+
+// MaxUDPPayload is the largest IPv4 UDP payload: no packet record's wire length exceeds it.
+const MaxUDPPayload = 65507
+
+// Validate checks the header fields the analysis computes with or writes out: the stream,
+// direction and fixed wire overhead must be ones fecfwd writes.
+func (h *Header) Validate() error {
+	if h.Stream != "tx" && h.Stream != "rx" {
+		return fmt.Errorf("stream %q: want tx or rx", h.Stream)
+	}
+	if h.Dir != "up" && h.Dir != "down" {
+		return fmt.Errorf("direction %q: want up or down", h.Dir)
+	}
+	if h.FixedWireOverhead != 0 && h.FixedWireOverhead != TunWireOverhead {
+		return fmt.Errorf("fixed_wire_overhead %d: want 0 (UDP) or %d (authenticated TUN)", h.FixedWireOverhead, TunWireOverhead)
+	}
+	return nil
+}
+
+// checkRecord checks a TX packet record's wire length against the UDP maximum, so wire sizes
+// and pacing charges computed from it stay within packet bounds. (Pad is 4 bits on disk.)
+func (h *Header) checkRecord(r *Record) error {
+	if r.Kind != KTxData && r.Kind != KTxParity {
+		return nil
+	}
+	if n := h.WireLen(r); n > MaxUDPPayload {
+		return fmt.Errorf("%s record wire length %d (inner %d): over the UDP maximum %d", KindName(r.Kind), n, r.Len, MaxUDPPayload)
+	}
+	return nil
+}
+
 // WireLen is a TX or RX packet record's UDP payload length: Len, plus with -k (obfs) the
 // 2-byte salt, Pad bytes of padding and the length byte.
 func (h *Header) WireLen(r *Record) int {
@@ -383,6 +417,9 @@ func NewReader(r io.Reader) (*Reader, error) {
 	if err := json.Unmarshal(j, &rd.Header); err != nil {
 		return nil, fmt.Errorf("trace header: %w", err)
 	}
+	if err := rd.Header.Validate(); err != nil {
+		return nil, fmt.Errorf("trace header: %w", err)
+	}
 	return rd, nil
 }
 
@@ -418,6 +455,9 @@ func ReadFile(path string) (*File, error) {
 		if err != nil {
 			tf.Partial = true
 			break
+		}
+		if err := tf.Header.checkRecord(&r); err != nil {
+			return nil, fmt.Errorf("%s: record %d: %w", path, len(tf.Records), err)
 		}
 		tf.Records = append(tf.Records, r)
 	}

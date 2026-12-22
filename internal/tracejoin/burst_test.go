@@ -170,7 +170,10 @@ func TestBinsOnsetRates(t *testing.T) {
 	if on := b.Onset(Episode{t0 + 60_000_000, t0 + 80_000_000}, 0, o); on != 0 {
 		t.Errorf("onset in flat loss at %v s", float64(on-t0)/1e6)
 	}
-	from, n := BinsFor(t0, t0+120_000_000)
+	from, n, err := BinsFor(t0, t0+120_000_000, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	w := WireBins(r, from, n)
 	for _, win := range []int{1, 10, 100} {
 		rs := Rates(w, win, 9e6, 11e6)
@@ -284,11 +287,14 @@ func TestCapComparesCommonBlocks(t *testing.T) {
 	if c := TallyCap(bs, &ctl, all, nil, lm, 0, 0); c.Out[Pessimistic].Unrec != 3 {
 		t.Errorf("control over all blocks: %+v", c.Out[Pessimistic])
 	}
-	wf, nb := BinsFor(r.Packets[0].TX, r.Packets[len(r.Packets)-1].TX+1000)
+	wf, nb, err := BinsFor(r.Packets[0].TX, r.Packets[len(r.Packets)-1].TX+1000, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	nt = TallyCap(bs, &cand, keep, nil, lm, wf, nb)
 	var w int64
 	for _, v := range nt.Wire {
-		w += v
+		w += v.Bytes
 	}
 	if w != 2*2*1028 || nt.Out[0].AddedWire != w {
 		t.Errorf("wire added %d, tallied %d", w, nt.Out[0].AddedWire)

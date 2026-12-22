@@ -296,7 +296,11 @@ func capReplay(files, explicit []string, grace time.Duration, minpar int, warm, 
 			to = max(to, b)
 		}
 	}
-	wf, nb := tracejoin.BinsFor(from, to+1)
+	// Held at once: each leg's recorded bins, and a leg's both-legs total, candidate and its total.
+	wf, nb, err := tracejoin.BinsFor(from, to+1, len(ls)+3)
+	if err != nil {
+		return err
+	}
 	rec := make([][]int64, len(ls))
 	for i, l := range ls {
 		rec[i] = tracejoin.WireBins(l.r, wf, nb)
@@ -527,9 +531,7 @@ func capsReplay(lb *legBlocks, i int, o burstOpts, caps []int, rec [][]int64, wf
 			continue
 		}
 		mine := append([]int64(nil), rec[i]...)
-		for k := range mine {
-			mine[k] += t.Wire[k]
-		}
+		t.AddWire(mine)
 		both := all(mine)
 		wire := t.In[2].AddedWire + t.Out[2].AddedWire
 		p999 := tracejoin.Rates(mine, 100).P999

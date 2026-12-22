@@ -182,8 +182,13 @@ func TestTallyCapWireBins(t *testing.T) {
 	lm := NewLossModel(r, nil)
 	keep := []bool{true}
 	n := 20
+	dense := func(c CapTally) []int64 {
+		w := make([]int64, n)
+		c.AddWire(w)
+		return w
+	}
 	got := TallyCap(bs, &CapRun{MC: []int{1}}, keep, nil, lm, 0, n)
-	for j, w := range got.Wire {
+	for j, w := range dense(got) {
 		want := int64(0)
 		if j == int(102*ms/binUS) {
 			want = -130
@@ -196,13 +201,13 @@ func TestTallyCapWireBins(t *testing.T) {
 		t.Errorf("removed wire %d", a)
 	}
 	got = TallyCap(bs, &CapRun{MC: []int{3}}, keep, nil, lm, 0, n)
-	if w := got.Wire[95*ms/binUS]; w != 130 {
+	if w := dense(got)[95*ms/binUS]; w != 130 {
 		t.Errorf("added: bin at close %d, want 130 (one shard of the block's last parity size)", w)
 	}
 	// A send failure was never on the wire: nothing to remove.
 	r.Packets[5].Outcome = SendFailed
 	bs, _ = Blocks(r)
-	if got := TallyCap(bs, &CapRun{MC: []int{1}}, keep, nil, lm, 0, n); got.Wire[102*ms/binUS] != 0 {
+	if got := TallyCap(bs, &CapRun{MC: []int{1}}, keep, nil, lm, 0, n); dense(got)[102*ms/binUS] != 0 {
 		t.Errorf("send failure removed: %v", got.Wire)
 	}
 }

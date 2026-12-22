@@ -313,54 +313,68 @@ func (m *LossModel) PFail(b *RBlock, mc int, mp Mapping) (p float64, fallback bo
 }
 
 // Bins counts judged packets (delivered, late, lost) and lost ones per 10 ms, from From.
+// It is sparse: only bins with judged packets are kept, so a long gap between packets costs
+// nothing (a trace's timestamps come from its files and can be far apart).
 type Bins struct {
 	From      int64
-	n, lost   []int32
-	cn, clost []int64 // prefix sums
+	idx       []int64 // bin numbers from From that hold judged packets, ascending
+	cn, clost []int64 // prefix sums over idx: len(idx)+1
 }
 
 const binUS = 10_000
 
 // LossBins bins r's judged packets.
 func LossBins(r *Result) *Bins {
-	b := &Bins{}
+	b := &Bins{cn: []int64{0}, clost: []int64{0}}
 	if len(r.Packets) == 0 {
 		return b
 	}
 	b.From = r.Packets[0].TX - r.Packets[0].TX%binUS
-	nb := int((r.Packets[len(r.Packets)-1].TX-b.From)/binUS) + 1
-	b.n, b.lost = make([]int32, nb), make([]int32, nb)
+	type judged struct {
+		bin  int64
+		lost bool
+	}
+	var js []judged
 	for i := range r.Packets {
 		p := &r.Packets[i]
 		if p.Outcome != Delivered && p.Outcome != Late && p.Outcome != Lost {
 			continue
 		}
-		j := (p.TX - b.From) / binUS
-		b.n[j]++
-		if p.Outcome == Lost {
-			b.lost[j]++
-		}
+		js = append(js, judged{(p.TX - b.From) / binUS, p.Outcome == Lost})
 	}
-	b.cn, b.clost = make([]int64, nb+1), make([]int64, nb+1)
-	for j := 0; j < nb; j++ {
-		b.cn[j+1] = b.cn[j] + int64(b.n[j])
-		b.clost[j+1] = b.clost[j] + int64(b.lost[j])
+	sort.SliceStable(js, func(i, j int) bool { return js[i].bin < js[j].bin }) // Join's order already
+	for _, x := range js {
+		if k := len(b.idx); k == 0 || b.idx[k-1] != x.bin {
+			b.idx = append(b.idx, x.bin)
+			b.cn, b.clost = append(b.cn, b.cn[k]), append(b.clost, b.clost[k])
+		}
+		k := len(b.idx)
+		b.cn[k]++
+		if x.lost {
+			b.clost[k]++
+		}
 	}
 	return b
 }
 
 // Loss is the loss over [from, to): rate and judged packets.
 func (b *Bins) Loss(from, to int64) (float64, int) {
-	i := max(0, min(int((from-b.From)/binUS), len(b.n)))
-	j := max(0, min(int((to-b.From)/binUS), len(b.n)))
+	// Bin numbers, clamped as the dense bins were: from before From starts at bin 0.
+	bin := func(t int64) int64 { return max(0, (t-b.From)/binUS) }
+	i, j := bin(from), bin(to)
 	if from < b.From {
 		i = 0
 	}
-	n := b.cn[j] - b.cn[i]
+	a := sort.Search(len(b.idx), func(k int) bool { return b.idx[k] >= i })
+	z := sort.Search(len(b.idx), func(k int) bool { return b.idx[k] >= j })
+	if z <= a {
+		return 0, 0
+	}
+	n := b.cn[z] - b.cn[a]
 	if n == 0 {
 		return 0, 0
 	}
-	return float64(b.clost[j]-b.clost[i]) / float64(n), int(n)
+	return float64(b.clost[z]-b.clost[a]) / float64(n), int(n)
 }
 
 // OnsetRule: the first 1 s whose loss is at least Rise above the preceding Base span's and at
@@ -670,15 +684,31 @@ func Common(n int, runs ...*CapRun) []bool {
 }
 
 // CapTally is a run's outcome over the kept blocks, in the episodes and outside, per mapping,
-// with its wire byte change per 10 ms bin from wireFrom (each block's change at its close).
-// Blocks not kept keep their recorded traffic.
+// with its wire byte changes per 10 ms bin from wireFrom (each block's change at its close).
+// Blocks not kept keep their recorded traffic. The changes are a list, not dense bins, so
+// a sweep of many candidates holds memory in proportion to its blocks, not its time span.
 type CapTally struct {
 	In, Out [3]Tally
-	Wire    []int64
+	Wire    []WireChange
+}
+
+// WireChange is a change of wire bytes in one 10 ms bin.
+type WireChange struct {
+	Bin   int
+	Bytes int64
+}
+
+// AddWire adds the run's wire changes to bins (bytes per 10 ms from the same wireFrom).
+func (c *CapTally) AddWire(bins []int64) {
+	for _, w := range c.Wire {
+		if w.Bin < len(bins) {
+			bins[w.Bin] += w.Bytes
+		}
+	}
 }
 
 func TallyCap(bs []RBlock, run *CapRun, keep []bool, eps []Episode, m *LossModel, wireFrom int64, nbins int) CapTally {
-	res := CapTally{Wire: make([]int64, nbins)}
+	var res CapTally
 	for i := range bs {
 		if !keep[i] {
 			continue
@@ -693,7 +723,11 @@ func TallyCap(bs []RBlock, run *CapRun, keep []bool, eps []Episode, m *LossModel
 		}
 		bin := func(t int64, d int) {
 			if j := (t - wireFrom) / binUS; j >= 0 && j < int64(nbins) {
-				res.Wire[j] += int64(d)
+				if k := len(res.Wire); k > 0 && res.Wire[k-1].Bin == int(j) {
+					res.Wire[k-1].Bytes += int64(d)
+				} else {
+					res.Wire = append(res.Wire, WireChange{int(j), int64(d)})
+				}
 			}
 		}
 		switch {
@@ -799,8 +833,22 @@ func NewlyAbove(rec, cand []int64, win int, limit float64) int {
 	return n
 }
 
-// BinsFor returns the 10 ms bin start and count covering [from, to).
-func BinsFor(from, to int64) (int64, int) {
+// MaxBinBytes bounds the dense 10 ms wire bins a replay allocates at once (all its arrays).
+// Trace timestamps come from the files: a set whose packets lie far apart is refused rather
+// than binned. 1 GiB holds, for instance, five arrays over 37 hours.
+const MaxBinBytes = 1 << 30
+
+// BinsFor returns the 10 ms bin start and count covering [from, to), for a replay that holds
+// arrays arrays of them at once; an error if that is over MaxBinBytes.
+func BinsFor(from, to int64, arrays int) (int64, int, error) {
+	if to < from {
+		return 0, 0, fmt.Errorf("wire bins: span ends (%d µs) before it starts (%d µs)", to, from)
+	}
 	from -= from % binUS
-	return from, int((to-from)/binUS) + 1
+	n := (to-from)/binUS + 1
+	if arrays < 1 || n > MaxBinBytes/8/int64(arrays) {
+		return 0, 0, fmt.Errorf("wire bins: a %.1f h span needs %d arrays of %d 10 ms bins, over the %d MiB limit; replay fewer or shorter traces",
+			float64(to-from)/3.6e9, arrays, n, MaxBinBytes>>20)
+	}
+	return from, int(n), nil
 }
