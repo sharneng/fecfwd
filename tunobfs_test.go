@@ -352,3 +352,10 @@ func TestTunObfsHandshakeMTU(t *testing.T) {
 		}
 	}
 }
+
+// Trace analysis accepts only the fixed wire overheads fecfwd writes: none, or the TUN one.
+func TestTraceOverheadMatchesTun(t *testing.T) {
+	if tf.TunWireOverhead != tunOverhead {
+		t.Fatalf("tracefmt.TunWireOverhead %d, tunOverhead %d", tf.TunWireOverhead, tunOverhead)
+	}
+}

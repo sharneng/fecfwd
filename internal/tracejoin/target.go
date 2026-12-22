@@ -1,6 +1,9 @@
 package tracejoin
 
-import "sort"
+import (
+	"fmt"
+	"sort"
+)
 
 // The target sweep (issue #36): the controller replayed with other loss targets over the
 // recorded blocks, compared on the blocks every candidate replayed. A looser target mostly gives
@@ -74,7 +77,7 @@ func WindowUnrec(bs []RBlock, fail []float64, from, win int64, n int) []float64 
 		if fail[i] <= 0 {
 			continue
 		}
-		if j := (bs[i].Close - from) / win; j >= 0 && j < int64(n) {
+		if j, ok := binAt(bs[i].Close, from, win, n); ok {
 			out[j] += fail[i] * float64(bs[i].Unrec())
 		}
 	}
@@ -83,16 +86,22 @@ func WindowUnrec(bs []RBlock, fail []float64, from, win int64, n int) []float64 
 
 // AlignedUnrec is WindowUnrec on windows aligned to multiples of win (wall-clock seconds for
 // 1 s), over the span of all of bs's closes: the same windows whichever blocks a run keeps.
-func AlignedUnrec(bs []RBlock, fail []float64, win int64) []float64 {
+// Plan its array with DenseBudget.Windows first; a span over MaxBinBytes is an error here too.
+func AlignedUnrec(bs []RBlock, fail []float64, win int64) ([]float64, error) {
 	if len(bs) == 0 {
-		return nil
+		return nil, nil
 	}
-	lo, hi := bs[0].Close, bs[0].Close
-	for i := range bs {
-		lo, hi = min(lo, bs[i].Close), max(hi, bs[i].Close)
+	var d DenseBudget
+	lo, hi := closes(bs)
+	from, n, err := Span(lo, hi, win)
+	if err != nil {
+		return nil, fmt.Errorf("%d µs windows: %v", win, err)
 	}
-	from := lo - lo%win
-	return WindowUnrec(bs, fail, from, win, int((hi-from)/win+1))
+	nw, err := d.Reserve(n, 1, fmt.Sprintf("%d µs windows", win))
+	if err != nil {
+		return nil, err
+	}
+	return WindowUnrec(bs, fail, from, win, nw), nil
 }
 
 // WinStats describes windows of unrecovered data: how many had any (at least 1 expected), at
@@ -104,11 +113,9 @@ type WinStats struct {
 
 func WindowStats(w []float64) WinStats {
 	var s WinStats
-	var nz []float64
 	for _, v := range w {
 		if v >= 1 {
 			s.Any++
-			nz = append(nz, v)
 		}
 		if v >= 10 {
 			s.Ten++
@@ -118,7 +125,13 @@ func WindowStats(w []float64) WinStats {
 		}
 		s.Max = max(s.Max, v)
 	}
-	if len(nz) > 0 {
+	if s.Any > 0 {
+		nz := make([]float64, 0, s.Any) // at most the RatesScratch a replay plans for
+		for _, v := range w {
+			if v >= 1 {
+				nz = append(nz, v)
+			}
+		}
 		sort.Float64s(nz)
 		s.P999 = nz[min(len(nz)-1, int(float64(len(nz))*0.999))]
 	}

@@ -182,8 +182,13 @@ func TestTallyCapWireBins(t *testing.T) {
 	lm := NewLossModel(r, nil)
 	keep := []bool{true}
 	n := 20
+	dense := func(c CapTally) []int64 {
+		w := make([]int64, n)
+		c.AddWire(w)
+		return w
+	}
 	got := TallyCap(bs, &CapRun{MC: []int{1}}, keep, nil, lm, 0, n)
-	for j, w := range got.Wire {
+	for j, w := range dense(got) {
 		want := int64(0)
 		if j == int(102*ms/binUS) {
 			want = -130
@@ -196,13 +201,13 @@ func TestTallyCapWireBins(t *testing.T) {
 		t.Errorf("removed wire %d", a)
 	}
 	got = TallyCap(bs, &CapRun{MC: []int{3}}, keep, nil, lm, 0, n)
-	if w := got.Wire[95*ms/binUS]; w != 130 {
+	if w := dense(got)[95*ms/binUS]; w != 130 {
 		t.Errorf("added: bin at close %d, want 130 (one shard of the block's last parity size)", w)
 	}
 	// A send failure was never on the wire: nothing to remove.
 	r.Packets[5].Outcome = SendFailed
 	bs, _ = Blocks(r)
-	if got := TallyCap(bs, &CapRun{MC: []int{1}}, keep, nil, lm, 0, n); got.Wire[102*ms/binUS] != 0 {
+	if got := TallyCap(bs, &CapRun{MC: []int{1}}, keep, nil, lm, 0, n); dense(got)[102*ms/binUS] != 0 {
 		t.Errorf("send failure removed: %v", got.Wire)
 	}
 }
@@ -231,7 +236,7 @@ func TestAlignedWindowsIgnoreKeep(t *testing.T) {
 		bs = append(bs, RBlock{K: 20, Close: base + c}) // 20 unrecovered each, 100 in all
 	}
 	kept, excl := []float64{0, 1, 1, 1, 1, 1}, []float64{-1, 1, 1, 1, 1, 1}
-	a, b := WindowStats(AlignedUnrec(bs, kept, 1_000_000)), WindowStats(AlignedUnrec(bs, excl, 1_000_000))
+	a, b := WindowStats(mustAligned(t, bs, kept, 1_000_000)), WindowStats(mustAligned(t, bs, excl, 1_000_000))
 	if a != b || a.Hundred != 0 || a.Max != 60 {
 		t.Errorf("with the clean block %+v, without %+v; want max 60 (seconds 1 and 2: 60, 40)", a, b)
 	}

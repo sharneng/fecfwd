@@ -64,6 +64,13 @@ func Load(paths []string) ([]*Set, error) {
 	for _, s := range by {
 		sort.Slice(s.Parts, func(i, j int) bool { return s.Parts[i].Header.Part < s.Parts[j].Header.Part })
 		s.Header = s.Parts[0].Header
+		// Wire sizes are computed per part: parts of one stream must agree on them.
+		for _, f := range s.Parts[1:] {
+			if h := &f.Header; h.FixedWireOverhead != s.Header.FixedWireOverhead || h.Obfs != s.Header.Obfs {
+				return nil, fmt.Errorf("%s: part %d has fixed_wire_overhead %d, obfs %v; part %d has %d, %v",
+					f.Path, h.Part, h.FixedWireOverhead, h.Obfs, s.Header.Part, s.Header.FixedWireOverhead, s.Header.Obfs)
+			}
+		}
 		sets = append(sets, s)
 	}
 	sort.Slice(sets, func(i, j int) bool { return sets[i].ID < sets[j].ID })
@@ -786,25 +793,46 @@ type Window struct {
 	MaxRun                  int
 }
 
-// Windows splits the result into windows of w µs (send time).
-func (r *Result) Windows(w int64) []Window {
+// Windows splits the result into windows of w µs (send time), from the first packet's. Only
+// windows with packets are returned, so a long gap between packets (or timestamps far apart in
+// a malformed trace) costs nothing; MaxRun still follows a run of losses across windows. It is
+// an error if w < 1 or a window's number or start is out of the int64 range.
+func (r *Result) Windows(w int64) ([]Window, error) {
+	if w < 1 {
+		return nil, fmt.Errorf("window %d µs, want at least 1", w)
+	}
 	if len(r.Packets) == 0 {
-		return nil
+		return nil, nil
 	}
 	t0 := r.Packets[0].TX
 	var out []Window
-	get := func(t int64) *Window {
-		i := int((t - t0) / w)
-		for len(out) <= i {
-			out = append(out, Window{From: t0 + int64(len(out))*w})
+	at := map[int64]int{} // window number → index in out
+	get := func(t int64) (int, error) {
+		n, ok := relIndex(t, t0, w) // floor, for packets out of order
+		if !ok {
+			return 0, fmt.Errorf("packet at %d µs is out of range of windows from %d µs", t, t0)
 		}
-		return &out[i]
+		i, ok := at[n]
+		if !ok {
+			from, ok := windowStart(t, t0, w)
+			if !ok {
+				return 0, fmt.Errorf("window of the packet at %d µs starts out of range", t)
+			}
+			i = len(out)
+			at[n] = i
+			out = append(out, Window{From: from})
+		}
+		return i, nil
 	}
-	run := 0
-	var runW *Window
+	// Indexes, not pointers: out grows. (A run's window is where it starts.)
+	run, runW := 0, 0
 	for i := range r.Packets {
 		pk := &r.Packets[i]
-		x := get(pk.TX)
+		xi, err := get(pk.TX)
+		if err != nil {
+			return nil, err
+		}
+		x := &out[xi]
 		x.Count[pk.Outcome]++
 		if !pk.Parity {
 			x.Data[pk.Outcome]++
@@ -817,13 +845,14 @@ func (r *Result) Windows(w int64) []Window {
 		}
 		if pk.Outcome == Lost {
 			if run == 0 {
-				runW = x
+				runW = xi
 			}
 			run++
-			runW.MaxRun = max(runW.MaxRun, run)
+			out[runW].MaxRun = max(out[runW].MaxRun, run)
 		} else {
 			run = 0
 		}
 	}
-	return out
+	sort.Slice(out, func(i, j int) bool { return out[i].From < out[j].From })
+	return out, nil
 }

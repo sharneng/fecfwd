@@ -179,7 +179,12 @@ func prepare(l *legRun, eps []tracejoin.Episode) *legBlocks {
 		lb.to = max(lb.to, b.Close)
 	}
 	lb.lm = tracejoin.NewLossModel(l.r, eps)
-	lb.bins = tracejoin.LossBins(l.r)
+	bins, err := tracejoin.LossBins(l.r)
+	if err != nil {
+		fmt.Printf("   no what-if: %v\n", err)
+		return lb
+	}
+	lb.bins = bins
 	lb.ok = len(lb.bs) > 0
 	f := lb.lm.Fit()
 	fmt.Printf("   coverage: blocks opened %s to %s: %d judged data packets, %.0f unrecovered (%s); pair chain fit: P(lost|lost) %.3f over %d, P(lost|ok) %.3f over %d\n",
@@ -296,7 +301,10 @@ func capReplay(files, explicit []string, grace time.Duration, minpar int, warm, 
 			to = max(to, b)
 		}
 	}
-	wf, nb := tracejoin.BinsFor(from, to+1)
+	wf, nb, err := capBins(from, to+1, len(ls))
+	if err != nil {
+		return err
+	}
 	rec := make([][]int64, len(ls))
 	for i, l := range ls {
 		rec[i] = tracejoin.WireBins(l.r, wf, nb)
@@ -335,6 +343,14 @@ func capReplay(files, explicit []string, grace time.Duration, minpar int, warm, 
 	}
 	fmt.Println("\n(unrecovered data shown chain-60s/chain-episode/pessimistic; gates use the pessimistic mapping, against the replayed recorded max (the control) on the same blocks; a gain only under chain-episode is INCONCLUSIVE)")
 	return nil
+}
+
+// capBins plans cap's dense arrays over [from, last] for legs legs: each leg's recorded wire
+// bins, and per candidate its leg's both-legs total, the candidate and its total (plus the
+// Rates scratch, which DenseBudget.Bins counts).
+func capBins(from, last int64, legs int) (int64, int, error) {
+	var d tracejoin.DenseBudget
+	return d.Bins(from, last, legs+3)
 }
 
 // forcedReplay prints replay 2a for one leg.
@@ -527,9 +543,7 @@ func capsReplay(lb *legBlocks, i int, o burstOpts, caps []int, rec [][]int64, wf
 			continue
 		}
 		mine := append([]int64(nil), rec[i]...)
-		for k := range mine {
-			mine[k] += t.Wire[k]
-		}
+		t.AddWire(mine)
 		both := all(mine)
 		wire := t.In[2].AddedWire + t.Out[2].AddedWire
 		p999 := tracejoin.Rates(mine, 100).P999

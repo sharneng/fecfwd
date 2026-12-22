@@ -105,6 +105,10 @@ func main() {
 	case "dump":
 		err = dump(files)
 	case "join", "stats":
+		if *window <= 0 {
+			err = fmt.Errorf("-window %v: want a positive duration", *window)
+			break
+		}
 		err = join(files, pairs, *grace, *csv, cmd == "stats", *window, nil)
 	case "floor":
 		list := func(name, v string) []int {
@@ -365,7 +369,7 @@ func (rp *replay) anyEps() bool {
 	return false
 }
 
-func join(files []string, explicit []string, grace time.Duration, csvPath string, stats bool, window time.Duration, floors *replay) error {
+func join(files []string, explicit []string, grace time.Duration, csvPath string, stats bool, window time.Duration, floors *replay) (err error) {
 	sets, err := tracejoin.Load(files)
 	if err != nil {
 		return err
@@ -380,16 +384,26 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 			fmt.Printf("  candidate tx %s\n", c)
 		}
 	}
-	var cw *bufio.Writer
+	var cw *packetCSV
 	if csvPath != "" {
 		f, err := os.Create(csvPath)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
-		cw = bufio.NewWriter(f)
-		defer cw.Flush()
-		fmt.Fprintln(cw, "leg,direction,tx_us,seq,idx,parity,len,outcome,rx_us,delay_var_us,fec_judged,unrecovered")
+		bw := bufio.NewWriter(f)
+		if cw, err = newPacketCSV(bw); err != nil {
+			return err
+		}
+		defer func() {
+			ferr := cw.flush()
+			if ferr == nil {
+				ferr = bw.Flush()
+			}
+			if ferr != nil && err == nil {
+				err = fmt.Errorf("-csv %s: %w", csvPath, ferr)
+			}
+		}()
 	}
 	totals := map[string]*legTotal{}
 	var legs []string
@@ -443,7 +457,11 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 			r.Reports, r.ReportsRx, r.Adapts, r.TXGaps, r.RXGaps)
 		if stats {
 			fmt.Printf("   %-26s %9s %9s %9s %9s %10s %10s %6s\n", "window (UTC)", "sent", "lost", "unknown", "late", "loss", "unrecov", "run")
-			for _, w := range r.Windows(window.Microseconds()) {
+			ws, err := r.Windows(window.Microseconds())
+			if err != nil {
+				return fmt.Errorf("%s: %v", h.Leg, err)
+			}
+			for _, w := range ws {
 				s := 0
 				for _, c := range w.Count {
 					s += c
@@ -466,21 +484,8 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 			totals[lk].add(fs)
 		}
 		if cw != nil {
-			ref := int64(0)
-			if len(r.Packets) > 0 {
-				ref = r.Packets[0].TX
-			}
-			for _, pk := range r.Packets {
-				dv := ""
-				if pk.RX != 0 {
-					dv = fmt.Sprint(pk.RX - pk.TX - r.MinDelay - int64(r.DriftPPM*float64(pk.TX-ref)/1e6))
-				}
-				rx := ""
-				if pk.RX != 0 {
-					rx = fmt.Sprint(pk.RX)
-				}
-				fmt.Fprintf(cw, "%s,%s,%d,%d,%d,%t,%d,%s,%s,%s,%t,%t\n", h.Leg, h.Dir, pk.TX, pk.Seq, pk.Idx, pk.Parity, pk.Len,
-					pk.Outcome, rx, dv, pk.Judged, pk.Unrecovered)
+			if err := cw.write(h.Leg, h.Dir, r); err != nil {
+				return err
 			}
 		}
 	}

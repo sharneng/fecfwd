@@ -112,7 +112,7 @@ func consistent(t *testing.T, r *Result) {
 		}
 	}
 	win := 0
-	for _, w := range r.Windows(1_000_000) {
+	for _, w := range mustWindows(t, r, 1_000_000) {
 		win += w.DataUnrecov
 	}
 	f := Floor(r, Setting{BK: 20, Max: 20}, BothLost)
