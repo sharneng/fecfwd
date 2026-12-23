@@ -1173,6 +1173,14 @@ func reapIdle(mu *sync.Mutex, sessions *sessionTable, now int64) {
 	sessions.collectClosed()
 }
 
+// decLine is the stats line's decoder counters. rx-limited counts blocks whose repair the
+// receive buffer limit stopped: evicted (a packet could not be kept) or skipped (the missing
+// shards did not fit).
+func decLine(c dcount) string {
+	return fmt.Sprintf(" delivered %d rebuilt %d dups %d stale %d bad %d codec-limited %d rx-limited %d (evict %d skip %d)",
+		c.delivered, c.rebuilt, c.dups, c.stale, c.bad, c.codecLimited, c.rxLimited(), c.rxEvict, c.rxSkip)
+}
+
 // stats logs the counters every -stats. dec returns the decoder counters (on a server,
 // summed over its live and reaped sessions) and the number of sessions (-1 on a client).
 func stats(dec func() (dcount, int)) {
@@ -1183,7 +1191,7 @@ func stats(dec func() (dcount, int)) {
 	for range time.Tick(*fStats) {
 		s := fmt.Sprintf("in %d out %d encoded %d short-blocks %d oversize %d", ctr.in.Load(), ctr.out.Load(), ctr.enc.Load(), ctr.flushed.Load(), ctr.oversize.Load())
 		c, n := dec()
-		s += fmt.Sprintf(" delivered %d rebuilt %d dups %d stale %d bad %d codec-limited %d", c.delivered, c.rebuilt, c.dups, c.stale, c.bad, c.codecLimited)
+		s += decLine(c)
 		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d peer-target accepted %d pending %d rejected %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load(), peerT.accepted.Load(), peerT.pending.Load(), peerT.rejected.Load())
 		if n >= 0 {
 			s += fmt.Sprintf(" sessions %d session-limited %d session-rate-limited %d", n, ctr.sessionLimited.Load(), ctr.sessionRateLimited.Load())

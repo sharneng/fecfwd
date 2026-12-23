@@ -59,8 +59,8 @@ func randSize(i int) int { return 40 + rand.IntN(1360) }
 
 func TestNoLoss(t *testing.T) {
 	sent, got, d := run(t, 20, 10, 1000, randSize, func(uint32, int) bool { return false })
-	if len(got) != len(sent) || d.rebuilt != 0 {
-		t.Fatalf("sent %d got %d rebuilt %d", len(sent), len(got), d.rebuilt)
+	if len(got) != len(sent) || d.rebuilt != 0 || d.counts().rxLimited() != 0 {
+		t.Fatalf("sent %d got %d rebuilt %d rx-limited %d", len(sent), len(got), d.rebuilt, d.counts().rxLimited())
 	}
 }
 
@@ -99,6 +99,9 @@ func TestUpToMLossesPerBlock(t *testing.T) {
 		if len(got) != len(sent) {
 			t.Fatalf("%d:%d: extra payloads", k, m)
 		}
+		if n := d.counts().rxLimited(); n != 0 {
+			t.Fatalf("%d:%d: rx-limited %d under the default limits", k, m, n)
+		}
 		t.Logf("%d:%d rebuilt %d of %d, bad %d", k, m, d.rebuilt, len(sent), d.bad)
 	}
 }
@@ -113,8 +116,8 @@ func TestRandomLoss(t *testing.T) {
 	}
 	res := 1 - float64(len(got))/float64(len(sent))
 	t.Logf("20:10 at 15%% loss: residual %.3f%%, rebuilt %d, bad %d", 100*res, d.rebuilt, d.bad)
-	if res > 0.01 || d.bad != 0 {
-		t.Fatalf("residual %.3f%%, bad %d", 100*res, d.bad)
+	if res > 0.01 || d.bad != 0 || d.counts().rxLimited() != 0 {
+		t.Fatalf("residual %.3f%%, bad %d, rx-limited %d", 100*res, d.bad, d.counts().rxLimited())
 	}
 }
 
@@ -416,7 +419,7 @@ func TestReorderNoParity(t *testing.T) {
 			}
 			dp.release()
 		}
-		if got != count || d.stale != 0 || d.dups != 0 {
+		if got != count || d.stale != 0 || d.dups != 0 || d.counts().rxLimited() != 0 {
 			t.Fatalf("late by %d packets: delivered %d of %d, stale %d, dups %d", late, got, count, d.stale, d.dups)
 		}
 	}
