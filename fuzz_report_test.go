@@ -193,7 +193,7 @@ func fuzzOneReport(t *testing.T, r *fuzzIn, a *adapt, p *peerTarget, buf []byte,
 		buf[0] = []byte{tReport, tReportT}[typ>>7]
 	}
 	if nb := r.byte(); nb != 0 { // a length that may not match the type
-		n = int(nb) % (reportMax + 1)
+		n = int(nb) % (reportMax + 9) // past either report length too
 	}
 	copy(buf[1:7], r.bytes(6))
 	buf[7], buf[8], buf[9] = r.byte(), r.byte(), r.byte()
@@ -211,13 +211,15 @@ func fuzzOneReport(t *testing.T, r *fuzzIn, a *adapt, p *peerTarget, buf []byte,
 	binary.BigEndian.PutUint64(buf[10:18], g)
 	binary.BigEndian.PutUint32(buf[18:22], s)
 
-	before := snapPeer(p)
-	if isReport(buf, n) { // as the receive loops do: anything else isn't a report
-		a.report(buf, now)
-	}
-	p.report(buf, n, now)
+	before, aBefore := snapPeer(p), snapAdapt(a)
+	routeReport(a, p, buf, n, now)
 	after := snapPeer(p)
 
+	if wire := wireReport(buf, n); isReport(buf, n) != wire {
+		t.Fatalf("type %#x length %d: isReport %v, wire format says %v", buf[0], n, !wire, wire)
+	} else if !wire && snapAdapt(a) != aBefore {
+		t.Fatalf("type %#x length %d is no report, but changed the controller: %+v -> %+v", buf[0], n, aBefore, snapAdapt(a))
+	}
 	if n != reportTLen || buf[0] != tReportT {
 		if after != before {
 			t.Fatalf("type %#x length %d reached the peer target: %+v -> %+v", buf[0], n, before, after)
@@ -282,6 +284,39 @@ func fuzzOneReport(t *testing.T, r *fuzzIn, a *adapt, p *peerTarget, buf []byte,
 	}
 }
 
+// wireReport is the report wire format, written out independently of isReport: a tReport is
+// exactly reportLen (7) bytes, a tReportT exactly reportTLen (22). Anything else is not a
+// report: it reaches neither the controller nor the peer target.
+func wireReport(b []byte, n int) bool {
+	return n == 7 && b[0] == 0xA7 || n == 22 && b[0] == 0xA8
+}
+
+// routeReport gives a received datagram to a and p as the receive loops do (main.go, the client
+// and server decode loops): isReport admits it, the controller takes its counters, and the peer
+// target judges its metadata (only a tReportT carries any).
+func routeReport(a *adapt, p *peerTarget, b []byte, n int, now time.Time) {
+	if isReport(b, n) {
+		a.report(b, now)
+		p.report(b, n, now)
+	}
+}
+
+// adaptSnap is the controller's state, comparable.
+type adaptSnap struct {
+	cur        int32
+	last       int64
+	floor      int
+	floorAt    time.Time
+	uAcc, dAcc float64
+	fb         fm.Feedback
+	short      *shortTable
+}
+
+func snapAdapt(a *adapt) adaptSnap {
+	return adaptSnap{cur: a.cur.Load(), last: a.last.Load(), floor: a.floor, floorAt: a.floorAt,
+		uAcc: a.uAcc, dAcc: a.dAcc, fb: *a.fb, short: a.short.Load()}
+}
+
 func fuzzAdaptInvariants(t *testing.T, a *adapt, now time.Time) {
 	in := func(what string, m int) {
 		if m < a.min || m > a.max {
@@ -312,6 +347,77 @@ func fuzzPeerInvariants(t *testing.T, p *peerTarget) {
 	}
 	if !s.shown.valid() || s.shown.gen != gen || s.shown.seq != s.curSeq || (!s.tun && s.cand != 0) {
 		t.Fatalf("shown target %+v: %+v", s.shown, s)
+	}
+}
+
+// TestReportWireRejection: a datagram that is not a report by the wire format (wrong type, or a
+// report type at any other length) changes neither the controller nor the peer target; a
+// report changes the controller, and only a tReportT reaches the peer target, which judges its
+// metadata on its own (a refused target still leaves the controller's counters taken).
+func TestReportWireRejection(t *testing.T) {
+	a := newAdapt(20, 0, 10, defaultTarget)
+	a.useShortTable(0.01, fuzzShortTable(20, 10))
+	p := &peerTarget{}
+	now := time.Unix(1_800_000_000, 0)
+	buf := make([]byte, reportMax+8)
+	fill := func(typ byte, e uint16, gen uint64, t int) {
+		clear(buf)
+		buf[0] = typ
+		binary.BigEndian.PutUint16(buf[1:3], e)
+		binary.BigEndian.PutUint16(buf[3:5], e/10) // 10% lost: a sample moves the estimate
+		buf[7], buf[8], buf[9] = byte(t), 20, 10
+		binary.BigEndian.PutUint64(buf[10:18], gen)
+		binary.BigEndian.PutUint32(buf[18:22], uint32(e))
+	}
+	e := uint16(100)
+	report := func() { // a real report, so the controller has a baseline and an estimate
+		e += 100
+		now = now.Add(100 * time.Millisecond)
+		fill(tReport, e, 0, 0)
+		routeReport(a, p, buf, reportLen, now)
+	}
+	report()
+	report()
+	if !a.fb.Valid() || a.short.Load() == nil {
+		t.Fatal("controller has no estimate to keep")
+	}
+	for _, typ := range []byte{tReport, tReportT, tData, tParity, 0, 0xA6, 0xA9, 0xff} {
+		for n := 0; n <= reportMax+8; n++ {
+			report()
+			e += 100 // counters that would move the estimate if taken
+			now = now.Add(100 * time.Millisecond)
+			fill(typ, e, 7, 4)
+			aBefore, pBefore := snapAdapt(a), snapPeer(p)
+			routeReport(a, p, buf, n, now)
+			aAfter, pAfter := snapAdapt(a), snapPeer(p)
+			switch {
+			case !wireReport(buf, n):
+				if isReport(buf, n) || aAfter != aBefore || pAfter != pBefore {
+					t.Fatalf("type %#x length %d: not a report, but taken (controller %v, peer target %v)",
+						typ, n, aAfter != aBefore, pAfter != pBefore)
+				}
+			case aAfter.last != now.UnixNano() || aAfter.fb == aBefore.fb:
+				t.Fatalf("type %#x length %d: report not taken by the controller", typ, n)
+			case typ == tReport && pAfter != pBefore:
+				t.Fatalf("tReport changed the peer target: %+v -> %+v", pBefore, pAfter)
+			case typ == tReportT && pAfter.accepted+pAfter.pending == pBefore.accepted+pBefore.pending:
+				t.Fatalf("valid tReportT not taken by the peer target: %+v -> %+v", pBefore, pAfter)
+			}
+		}
+	}
+	// Metadata the peer target refuses (t over max) is still a report: the controller takes its
+	// counters, and the peer target counts a rejection and changes nothing else.
+	report()
+	e += 100
+	now = now.Add(100 * time.Millisecond)
+	fill(tReportT, e, 7, 11)
+	aBefore, pBefore := snapAdapt(a), snapPeer(p)
+	routeReport(a, p, buf, reportTLen, now)
+	aAfter, pAfter := snapAdapt(a), snapPeer(p)
+	want := pBefore
+	want.rej++
+	if aAfter.last != now.UnixNano() || aAfter.fb == aBefore.fb || pAfter != want {
+		t.Fatalf("refused target: controller taken %v, peer target %+v -> %+v", aAfter.last == now.UnixNano(), pBefore, pAfter)
 	}
 }
 
