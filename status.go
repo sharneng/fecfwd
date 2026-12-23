@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -17,6 +18,10 @@ import (
 // wire totals' lock, never across I/O, so a slow reader or a slow disk can't hold up packet
 // handling.
 var fStatus = flag.String("status", "", "every 100 ms, write counters as one key=value line to this file (temp file + rename; empty: off)")
+
+// -status-optional (issue #62): a failed first write is logged, not fatal, so telemetry can never
+// stop a working tunnel; the writer keeps retrying every statusEvery.
+var fStatusOptional = flag.Bool("status-optional", false, "with -status: if the first write fails, log it and keep forwarding (and retrying) instead of exiting")
 
 const statusEvery = 100 * time.Millisecond
 
@@ -103,6 +108,8 @@ type status struct {
 	obs                             bool
 	obsCredit, obsAge, obsSize      uint64 // released packets by reason
 	obsLate, obsBacklog, obsClipped uint64 // late packets (wait > -pace-delay); backlog ns; clipped credit bytes
+	// peer_* (issue #62): the peer's last accepted target report; nil: none shown.
+	peer *peerMeta
 }
 
 // snapshot reads the counters and gauges. now is the monotonic clock (monoNow) for the queue age.
@@ -121,19 +128,12 @@ func snapshotAt(now int64, wall time.Time) status {
 		st.obsCredit, st.obsAge, st.obsSize = octr.funded.Load(), octr.age.Load(), octr.size.Load()
 		st.obsLate, st.obsBacklog, st.obsClipped = sctr.late.Load(), octr.backlogNS.Load(), octr.clipped.Load()
 	}
-	st.parK, st.parMax, st.parTarget = parProf.k, parProf.max, parProf.max
-	adaptive := 0
+	st.parK, st.parMax = parProf.k, parProf.max
+	st.peer = peerT.shown.Load()
 	senders.Lock()
 	st.sessions = len(senders.set)
+	st.parTarget = parTargetLocked(wall)
 	for s := range senders.set {
-		if parProf.adaptive && s.a != nil {
-			// The highest across sessions: the status line and the shaper class are per
-			// process, and each server session has its own controller.
-			if t := s.a.target(wall); adaptive == 0 || t > st.parTarget {
-				st.parTarget = t
-			}
-			adaptive++
-		}
 		b, at, any := s.queue()
 		st.queueBytes += b
 		if any {
@@ -178,6 +178,15 @@ func (s *status) line() []byte {
 	kv("par_target", int64(s.parTarget))
 	kv("par_k", int64(s.parK))
 	kv("par_max", int64(s.parMax))
+	if p := s.peer; p != nil {
+		kv("peer_par_target", int64(p.t))
+		kv("peer_par_k", int64(p.k))
+		kv("peer_par_max", int64(p.max))
+		b = append(b, " peer_gen="...)
+		b = fmt.Appendf(b, "%016x", p.gen)
+		ku("peer_seq", uint64(p.seq))
+		kv("peer_report_age_ns", max(s.time-p.at, 0))
+	}
 	if s.obs {
 		ku("pace_credit_pkts", s.obsCredit)
 		ku("pace_age_pkts", s.obsAge)
@@ -240,19 +249,29 @@ func (w *statusWriter) replace(b []byte) error {
 	return err
 }
 
-// statusStart checks -status and starts its writer.
-func statusStart() {
-	if *fStatus == "" {
-		return
+// statusStart starts -status's writer for path (empty: off) until stop is closed (nil: never).
+// A failed first write is an error, unless optional (-status-optional): then write has logged it,
+// and forwarding goes on while the writer keeps trying.
+func statusStart(path string, optional bool, stop <-chan struct{}) error {
+	if path == "" {
+		return nil
 	}
-	w := newStatusWriter(*fStatus, time.Now())
-	if err := w.writeNow(); err != nil {
-		log.Fatalf("-status %s: %v", *fStatus, err)
+	w := newStatusWriter(path, time.Now())
+	if err := w.writeNow(); err != nil && !optional {
+		return fmt.Errorf("-status %s: %w", path, err)
 	}
-	log.Printf("status: %s every %v", *fStatus, statusEvery)
+	log.Printf("status: %s every %v", path, statusEvery)
 	go func() {
-		for range time.Tick(statusEvery) {
-			w.writeNow()
+		tk := time.NewTicker(statusEvery)
+		defer tk.Stop()
+		for {
+			select {
+			case <-tk.C:
+				w.writeNow()
+			case <-stop:
+				return
+			}
 		}
 	}()
+	return nil
 }

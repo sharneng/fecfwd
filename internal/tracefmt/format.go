@@ -314,7 +314,8 @@ func (r *Record) Hole() (from, to int64, ok bool) {
 	return t - int64(r.B), t - 1000*(int64(r.H0)<<8|int64(r.H1)), true
 }
 
-// PutReport makes a report record from the 7-byte report packet rep.
+// PutReport makes a report record from report packet rep: its counters, rep[1:7], which a
+// tReport and fecfwd's longer tReportT (issue #62) share. The target metadata isn't recorded.
 func PutReport(kind byte, rep []byte, t uint32) Record {
 	var b [RecordLen]byte
 	b[0] = kind

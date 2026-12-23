@@ -4,7 +4,7 @@ package main
 // accounting, fec.go) and sends it back in report packets; the sender picks the parity per
 // block within [min, max] from them. See https://github.com/sharneng/fecfwd/issues/1.
 //
-// Report packet, 7 bytes: deliberately shorter than the 8-byte header, so versions before
+// Report packet (tReportT, a longer form with the sender's target: reportmeta.go), 7 bytes: deliberately shorter than the 8-byte header, so versions before
 // adaptive FEC drop it without touching their decoder (with -k their unwrap rejects it as
 // too short; without -k packet() counts it as bad).
 //
@@ -50,8 +50,6 @@ func (d *decoder) encodeReport(b []byte) int {
 	binary.BigEndian.PutUint16(b[5:7], uint16(d.unrecovered-d.lateData))
 	return reportLen
 }
-
-func isReport(b []byte, n int) bool { return n == reportLen && b[0] == tReport }
 
 // Totals over all adaptive encoders, per data packet, for the stats line.
 var actr struct{ pkts, msum, atMin, atMax atomic.Uint64 }
