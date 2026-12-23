@@ -149,7 +149,8 @@ It helps only when packets arrive in bursts, which is when a line is saturated. 
   - `peer_par_target`, `peer_par_k`, `peer_par_max`: the peer's `par_target`, `par_k` and `par_max` as its last accepted report carried them.
   - `peer_gen` (16 hex digits; treat it as an opaque string) and `peer_seq`: that report's generation and sequence.
   - `peer_report_age_ns`: from receiving that report to this line's `time`. It grows while no reports arrive.
-  - The six fields come from one report and appear together. They are absent until a report is accepted, when the peer is an older build or runs without `-report-target`, after a TUN peer restart until its first report, and while an unfamiliar generation is pending (below). A client has one peer; on a server they hold the latest accepted report of any session.
+  - The six fields come from one report and appear together. They are absent until a target report is accepted (the peer is an older build, or has never run with `-report-target`), after a TUN peer restart until its first report, and while an unfamiliar generation is pending (below). A client has one peer; on a server they hold the latest accepted report of any session.
+  - Once shown, the fields stay until something above replaces or hides them. A peer that goes back to 7-byte reports (`-report-target` turned off, or a restart into an older build in UDP mode) leaves the last accepted values in place, with `peer_report_age_ns` growing: a 7-byte report carries no generation and may be delayed, so it can't clear them. The age is the freshness signal: a controller treats values older than its own limit (a few report intervals, e.g. 1 s) as unknown.
 
 #### Reporting the parity target: `-report-target`
 

@@ -542,3 +542,109 @@ func TestReportTClientSends(t *testing.T) {
 		}
 	}
 }
+
+// A receiver takes both report types whatever its data MTU: with -maxpkt 1 (an inner limit of
+// 11 bytes), plain and with -k, a 7- and a 22-byte report arrive whole; data and parity keep
+// their limit (counted oversize).
+func TestReportSmallMaxpkt(t *testing.T) {
+	defer func(o *obfs, mp int) { ob = o; setMaxPayload(mp) }(ob, maxPayload)
+	setMaxPayload(1)
+	if bufSize < reportTLen+obfsOvh+1 {
+		t.Fatalf("bufSize %d: a wrapped tReportT doesn't fit", bufSize)
+	}
+	from := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 9), Port: 4000}
+	for _, key := range []string{"", "secret"} {
+		ob = nil
+		if key != "" {
+			ob = newObfs(key)
+		}
+		freshPeer(t)
+		a := newAdapt(20, 0, 20, defaultTarget)
+		x := &rxPath{d: newDecoder(&pool{}), a: a, rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), ra: from, server: unmapped(from)}
+		x.rw.bw = discard{}
+		wire := func(p []byte) ([]byte, int) {
+			buf := make([]byte, bufSize)
+			if ob != nil {
+				return buf, len(ob.wrap(buf[:0], p))
+			}
+			return buf, copy(buf, p)
+		}
+		send := func(p []byte, now time.Time) {
+			buf, n := wire(p)
+			x.batch([]ipv4.Message{{N: n, Addr: from}}, [][]byte{buf}, now, 0, func([]byte) {}, func(int, bool) bool { return true })
+		}
+		t0 := time.Unix(2e9, 0)
+		send(reportOf(10, 0, 0), t0)
+		send(metaReport(20, 0, 0, 1, 20, 20, 5, 1), t0.Add(reportEvery))
+		send(metaReport(30, 0, 0, 1, 20, 20, 5, 2), t0.Add(2*reportEvery))
+		if a.last.Load() != t0.Add(2*reportEvery).UnixNano() {
+			t.Fatalf("k %q: reports not applied at -maxpkt 1", key)
+		}
+		wantShown(t, "-maxpkt 1", 5, 2, 1, t0.Add(2*reportEvery))
+
+		// A data packet over maxInner (and the report's length) is still refused by unwire.
+		for _, n := range []int{maxInner + 1, reportTLen} {
+			d := make([]byte, n)
+			d[0] = tData
+			over := ctr.oversize.Load()
+			buf, wn := wire(d)
+			if got := unwire(buf, wn); got != -1 || ctr.oversize.Load() != over+1 {
+				t.Fatalf("k %q: %d-byte data packet: unwire %d, oversize +%d", key, n, got, ctr.oversize.Load()-over)
+			}
+		}
+	}
+}
+
+// A zero generation or sequence is invalid: rejected and counted, the tracker untouched; the
+// report's counters still apply.
+func TestPeerTargetZeroIdentity(t *testing.T) {
+	freshPeer(t)
+	t0 := time.Unix(2e9, 0)
+	at := confirm(4, 1, 3, t0)
+	for _, c := range []struct {
+		gen uint64
+		seq uint32
+	}{{0, 9}, {4, 0}, {0, 0}, {6, 0}} {
+		rej := peerT.rejected.Load()
+		recv(c.gen, c.seq, 7, at.Add(time.Second))
+		if peerT.rejected.Load() != rej+1 || peerT.cand != 0 || peerT.cur != 4 || peerT.curSeq != 2 {
+			t.Fatalf("gen %d seq %d: rejected +%d, cand %d cur %d seq %d", c.gen, c.seq, peerT.rejected.Load()-rej, peerT.cand, peerT.cur, peerT.curSeq)
+		}
+		wantShown(t, "invalid identity", 4, 2, 3, at)
+	}
+	freshPeer(t)
+	peerT.follow(0xA)
+	recv(0xA, 0, 1, t0)
+	wantHidden(t, "TUN sequence 0")
+	s := &session{a: newAdapt(20, 0, 20, defaultTarget)}
+	b := metaReport(10, 0, 0, 1, 20, 20, 0, 0)
+	s.takeReport(b, len(b), t0, 0)
+	if s.a.last.Load() != t0.UnixNano() {
+		t.Fatal("counters of a report with invalid identity not applied")
+	}
+}
+
+// The client samples the target when it builds the report, not at the batch's read time: a
+// controller whose reports expired in between reports max.
+func TestReportTSampledAtBuild(t *testing.T) {
+	withReportTarget(t, true)
+	withProf(t, 20, 20, true)
+	a := newAdapt(20, 0, 20, defaultTarget)
+	a.cur.Store(3)
+	last := time.Now().Add(-reportsLost - time.Second)
+	a.last.Store(last.UnixNano())
+	parSender(t, a)
+	from := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 9), Port: 4000}
+	x := &rxPath{d: newDecoder(&pool{}), rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), ra: from, server: unmapped(from)}
+	x.rw.bw = discard{}
+	buf := make([]byte, bufSize)
+	n := copy(buf, pipeWire(1, -1)[0])
+	read := last.Add(time.Millisecond) // the batch's time: the controller's target was still 3
+	x.batch([]ipv4.Message{{N: n, Addr: from}}, [][]byte{buf}, read, 0, func([]byte) {}, func(int, bool) bool { return true })
+	if x.rw.n != 1 {
+		t.Fatalf("%d reports", x.rw.n)
+	}
+	if got := readMeta(x.rw.msgs[0].Buffers[0]).t; got != 20 {
+		t.Fatalf("reported t %d, want max (sampled at build time)", got)
+	}
+}

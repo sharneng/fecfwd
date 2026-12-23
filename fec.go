@@ -57,16 +57,19 @@ const (
 //
 //	maxPayload  plain payload, as WireGuard sends it
 //	maxInner    fecfwd packet: header + 2-byte length + payload (parity carries the length too)
-//	bufSize     per packet buffer: maxInner + worst-case obfuscation growth + 1, so wrap fits
+//	maxRecv     longest inner packet received: maxInner, or a report if longer (a small -maxpkt;
+//	            issue #62: every receiver takes both report types, whatever its data MTU)
+//	bufSize     per packet buffer: maxRecv + worst-case obfuscation growth + 1, so wrap fits
 //	            and any datagram longer than the limits (or truncated to the buffer) shows as too long
-var maxPayload, maxInner, bufSize int
+var maxPayload, maxInner, maxRecv, bufSize int
 
 func init() { setMaxPayload(defaultMaxPayload) }
 
 func setMaxPayload(n int) {
 	maxPayload = n
 	maxInner = hdrLen + 2 + n
-	bufSize = maxInner + obfsOvh + 1
+	maxRecv = max(maxInner, reportMax)
+	bufSize = maxRecv + obfsOvh + 1
 }
 
 // receiveBudget is shared by the UDP server's decoders under the server lock.

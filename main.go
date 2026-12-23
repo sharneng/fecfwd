@@ -318,17 +318,22 @@ func (w *writer) add(b []byte, to net.Addr) {
 // unwire turns a received wire packet into the plain inner packet; -1: not ours, or too long.
 func unwire(buf []byte, n int) int {
 	if ob == nil {
-		if n > maxInner {
+		if n > maxInner && !isReport(buf, n) {
 			ctr.oversize.Add(1)
 			return -1
 		}
 		return n
 	}
-	if n > maxInner+obfsOvh {
+	if n > maxRecv+obfsOvh {
 		ctr.oversize.Add(1)
 		return -1
 	}
-	return ob.unwrap(buf, n)
+	n = ob.unwrap(buf, n)
+	if n > maxInner && !isReport(buf, n) { // data and parity keep their limit
+		ctr.oversize.Add(1)
+		return -1
+	}
+	return n
 }
 
 func (w *writer) flush() {
@@ -858,7 +863,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 		}
 	}
 	if got && now.Sub(x.lastRep) >= reportEvery {
-		x.rw.add(x.rb[:buildReport(d, x.rb, now)], x.ra)
+		x.rw.add(x.rb[:buildReport(d, x.rb, time.Now())], x.ra) // the target as of now, not the batch's read
 		rxs.traceReport(tf.KReportTx, x.rb, tnow)
 		x.lastRep = now
 	}
@@ -1112,7 +1117,7 @@ func server(k, mmin, mmax int) {
 		}
 		for _, s := range reporting {
 			if tnow.Sub(s.lastRep) >= reportEvery {
-				rw.add(rb[:buildReport(s.d, rb, tnow)], s.peer)
+				rw.add(rb[:buildReport(s.d, rb, time.Now())], s.peer) // the target as of now, not the batch's read
 				s.rx.traceReport(tf.KReportTx, rb, ttr)
 				rw.flush() // rb is reused: one report per send (without -k, add keeps a reference)
 				s.lastRep = tnow

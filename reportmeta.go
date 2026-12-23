@@ -92,6 +92,7 @@ func parTargetLocked(wall time.Time) int {
 }
 
 // buildReport writes the decoder's report into b: a tReportT with -report-target, else tReport.
+// now samples the target: the time the report is built, not when the batch that triggered it was read.
 func buildReport(d *decoder, b []byte, now time.Time) int {
 	n := d.encodeReport(b)
 	if !*fReportTarget {
@@ -127,8 +128,9 @@ func readMeta(b []byte) peerMeta {
 		gen: binary.BigEndian.Uint64(b[10:18]), seq: binary.BigEndian.Uint32(b[18:22])}
 }
 
+// valid: the -f limits, a nonzero generation and a sequence from 1.
 func (m *peerMeta) valid() bool {
-	return m.k >= 2 && m.t <= m.max && m.k+m.max <= maxShards
+	return m.k >= 2 && m.t <= m.max && m.k+m.max <= maxShards && m.gen != 0 && m.seq != 0
 }
 
 // peerTarget accepts the peer's target reports (issue #62 part 2). Process-wide: a client has
