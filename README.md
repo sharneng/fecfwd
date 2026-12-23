@@ -343,12 +343,13 @@ bench/ab.sh v0.3.0 main              # full: 5 runs per case, 60 s each, then a 
 - `mixed`: hub A with spoke B and the reverse, each without and with `-report-target` on the B side.
 - `soak`: 2 h (`SOAK_DUR`) of `SOAK_CASE` under `night-bad`, sampling RSS every minute.
 - `SCENARIOS`, `PROFILES`, `STEADY_CASES`, `RUNS` and `DUR` select a subset.
-- Before the first run, the script writes `OUT/plan`: the mode, any of those settings (and `SOAK*`) set in the environment, and one line per planned run. The soak is planned once per label.
+- `OUT` must be new or empty: the script refuses one with files in it, so old runs can't be reported under a new plan.
+- Before the first run, the script writes `OUT/plan`: an ID, the mode, any of those settings (and `SOAK*`) set in the environment, one line per planned run with its duration, and a closing `end N`. Every run's `meta` carries the plan's ID. The soak is planned once per label.
 
 **Reading the report**
 - There is one table per scenario.
 - Each figure is the median over the runs, with [min–max] when there is more than one run.
-- The report is checked against the plan. Every planned scenario, case and label gets a row and a check, including those with no runs, so a stopped or partial matrix shows as INCOMPLETE. A subset run says so at the top, with the settings that narrowed it. Without a plan, every check is INCOMPLETE.
+- The report is checked against the plan. Every planned scenario, case and label gets a row and a check, including those with no runs, so a stopped or partial matrix shows as INCOMPLETE. A subset run says so at the top, with the settings that narrowed it. A run counts only if its number, duration, mode and plan ID match its planned entry. A missing, empty or unfinished plan makes every check INCOMPLETE.
 - A summary line counts the checks that pass, FAIL and are INCOMPLETE. In `MODE=quick`, the report is marked as a smoke check, not the release gate.
 - Columns:
   - throughput, plus the UDP flow's own loss and longest gap;

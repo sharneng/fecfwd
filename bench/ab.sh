@@ -90,6 +90,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+# A fresh OUT only: old run files beside a new plan could be reported as this run's.
+if [ -e "$OUT" ] && [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then
+    echo "OUT $OUT exists and is not empty: give a new OUT" >&2
+    trap - EXIT
+    exit 2
+fi
+PLAN_ID=$(date +%s)-$$-$RANDOM # every run's meta carries it; the report rejects runs without it
 mkdir -p "$OUT/bin/A" "$OUT/bin/B" "$OUT/keys"
 case $(docker info --format '{{.Architecture}}') in
 aarch64 | arm64) arch=arm64 ;;
@@ -208,7 +215,7 @@ run_case() {
     local leg=${lt%-*} traffic=${lt#*-} dur=$DUR runs=$RUNS
     [ "$sc" = soak ] && dur=$SOAK_DUR && runs=1
     if [ -n "${PLAN:-}" ]; then
-        echo "run $sc $cs $lb $n $dur" >>"$OUT/plan"
+        echo "run $sc $cs $lb $n $dur" >>"$OUTPLAN"
         return
     fi
     local d=/out/$sc/$cs/$lb/run$n hd
@@ -242,6 +249,7 @@ profile=$prof
 seconds=$dur
 mode=$MODE
 runs_expected=$runs
+plan_id=$PLAN_ID
 leg=$leg
 action=$action
 baseline=steady-$BASE
@@ -368,8 +376,12 @@ done
 
 # The plan: every run this invocation will make. The report checks against it, so a stopped or
 # partial matrix can't look complete.
-printf 'mode=%s\nsubset=%s\n' "$MODE" "$SUBSET" >"$OUT/plan"
+# Written to a temporary file and renamed once complete; "end N" closes it.
+printf 'id=%s\nmode=%s\nsubset=%s\n' "$PLAN_ID" "$MODE" "$SUBSET" >"$OUT/plan.tmp"
+OUTPLAN=$OUT/plan.tmp
 PLAN=1 matrix
+echo "end $(grep -c '^run ' "$OUT/plan.tmp")" >>"$OUT/plan.tmp"
+mv "$OUT/plan.tmp" "$OUT/plan"
 echo "results: $OUT ($(grep -c '^run ' "$OUT/plan") runs planned)"
 matrix
 

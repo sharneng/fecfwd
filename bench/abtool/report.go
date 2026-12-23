@@ -109,7 +109,7 @@ func report(args []string) {
 	}
 	switch {
 	case !pl.ok:
-		fmt.Fprintf(w, "**No run plan (OUT/plan): every check is INCOMPLETE,** and missing rows can't be listed. Runs found: %d.\n\n", found)
+		fmt.Fprintf(w, "**%s (OUT/plan): every check is INCOMPLETE,** and missing rows can't be listed. Runs found: %d.\n\n", pl.why, found)
 	case pl.subset != "":
 		fmt.Fprintf(w, "**Subset run:** %s. Runs planned: %d; found: %d.\n\n", pl.subset, pl.total, found)
 	default:
@@ -158,32 +158,57 @@ func report(args []string) {
 	}
 }
 
-// plan is what the harness set out to run (OUT/plan): the runs per scenario/case/label.
+// plan is what the harness set out to run (OUT/plan): an ID that every run's meta carries, the
+// mode, and each run with its window. It is ok only when complete: an id, a mode, at least one
+// run, no duplicate, and the closing "end N" with N the number of runs.
 type plan struct {
-	ok           bool
-	mode, subset string
-	runs         map[string]int // "scenario/case/label" → runs
-	total        int
+	ok               bool
+	why              string // when not ok
+	id, mode, subset string
+	runs             map[string]int    // "scenario/case/label" → runs
+	secs             map[string]string // "scenario/case/label/N" → seconds
+	total            int
 }
 
 func loadPlan(dir string) plan {
-	p := plan{runs: map[string]int{}}
+	p := plan{runs: map[string]int{}, secs: map[string]string{}}
 	b, err := os.ReadFile(filepath.Join(dir, "plan"))
 	if err != nil {
+		p.why = "no run plan"
 		return p
 	}
-	p.ok = true
+	end := -1
 	for _, l := range strings.Split(string(b), "\n") {
 		f := strings.Fields(l)
 		switch {
+		case strings.HasPrefix(l, "id="):
+			p.id = strings.TrimPrefix(l, "id=")
 		case strings.HasPrefix(l, "mode="):
 			p.mode = strings.TrimPrefix(l, "mode=")
 		case strings.HasPrefix(l, "subset="):
 			p.subset = strings.TrimPrefix(l, "subset=")
-		case len(f) >= 4 && f[0] == "run": // run SCENARIO CASE LABEL N SECONDS
-			p.runs[f[1]+"/"+f[2]+"/"+f[3]]++
+		case len(f) == 6 && f[0] == "run": // run SCENARIO CASE LABEL N SECONDS
+			k := f[1] + "/" + f[2] + "/" + f[3]
+			if _, dup := p.secs[k+"/"+f[4]]; dup {
+				p.why = "duplicate run in the plan: " + k + " run " + f[4]
+				return p
+			}
+			p.secs[k+"/"+f[4]] = f[5]
+			p.runs[k]++
 			p.total++
+		case len(f) == 2 && f[0] == "end":
+			end, _ = strconv.Atoi(f[1])
 		}
+	}
+	switch {
+	case p.id == "" || p.mode == "":
+		p.why = "run plan without id or mode"
+	case p.total == 0:
+		p.why = "run plan lists no runs"
+	case end != p.total:
+		p.why = fmt.Sprintf("run plan incomplete (end %d, %d runs)", end, p.total)
+	default:
+		p.ok = true
 	}
 	return p
 }
@@ -572,28 +597,38 @@ func (e *evidence) need(ok bool, what string) {
 	}
 }
 
-// runsOK requires every planned run, each with metadata that agrees with the plan, a valid
-// traffic result over the run's window, and the counters every version logs.
+// runsOK requires every planned run, each one the plan lists (by run number, plan id, mode and
+// window), with a valid traffic result over that window and the counters every version logs.
 func (e *evidence) runsOK(pl plan, sc, cs, lb string, rs []run) {
-	want := pl.runs[sc+"/"+cs+"/"+lb]
+	k := sc + "/" + cs + "/" + lb
+	want := pl.runs[k]
 	switch {
 	case !pl.ok:
-		e.need(false, "no run plan")
+		e.need(false, pl.why)
 	case want == 0:
 		e.need(false, lb+": not in the plan")
-	default:
-		e.need(len(rs) >= want, fmt.Sprintf("%s: %d of %d runs", lb, len(rs), want))
 	}
+	good, seen := 0, map[string]bool{}
 	for i, r := range rs {
-		n, err := strconv.Atoi(r.meta["runs_expected"])
-		e.need(err == nil && (!pl.ok || n == want), fmt.Sprintf("%s run %d runs_expected %q", lb, i+1, r.meta["runs_expected"]))
-		e.need(r.trafficErr == "", fmt.Sprintf("%s run %d traffic", lb, i+1))
+		id := fmt.Sprintf("%s run %s", lb, cmp.Or(r.meta["run"], strconv.Itoa(i+1)))
+		secs, planned := pl.secs[k+"/"+r.meta["run"]]
+		ok := pl.ok && planned && r.meta["plan_id"] == pl.id && r.meta["mode"] == pl.mode &&
+			r.meta["seconds"] == secs && r.meta["runs_expected"] == strconv.Itoa(want) && !seen[r.meta["run"]]
+		seen[r.meta["run"]] = true
+		e.need(!pl.ok || ok, id+" does not match the plan")
+		if ok {
+			good++
+		}
+		e.need(r.trafficErr == "", id+" traffic")
 		for _, k := range []string{"expected", "delivered", "rebuilt", "unrecovered", "bad", "reports"} {
 			e.need(!math.IsNaN(get(r.spoke, k)), fmt.Sprintf("%s run %d spoke %s", lb, i+1, k))
 		}
 		for _, k := range []string{"delivered", "bad", "reports"} {
 			e.need(!math.IsNaN(get(r.hub, k)), fmt.Sprintf("%s run %d hub %s", lb, i+1, k))
 		}
+	}
+	if pl.ok && want > 0 {
+		e.need(good == want, fmt.Sprintf("%s: %d of %d runs", lb, good, want))
 	}
 }
 

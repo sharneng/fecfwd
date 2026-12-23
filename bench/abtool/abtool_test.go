@@ -156,7 +156,8 @@ func TestBitset(t *testing.T) {
 func good(mbps, unrec float64) run {
 	return run{
 		mbps: mbps,
-		meta: map[string]string{"runs_expected": "1", "baseline": "steady-x", "leg": "udp", "seconds": "100"},
+		meta: map[string]string{"runs_expected": "1", "baseline": "steady-x", "leg": "udp", "seconds": "100",
+			"run": "1", "mode": "full", "plan_id": "t"},
 		spoke: map[string]float64{"expected": 1500, "delivered": 990 - unrec, "rebuilt": 10, "unrecovered": unrec,
 			"bad": 0, "reports": 50, "codec-limited": 0, "rx-limited": 0},
 		hub: map[string]float64{"delivered": 10, "bad": 0, "reports": 50, "codec-limited": 0, "rx-limited": 0,
@@ -190,6 +191,7 @@ func TestVerdictLimitAnyRun(t *testing.T) {
 	for i := range 5 {
 		ra, rb := good(100, 10), good(100, 10)
 		ra.meta["runs_expected"], rb.meta["runs_expected"] = "5", "5"
+		ra.meta["run"], rb.meta["run"] = strconv.Itoa(i+1), strconv.Itoa(i+1)
 		if i == 4 {
 			rb.spoke["rx-limited"] = 1
 		}
@@ -363,14 +365,18 @@ func TestSoakVerdict(t *testing.T) {
 
 // planFor is the plan the runs' metadata describes: each observed row with its runs_expected.
 func planFor(all map[string]map[string]map[string][]run) plan {
-	pl := plan{ok: true, mode: "full", runs: map[string]int{}}
+	pl := plan{ok: true, id: "t", mode: "full", runs: map[string]int{}, secs: map[string]string{}}
 	for sc, cases := range all {
 		for cs, labels := range cases {
 			for lb, rs := range labels {
 				if len(rs) > 0 {
+					k := sc + "/" + cs + "/" + lb
 					n, _ := strconv.Atoi(rs[0].meta["runs_expected"])
-					pl.runs[sc+"/"+cs+"/"+lb] = n
+					pl.runs[k] = n
 					pl.total += n
+					for i := 1; i <= n; i++ {
+						pl.secs[k+"/"+strconv.Itoa(i)] = rs[0].meta["seconds"]
+					}
 				}
 			}
 		}
@@ -379,15 +385,19 @@ func planFor(all map[string]map[string]map[string][]run) plan {
 }
 
 func onePlan(sc, cs, lb string, n int) plan {
-	return plan{ok: true, runs: map[string]int{sc + "/" + cs + "/" + lb: n}, total: n}
+	pl := plan{ok: true, id: "t", mode: "full", runs: map[string]int{sc + "/" + cs + "/" + lb: n}, secs: map[string]string{}, total: n}
+	for i := 1; i <= n; i++ {
+		pl.secs[sc+"/"+cs+"/"+lb+"/"+strconv.Itoa(i)] = "100"
+	}
+	return pl
 }
 
 // TestPlanRows: a planned row with no runs gets a check, and the check is INCOMPLETE (#74
 // re-review: a missing B, label or case vanished from the summary).
 func TestPlanRows(t *testing.T) {
 	d := t.TempDir()
-	os.WriteFile(filepath.Join(d, "plan"), []byte("mode=full\nsubset=\nrun steady-clean udp-udp A 1 60\nrun steady-clean udp-udp B 1 60\n"+
-		"run mixed tun-tcp hubA-spokeB 1 60\nrun soak tun-tcp A 1 7200\nrun soak tun-tcp B 1 7200\n"), 0o644)
+	os.WriteFile(filepath.Join(d, "plan"), []byte("id=t\nmode=full\nsubset=\nrun steady-clean udp-udp A 1 60\nrun steady-clean udp-udp B 1 60\n"+
+		"run mixed tun-tcp hubA-spokeB 1 60\nrun soak tun-tcp A 1 7200\nrun soak tun-tcp B 1 7200\nend 5\n"), 0o644)
 	pl := loadPlan(d)
 	if !pl.ok || pl.total != 5 || pl.mode != "full" || pl.runs["soak/tun-tcp/B"] != 1 {
 		t.Fatalf("plan %+v", pl)
@@ -405,7 +415,7 @@ func TestPlanRows(t *testing.T) {
 	}
 	// no plan: INCOMPLETE even when the runs are there
 	full := map[string]map[string]map[string][]run{"s": {"udp-udp": ab([]run{good(100, 10)}, []run{good(100, 10)})}}
-	if got := verdict(full, plan{}, "s", "udp-udp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**: no run plan") {
+	if got := verdict(full, loadPlan(t.TempDir()), "s", "udp-udp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**: no run plan") {
 		t.Errorf("no plan: %q", got)
 	}
 	// metadata that disagrees with the plan, or is missing
@@ -424,8 +434,8 @@ func TestSoakPlannedOnce(t *testing.T) {
 	r.meta["seconds"], r.meta["runs_expected"] = "7200", "1"
 	r.samples, r.sampleH, r.rssTrend = [2]int{120, 120}, [2]float64{2, 2}, [2]float64{0, 0}
 	r.rssH, r.rssS = 20, 20
-	pl := onePlan("soak", "tun-tcp", "B", 1)
 	all := map[string]map[string]map[string][]run{"soak": {"tun-tcp": {"B": {r}}}}
+	pl := planFor(all)
 	if got := verdict(all, pl, "soak", "tun-tcp", "B"); got != "pass" {
 		t.Fatalf("flat soak: %q", got)
 	}
@@ -467,5 +477,70 @@ func TestReadRunDuration(t *testing.T) {
 		if r := mk(c.meta, c.traffic); (r.trafficErr == "") != c.ok {
 			t.Errorf("%s: traffic error %q", name, r.trafficErr)
 		}
+	}
+}
+
+// TestPlanIntegrity: an empty, unfinished or duplicated plan is not a plan, and a run must match
+// its planned entry by number, window, mode and plan id (#74 re-review: 20 s runs passed a 60 s
+// plan, and an empty plan passed).
+func TestPlanIntegrity(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":      "mode=full\nsubset=\n",
+		"no runs":    "id=t\nmode=full\nsubset=\nend 0\n",
+		"unfinished": "id=t\nmode=full\nsubset=\nrun s udp-udp A 1 100\nrun s udp-udp B 1 100\n",
+		"short end":  "id=t\nmode=full\nsubset=\nrun s udp-udp A 1 100\nrun s udp-udp B 1 100\nend 1\n",
+		"duplicate":  "id=t\nmode=full\nsubset=\nrun s udp-udp A 1 100\nrun s udp-udp A 1 100\nend 2\n",
+		"no id":      "mode=full\nsubset=\nrun s udp-udp A 1 100\nend 1\n",
+	} {
+		d := t.TempDir()
+		os.WriteFile(filepath.Join(d, "plan"), []byte(body), 0o644)
+		pl := loadPlan(d)
+		if pl.ok || pl.why == "" {
+			t.Errorf("%s: accepted (%+v)", name, pl)
+			continue
+		}
+		all := map[string]map[string]map[string][]run{"s": {"udp-udp": ab([]run{good(100, 10)}, []run{good(100, 10)})}}
+		if got := verdict(all, pl, "s", "udp-udp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**: "+pl.why) {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+	d := t.TempDir()
+	os.WriteFile(filepath.Join(d, "plan"), []byte("id=t\nmode=full\nsubset=\nrun s udp-udp A 1 100\nrun s udp-udp B 1 100\nend 2\n"), 0o644)
+	pl := loadPlan(d)
+	if !pl.ok {
+		t.Fatalf("valid plan refused: %s", pl.why)
+	}
+	for name, change := range map[string]func(*run){
+		"matches":      func(*run) {},
+		"duration":     func(r *run) { r.meta["seconds"] = "20" }, // a 20 s run against the plan's 100 s
+		"mode":         func(r *run) { r.meta["mode"] = "quick" },
+		"plan id":      func(r *run) { r.meta["plan_id"] = "old" }, // a run left from another invocation
+		"run number":   func(r *run) { r.meta["run"] = "2" },
+		"runs planned": func(r *run) { r.meta["runs_expected"] = "5" },
+	} {
+		b := good(100, 10)
+		change(&b)
+		all := map[string]map[string]map[string][]run{"s": {"udp-udp": ab([]run{good(100, 10)}, []run{b})}}
+		got := verdict(all, pl, "s", "udp-udp", "B")
+		if (got == "pass") != (name == "matches") {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+	// two run directories that claim the same planned run
+	all := map[string]map[string]map[string][]run{"s": {"udp-udp": ab([]run{good(100, 10)}, []run{good(100, 10), good(100, 10)})}}
+	if got := verdict(all, pl, "s", "udp-udp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**") {
+		t.Errorf("duplicate run: %q", got)
+	}
+	// two planned runs, but both directories claim run 1: run 2 is missing
+	a1, a2 := good(100, 10), good(100, 10)
+	a2.meta["run"] = "2"
+	for _, r := range []*run{&a1, &a2} {
+		r.meta["runs_expected"] = "2"
+	}
+	b1, b2 := good(100, 10), good(100, 10)
+	b1.meta["runs_expected"], b2.meta["runs_expected"] = "2", "2"
+	all = map[string]map[string]map[string][]run{"s": {"udp-udp": ab([]run{a1, a2}, []run{b1, b2})}}
+	if got := verdict(all, planFor(all), "s", "udp-udp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**") {
+		t.Errorf("run 1 twice for runs 1 and 2: %q", got)
 	}
 }
