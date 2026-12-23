@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+# A/B integration harness (issue #73): two whole fecfwd processes, hub and spoke, in two Docker
+# containers, over an impaired network (netem), with production flags, on two versions.
+#
+#   bench/ab.sh A B        A, B: a Linux fecfwd binary, or a git ref to build (e.g. v0.3.0 main)
+#   MODE=quick bench/ab.sh v0.3.0 main
+#
+# MODE=quick: 1 run of each case, 20 s, no soak: checks the harness. MODE=full (the default):
+# RUNS runs of each case, DUR seconds, then the soak. Results and report.md go to OUT
+# (bench/out/ab-<date>/). See README, "A/B harness".
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+
+# ---- settings (environment) ----
+MODE=${MODE:-full}
+if [ "$MODE" = quick ]; then
+    RUNS=${RUNS:-1}; DUR=${DUR:-20}; CHURN_S=${CHURN_S:-5}; SOAK=${SOAK:-0}
+else
+    RUNS=${RUNS:-5}; DUR=${DUR:-60}; CHURN_S=${CHURN_S:-60}; SOAK=${SOAK:-1}
+fi
+SCENARIOS=${SCENARIOS:-"steady restart redial hostile churn mixed"}
+[ "$SOAK" = 1 ] && SCENARIOS="$SCENARIOS soak"
+PROFILES=${PROFILES:-"clean night-bad day overflow"}
+STEADY_CASES=${STEADY_CASES:-"tun-tcp tun-udp udp-udp"}
+BASE=${BASE:-night-bad}             # loss profile of the restart, redial, hostile and mixed scenarios
+CHURN_DUR=${CHURN_DUR:-$((4 * CHURN_S))} # one cycle: clean, night-bad, clean, day
+SOAK_DUR=${SOAK_DUR:-7200}
+SOAK_CASE=${SOAK_CASE:-tun-tcp}
+SOAK_LABELS=${SOAK_LABELS:-"A B"}
+RATE=${RATE:-50}                    # Mbit/s of the UDP flow
+FLOW_BURST=${FLOW_BURST:-1}         # packets back to back (overflow profile: OVERFLOW_BURST)
+OVERFLOW_BURST=${OVERFLOW_BURST:-48}   # tuned on v0.3.0: about 3 % loss over TUN, with holes of 64+ packets
+STREAMS=${STREAMS:-4}               # parallel TCP streams
+ATTACK_PPS=${ATTACK_PPS:-2000}
+TUN_MTU=${TUN_MTU:-1384}            # production with -k: 1402 - 18
+OUT=${OUT:-$repo/bench/out/ab-$(date +%Y%m%d-%H%M%S)}
+
+# ---- loss profiles: netem on the hub's egress (the downlink that carries the parity) ----
+# Fitted to production traces (issue #73, comment of 2026-12-23). The uplink has the delay and
+# reordering only.
+NETEM_CLEAN=${NETEM_CLEAN:-"delay 75ms reorder 0.1%"}
+NETEM_NIGHT_BAD=${NETEM_NIGHT_BAD:-"delay 75ms loss gemodel 0.475% 0.58% 28.6% 0.092% reorder 0.3%"}
+NETEM_DAY=${NETEM_DAY:-"delay 75ms loss gemodel 0.068% 0.39% 32.0% 12.8% reorder 0.1%"}
+NETEM_OVERFLOW=${NETEM_OVERFLOW:-"delay 75ms reorder 0.1%"}
+TBF_OVERFLOW=${TBF_OVERFLOW:-"rate 150mbit burst 32kb latency 5ms"} # shallow bottleneck after the delay
+NETEM_UP=${NETEM_UP:-"delay 75ms reorder 0.1%"}
+NETEM_SEED=${NETEM_SEED:-7300} # run n uses NETEM_SEED+n on both versions
+
+# ---- command lines: production flags, in one place ----
+HUB_FLAGS=${HUB_FLAGS:-"-s -f 20:0:10 -minpar 2 -target 1 -shorteps 1 -wire-gso"}
+SPOKE_FLAGS=${SPOKE_FLAGS:-"-c -f 20:0 -pipeline 2"}
+COMMON_FLAGS=${COMMON_FLAGS:-"-stats 1s"}
+UDP_KEY=${UDP_KEY:-ab-harness-key}  # UDP mode: -k UDP_KEY; TUN mode: -k - (derived from the PSK)
+TUN_HUB="-tun fec0 -maxpkt $TUN_MTU -l :41000 -tun-private-key /out/keys/s.private -tun-peer-key /out/keys/c.public -tun-auth-keyfile /out/keys/psk -tun-auth-alg gcm -tun-allow-src 10.91.0.2/32 -k -"
+TUN_SPOKE="-tun fec0 -maxpkt $TUN_MTU -l :0 -r 10.73.0.10:41000 -tun-private-key /out/keys/c.private -tun-peer-key /out/keys/s.public -tun-auth-keyfile /out/keys/psk -tun-auth-alg gcm -k -"
+UDP_HUB="-l :41000 -r 127.0.0.1:5301 -k $UDP_KEY"
+UDP_SPOKE="-l 127.0.0.1:5301 -r 10.73.0.10:41000 -k $UDP_KEY"
+
+# ---- addresses ----
+NET_SUBNET=10.73.0.0/24
+HUB_IP=10.73.0.10
+SPOKE_IP=10.73.0.20
+SPOKE_IP2=10.73.0.21 # redial source
+ATTACK_IP=10.73.0.30
+ATTACK_ALIASES=$(for i in $(seq 100 131); do printf '10.73.0.%d,' "$i"; done)
+ATTACK_ALIASES=${ATTACK_ALIASES%,}
+
+if [ $# -ne 2 ]; then
+    echo "usage: [MODE=quick|full] $0 A B   (Linux fecfwd binaries or git refs)" >&2
+    exit 2
+fi
+
+name=fecfwd-ab-$$
+image=fecfwd-ab:1
+hub=$name-hub; spoke=$name-spoke; attacker=$name-attack
+cleanup() {
+    docker rm -f "$hub" "$spoke" "$attacker" >/dev/null 2>&1 || true
+    docker network rm "$name" >/dev/null 2>&1 || true
+    [ -n "${churn_pid:-}" ] && kill "$churn_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+mkdir -p "$OUT/bin/A" "$OUT/bin/B" "$OUT/keys"
+case $(docker info --format '{{.Architecture}}') in
+aarch64 | arm64) arch=arm64 ;;
+x86_64 | amd64) arch=amd64 ;;
+*) echo "unsupported Docker architecture" >&2; exit 1 ;;
+esac
+
+# binary LABEL ARG: copy ARG, or build the git ref ARG, to OUT/bin/LABEL/fecfwd
+binary() {
+    local dst=$OUT/bin/$1/fecfwd
+    if [ -f "$2" ]; then
+        cp "$2" "$dst"
+        echo "$1: $2 (file, sha256 $(shasum -a 256 "$dst" | cut -c1-12))"
+        return
+    fi
+    local src rev
+    rev=$(git -C "$repo" rev-parse --short "$2^{commit}")
+    src=$(mktemp -d)
+    git -C "$repo" archive "$rev" | tar -x -C "$src"
+    (cd "$src" && GOOS=linux GOARCH=$arch CGO_ENABLED=0 go build -trimpath -o "$dst" .)
+    rm -rf "$src"
+    echo "$1: $2 ($rev)"
+}
+{
+    binary A "$1"
+    binary B "$2"
+} | tee "$OUT/versions.txt"
+(cd "$repo" && GOOS=linux GOARCH=$arch CGO_ENABLED=0 go build -o "$OUT/bin/abtool" ./bench/abtool)
+
+umask 077
+for peer in s c; do
+    openssl genpkey -algorithm X25519 -out "$OUT/keys/$peer.pem" 2>/dev/null
+    openssl pkey -in "$OUT/keys/$peer.pem" -outform DER | tail -c 32 >"$OUT/keys/$peer.private"
+    openssl pkey -in "$OUT/keys/$peer.pem" -pubout -outform DER | tail -c 32 >"$OUT/keys/$peer.public"
+done
+openssl rand 32 >"$OUT/keys/psk"
+umask 022
+
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+    printf 'FROM alpine:3.22\nRUN apk add --no-cache iperf3 iproute2 iproute2-tc procps\n' |
+        docker build -q -t "$image" - >/dev/null
+fi
+docker network create --internal --subnet "$NET_SUBNET" "$name" >/dev/null
+for c in "$hub:$HUB_IP" "$spoke:$SPOKE_IP" "$attacker:$ATTACK_IP"; do
+    docker run -d --name "${c%%:*}" --network "$name" --ip "${c##*:}" --cap-add NET_ADMIN \
+        --device /dev/net/tun --mount "type=bind,source=$OUT,target=/out" "$image" sleep infinity >/dev/null
+done
+docker exec "$spoke" ip addr add "$SPOKE_IP2/24" dev eth0
+docker exec "$attacker" sh -c "for a in \$(echo $ATTACK_ALIASES | tr , ' '); do ip addr add \$a/24 dev eth0; done"
+
+x() { docker exec "$@"; }
+
+netem_of() {
+    case $1 in
+    clean) echo "$NETEM_CLEAN" ;;
+    night-bad) echo "$NETEM_NIGHT_BAD" ;;
+    day) echo "$NETEM_DAY" ;;
+    overflow) echo "$NETEM_OVERFLOW" ;;
+    *) echo "unknown profile $1" >&2; exit 1 ;;
+    esac
+}
+
+# profile NAME [change]: set the hub's downlink to profile NAME. change (churn) keeps the
+# qdisc and its queue, so a switch drops nothing; it needs a netem-only profile.
+profile() {
+    if [ "${2:-}" = change ]; then
+        # shellcheck disable=SC2046
+        x "$hub" tc qdisc change dev eth0 root handle 1: netem limit 100000 $(netem_of "$1") seed "$seed"
+        return
+    fi
+    x "$hub" tc qdisc del dev eth0 root 2>/dev/null || true
+    # shellcheck disable=SC2046
+    x "$hub" tc qdisc replace dev eth0 root handle 1: netem limit 100000 $(netem_of "$1") seed "$seed"
+    if [ "$1" = overflow ]; then
+        # shellcheck disable=SC2086
+        x "$hub" tc qdisc add dev eth0 parent 1:1 handle 10: tbf $TBF_OVERFLOW
+    fi
+}
+
+# start SIDE BIN IDX DIR FLAGS...: run fecfwd in SIDE's container, log to DIR/<side>.<idx>.log
+start() {
+    local c=$1 side bin=$2 idx=$3 dir=$4
+    shift 4
+    if [ "$c" = "$hub" ]; then side=hub; else side=spoke; fi
+    x -d "$c" sh -c "exec /out/bin/$bin/fecfwd $* >$dir/$side.$idx.log 2>&1"
+}
+
+stopfec() { x "$1" sh -c 'pkill -TERM -x fecfwd; for i in $(seq 50); do pgrep -x fecfwd >/dev/null || exit 0; sleep 0.1; done; pkill -KILL -x fecfwd' || true; }
+
+reset() {
+    for c in "$hub" "$spoke" "$attacker"; do
+        x "$c" sh -c 'pkill -x fecfwd; pkill -x iperf3; pkill -x abtool; ip link del fec0 2>/dev/null; true'
+    done
+    x "$spoke" ip route del "$HUB_IP/32" 2>/dev/null || true
+    x "$spoke" tc qdisc del dev eth0 root 2>/dev/null || true
+    # shellcheck disable=SC2046
+    x "$spoke" tc qdisc replace dev eth0 root netem limit 100000 $NETEM_UP seed "$seed"
+    sleep 0.3
+}
+
+tun_up() {
+    for c in "$hub:10.91.0.1" "$spoke:10.91.0.2"; do
+        x "${c%%:*}" sh -c "ip tuntap add dev fec0 mode tun && ip link set fec0 mtu $TUN_MTU up && ip addr add ${c##*:}/24 dev fec0"
+    done
+}
+
+# run_case SCENARIO CASE LABEL HUBBIN SPOKEBIN RUN PROFILE [ACTION] [HUB_EXTRA] [SPOKE_EXTRA]
+# CASE is LEG-TRAFFIC: tun-tcp, tun-udp, udp-udp, with an optional prefix (hub-, spoke-).
+run_case() {
+    local sc=$1 cs=$2 lb=$3 hb=$4 sb=$5 n=$6 prof=$7 action=${8:-} hx=${9:-} sx=${10:-}
+    local d=/out/$sc/$cs/$lb/run$n hd
+    hd=$OUT/$sc/$cs/$lb/run$n
+    mkdir -p "$hd"
+    local lt=${cs#hub-}
+    lt=${lt#spoke-}
+    local leg=${lt%-*} traffic=${lt#*-} dur=$DUR
+    [ "$sc" = churn ] && dur=$CHURN_DUR
+    [ "$sc" = soak ] && dur=$SOAK_DUR
+    local burst=$FLOW_BURST
+    [ "$prof" = overflow ] && burst=$OVERFLOW_BURST
+    printf '%s %-16s %-14s run %s ... ' "$sc" "$cs" "$lb" "$n"
+    seed=$((NETEM_SEED + n)) # the same loss sequence for A and B in a run
+    reset
+    profile "$prof"
+    local hf sf iv=1
+    [ "$sc" = soak ] && iv=60
+    if [ "$leg" = tun ]; then
+        tun_up
+        hf="$HUB_FLAGS $COMMON_FLAGS $TUN_HUB $hx"
+        sf="$SPOKE_FLAGS $COMMON_FLAGS $TUN_SPOKE $sx"
+    else
+        hf="$HUB_FLAGS $COMMON_FLAGS $UDP_HUB $hx"
+        sf="$SPOKE_FLAGS $COMMON_FLAGS $UDP_SPOKE $sx"
+    fi
+    cat >"$hd/meta" <<EOF
+scenario=$sc
+case=$cs
+label=$lb
+hub=$hb
+spoke=$sb
+run=$n
+seed=$seed
+profile=$prof
+seconds=$dur
+baseline=steady-$BASE
+hub_flags=$hf
+spoke_flags=$sf
+EOF
+    x -d "$hub" sh -c "exec /out/bin/abtool sample -i ${iv}s -o $d/hub.samples"
+    x -d "$spoke" sh -c "exec /out/bin/abtool sample -i ${iv}s -o $d/spoke.samples"
+    start "$hub" "$hb" 0 "$d" "$hf"
+    start "$spoke" "$sb" 0 "$d" "$sf"
+    local srv=127.0.0.1
+    if [ "$leg" = tun ]; then
+        srv=10.91.0.1
+        local ok=0
+        for _ in $(seq 30); do
+            if x "$spoke" ping -c 1 -W 1 10.91.0.1 >/dev/null 2>&1; then ok=1; break; fi
+        done
+        [ $ok = 1 ] || echo "(tunnel did not come up) "
+    else
+        sleep 1
+    fi
+    if [ "$traffic" = tcp ]; then
+        x -d "$hub" sh -c "exec iperf3 -s -B $srv -p 5201 >$d/iperf-server.log 2>&1"
+    else
+        x -d "$hub" sh -c "exec /out/bin/abtool flow-server -l $srv:5301 -rate $RATE -burst $burst 2>$d/flow-server.log"
+    fi
+    sleep 0.5
+    local tpid
+    if [ "$traffic" = tcp ]; then
+        x "$spoke" timeout $((dur + 60)) iperf3 -c 10.91.0.1 -p 5201 -R -P "$STREAMS" -t "$dur" --json >"$hd/traffic.json" 2>&1 &
+    else
+        local dst=127.0.0.1:5301
+        [ "$leg" = tun ] && dst=10.91.0.1:5301
+        x "$spoke" timeout $((dur + 60)) /out/bin/abtool flow-client -r $dst -t "${dur}s" -o "$d/traffic.json" &
+    fi
+    tpid=$!
+    case $action in
+    restart-hub)
+        sleep $((dur / 2)); stopfec "$hub"; start "$hub" "$hb" 1 "$d" "$hf" ;;
+    restart-spoke)
+        sleep $((dur / 2)); stopfec "$spoke"; start "$spoke" "$sb" 1 "$d" "$sf" ;;
+    redial)
+        # The spoke comes back from a new address and port; the hub still holds the old session.
+        sleep $((dur / 2)); stopfec "$spoke"
+        x "$spoke" ip route replace "$HUB_IP/32" dev eth0 src "$SPOKE_IP2"
+        start "$spoke" "$sb" 1 "$d" "$sf" ;;
+    hostile)
+        local am=udp ak="-k $UDP_KEY"
+        [ "$leg" = tun ] && am=tun && ak="-kpsk /out/keys/psk"
+        sleep 3
+        x "$attacker" /out/bin/abtool attack -r "$HUB_IP:41000" -mode $am $ak -ips "$ATTACK_ALIASES" \
+            -pps "$ATTACK_PPS" -t "$((dur - 6))s" >"$hd/attack.txt" 2>&1 ;;
+    churn)
+        local seq_="clean night-bad clean day" t=0
+        while [ $t -lt "$dur" ]; do
+            for p in $seq_; do
+                [ $t -ge "$dur" ] && break
+                [ $t -gt 0 ] && profile "$p" change
+                echo "$t $p" >>"$hd/churn.txt"
+                sleep "$CHURN_S"
+                t=$((t + CHURN_S))
+            done
+        done ;;
+    esac
+    wait $tpid || true
+    sleep 2 # one more stats line
+    stopfec "$hub"
+    stopfec "$spoke"
+    x "$hub" pkill -x abtool || true
+    x "$spoke" pkill -x abtool || true
+    x "$hub" pkill -x iperf3 || true
+    grep -h -o '"bits_per_second":[[:space:]]*[0-9.e+]*' "$hd/traffic.json" 2>/dev/null | tail -1 |
+        awk -F: '{printf "%.1f Mbit/s\n", $2/1e6}' || echo "no traffic result"
+    [ -s "$hd/traffic.json" ] || echo "  (no traffic result)"
+}
+
+echo "results: $OUT"
+for sc in $SCENARIOS; do
+    for n in $(seq "$RUNS"); do
+        [ "$sc" = soak ] && [ "$n" -gt 1 ] && break
+        case $sc in
+        steady)
+            for prof in $PROFILES; do
+                for cs in $STEADY_CASES; do
+                    for lb in A B; do run_case steady-$prof $cs $lb $lb $lb "$n" "$prof"; done
+                done
+            done ;;
+        restart)
+            for cs in hub-tun-tcp spoke-tun-tcp hub-udp-udp spoke-udp-udp; do
+                for lb in A B; do run_case restart $cs $lb $lb $lb "$n" "$BASE" "restart-${cs%%-*}"; done
+            done ;;
+        redial | hostile)
+            for cs in tun-tcp udp-udp; do
+                for lb in A B; do run_case $sc $cs $lb $lb $lb "$n" "$BASE" $sc; done
+            done ;;
+        churn)
+            for cs in tun-tcp udp-udp; do
+                for lb in A B; do run_case churn $cs $lb $lb $lb "$n" clean churn; done
+            done ;;
+        mixed)
+            # -report-target on the main (B) side; a v0.3.0 peer is expected to count its reports as bad
+            for cs in tun-tcp udp-udp; do
+                run_case mixed $cs hubA-spokeB A B "$n" "$BASE"
+                run_case mixed $cs hubB-spokeA B A "$n" "$BASE"
+                run_case mixed $cs hubA-spokeB-rt A B "$n" "$BASE" "" "" "-report-target"
+                run_case mixed $cs hubB-spokeA-rt B A "$n" "$BASE" "" "-report-target" ""
+            done ;;
+        soak)
+            for lb in $SOAK_LABELS; do run_case soak "$SOAK_CASE" $lb $lb $lb 1 "$BASE"; done ;;
+        *) echo "unknown scenario $sc" >&2; exit 2 ;;
+        esac
+    done
+done
+
+(cd "$repo" && go run ./bench/abtool report "$OUT") >"$OUT/report.md"
+echo "report: $OUT/report.md"

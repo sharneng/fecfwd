@@ -284,6 +284,84 @@ Then the detail per setting:
 
 All of it is a fixed-feedback estimate: later reports, and so the estimate and the burst floor, are the recorded ones whatever a setting would have changed. A setting that repairs less would see more unrecovered data in later reports; one that repairs more (such as `-shorteps` on a leg recorded without it), less. The replay can't tell which way the closed-loop result would move.
 
+## A/B harness (`bench/ab.sh`, issue #73)
+
+`bench/ab.sh` runs two whole fecfwd processes against each other over an impaired network and compares two versions, the release gate before a new version goes to a router or hub. It has three Docker containers on an internal network:
+
+- a hub;
+- a spoke;
+- an attacker for the hostile-load scenario.
+
+Each scenario runs on both versions, alternating A, B, A, B.
+
+```sh
+MODE=quick bench/ab.sh v0.3.0 main   # check the harness: 1 run per case, 20 s, no soak (~30 min)
+bench/ab.sh v0.3.0 main              # full: 5 runs per case, 60 s each, then a 2 h soak (hours)
+```
+
+**Inputs and output**
+- A and B are Linux fecfwd binaries, or git refs that the script builds for the Docker host's architecture.
+- It needs Docker with `NET_ADMIN`, netem and `/dev/net/tun`, plus Go and openssl on the host.
+- Results go to `bench/out/ab-<date>/` (not committed), one directory per scenario, case, version and run. They hold the logs, the traffic result, RSS/CPU samples and `meta` (flags, profile, netem seed), with `report.md` at the top.
+- `go run ./bench/abtool report DIR` rebuilds the report.
+
+**Setup**
+- **Flags:** the production command lines sit in one place at the top of the script (`HUB_FLAGS`, `SPOKE_FLAGS`).
+  - Hub: `-s -f 20:0:10 -minpar 2 -target 1 -shorteps 1 -wire-gso`.
+  - Spoke: `-c -f 20:0 -pipeline 2`.
+  - Both legs use `-k`: in UDP mode a fixed key, in TUN mode `-k -`.
+  - TUN legs also use `-tun-auth-alg gcm` and, on the hub, `-tun-allow-src`.
+- **Network:** netem on the hub's egress (the downlink, which carries the parity) applies the loss profile. Both directions have a fixed 75 ms delay and no jitter. No `-drop`. Each run seeds netem with `NETEM_SEED`+run, so A and B face the same random loss sequence in a run.
+- **Loss profiles:** fitted to production traces (issue #73), each overridable through its environment variable:
+
+| Profile | Variable | Shape |
+|---|---|---|
+| `clean` | `NETEM_CLEAN` | 0.1 % reordering, no loss |
+| `night-bad` | `NETEM_NIGHT_BAD` | Gilbert–Elliott, ~13 % loss, 0.3 % reordering |
+| `day` | `NETEM_DAY` | Gilbert–Elliott, ~15.7 %, mostly single losses |
+| `overflow` | `TBF_OVERFLOW` | a shallow bottleneck (`tbf rate 150mbit burst 32kb latency 5ms`) fed by bursts of `OVERFLOW_BURST` packets |
+
+  `overflow`'s loss depends on the sending rate, so adaptive parity can make it worse.
+
+**Traffic**
+- **TCP:** iperf3 `-R` with `STREAMS` streams over the TUN leg.
+- **UDP:** `abtool flow-server`/`flow-client` at `RATE` Mbit/s, over either leg.
+  - The flow server sends to whichever address its client's latest hello came from, as WireGuard does. So the stream follows a spoke that comes back from a new address, which iperf3 `-u -R` can't do.
+  - It counts loss, reordering, the longest gap and holes of 64+ packets.
+- Case names give the leg and the traffic: `tun-tcp`, `tun-udp`, `udp-udp`.
+
+**Scenarios**
+- `steady`: each loss profile and each case.
+- `restart`: the hub, or the spoke, is stopped and started again halfway through.
+- `redial`: halfway through, the spoke restarts from a new source address and port while the hub still holds its old session (UDP mode) or must move the endpoint (TUN).
+- `hostile`: the attacker sends 2,000 packets/s at the hub's port during the transfer, an equal mix of three kinds:
+  - garbage;
+  - well-formed frames (with the key), each from a new source address and port, which ask for a session (TUN: handshake initiations);
+  - frames that pass the first check but are inconsistent: parity whose k, m and index change within one block, data far ahead in sequence (TUN: data frames with unknown sessions and wrong tags).
+- `churn`: the profile cycles clean → night-bad → clean → day every `CHURN_S` seconds (60 s in full mode), so the adaptive m keeps moving.
+- `mixed`: hub A with spoke B and the reverse, each without and with `-report-target` on the B side.
+- `soak`: 2 h (`SOAK_DUR`) of `SOAK_CASE` under `night-bad`, sampling RSS every minute.
+- `SCENARIOS`, `PROFILES`, `STEADY_CASES`, `RUNS` and `DUR` select a subset.
+
+**Reading the report**
+- There is one table per scenario.
+- Each figure is the median over the runs, with [min–max] when there is more than one run.
+- Columns:
+  - throughput, plus the UDP flow's own loss and longest gap;
+  - the spoke's `unrecovered`, `lost` and `rebuilt`, in percent of the wire packets it expected, since versions and runs carry different amounts of traffic;
+  - hub/spoke `codec-limited` and `rx-limited` (main only, `–` on v0.3.0);
+  - the hub's `session-limited` and `session-rate-limited`;
+  - `bad`;
+  - peak RSS and CPU (% of one core).
+- `check` applies the pass criteria to B:
+  - B's throughput is within 5 % of A's;
+  - B's unrecovered rate is no worse than A's beyond the larger run-to-run spread;
+  - every limit counter is 0 (under hostile load, the hub's may count the attacker; the spoke's must stay 0);
+  - under hostile load, B's throughput is within 5 % of its own `steady` figure under the same profile;
+  - for the soak, RSS doesn't grow from the second quarter of the run to the last.
+- With one run (`MODE=quick`) there is no spread. TCP under 13 % loss also varies widely from run to run, so a quick report's `check` column is a smoke signal, not a verdict.
+- **Expected in `mixed`:** a v0.3.0 peer counts the 22-byte reports as `bad` over TUN. In UDP mode with `-k`, it drops them before counting, so `bad` stays 0 there.
+
 ## Known limits
 
 - IPv4 only.
