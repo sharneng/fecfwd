@@ -2,8 +2,11 @@ package tracefmt
 
 import (
 	"bytes"
+	"encoding/binary"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -52,8 +55,6 @@ func TestHeaderValidation(t *testing.T) {
 	}{
 		{func(h *Header) { h.FixedWireOverhead = -1 }, "fixed_wire_overhead -1"},
 		{func(h *Header) { h.FixedWireOverhead = TunWireOverhead + 1 }, "fixed_wire_overhead 41"},
-		{func(h *Header) { h.FixedWireOverhead = 1 << 40 }, "fixed_wire_overhead"},
-		{func(h *Header) { h.FixedWireOverhead = -1 << 62 }, "fixed_wire_overhead"},
 		{func(h *Header) { h.Dir = "=cmd|' /C calc'!A0" }, "direction"},
 		{func(h *Header) { h.Dir = "up,down" }, "direction"},
 		{func(h *Header) { h.Dir = "" }, "direction"},
@@ -68,6 +69,55 @@ func TestHeaderValidation(t *testing.T) {
 	}
 	if _, err := ReadFile(writeTrace(t, ok)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// writeRawOverhead writes a header-only trace whose JSON carries fixed_wire_overhead as the
+// literal number v, so values outside int's range on any target reach the decoder unchanged.
+func writeRawOverhead(t *testing.T, h Header, v string) string {
+	t.Helper()
+	h.FixedWireOverhead = 0 // omitted by omitempty: the spliced key is the only one
+	j, err := json.Marshal(&h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j = append([]byte(`{"fixed_wire_overhead":`+v+`,`), j[1:]...)
+	b := append([]byte(Magic), binary.LittleEndian.AppendUint32(nil, uint32(len(j)))...)
+	p := filepath.Join(t.TempDir(), "f.bin")
+	if err := os.WriteFile(p, append(b, j...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// Oversized and non-integer overheads in the header JSON are refused on 32- and 64-bit
+// targets alike: decoding rejects what int cannot hold, Validate the rest, both naming the field.
+func TestHeaderOverheadJSON(t *testing.T) {
+	ok := Header{Version: Version, Dir: "down", Stream: "rx"}
+	for _, v := range []string{
+		"2147483648",           // > MaxInt32
+		"-2147483649",          // < MinInt32
+		"1099511627776",        // 1 << 40
+		"-4611686018427387904", // -1 << 62
+		"9223372036854775808",  // > MaxInt64
+		"-9223372036854775809", // < MinInt64
+		"1e30",
+		"40.5",
+	} {
+		_, err := ReadFile(writeRawOverhead(t, ok, v))
+		if err == nil || !strings.Contains(err.Error(), "fixed_wire_overhead") {
+			t.Errorf("overhead %s: %v, want an error naming fixed_wire_overhead", v, err)
+		}
+	}
+	// The splice itself is sound: valid values still decode.
+	for _, v := range []string{"0", "40"} {
+		f, err := ReadFile(writeRawOverhead(t, ok, v))
+		if err != nil {
+			t.Fatalf("overhead %s: %v", v, err)
+		}
+		if got := strconv.Itoa(f.Header.FixedWireOverhead); got != v {
+			t.Errorf("overhead %s decoded as %s", v, got)
+		}
 	}
 }
 
