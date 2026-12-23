@@ -301,3 +301,21 @@ GOOS=linux GOARCH=mipsle GOMIPS=softfloat CGO_ENABLED=0 go build -trimpath -ldfl
 go test ./...
 go test -tags noasm ./...   # the pure-Go maths, as on MIPS
 ```
+
+## Fuzzing
+
+Go fuzz targets cover the parsers that take bytes from anyone who can reach fecfwd's ports. Each checks the limits its code promises, not only that nothing panics:
+
+- `FuzzDecoder`: frame sequences (real encoded blocks with losses, raw frames, fuzzed header fields) into the FEC decoder, with small buffer and codec budgets. The buffer count matches what is held and stays within the per-decoder and shared limits, the codec cache stays within its entry, weight and build budgets, and each block counts in `rx-limited` at most once.
+- `FuzzServerAdmit`: first packets from many sources into UDP server session admission, with reaping and closing. A frame the server refuses creates no session and spends no attempt credit, the global and per-address limits hold from admission until a closed session is collected, and opens stay within the attempt rate.
+- `FuzzTunOpen`: crafted, mutated, replayed and withheld datagrams to both ends of a TUN pair (with and without `-k`). A datagram the other end did not produce changes nothing: no session, no endpoint move, no replay window step, no queued initiation. A replayed data frame changes no session, and only a fresh authenticated frame moves the endpoint.
+
+`go test ./...` runs only their seeds and any saved failures, in milliseconds. Mutation runs are for `bench/fuzz.sh`, before a release:
+
+```sh
+bench/fuzz.sh release           # 1h each on the three targets above, FUZZTIME (default 10m) on any others
+bench/fuzz.sh                   # every target, FUZZTIME each
+bench/fuzz.sh FuzzDecoder 1h    # one target
+```
+
+A change to one of these parsers can run its own target for a few minutes. When a run fails, Go saves the input under the package's `testdata/fuzz/<Target>/`. Fix the bug in its own PR and commit that file with the fix, so every `go test` reruns it. The fuzz cache grows in `$(go env GOCACHE)/fuzz`; `go clean -fuzzcache` clears it.
