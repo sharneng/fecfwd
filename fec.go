@@ -400,6 +400,9 @@ type decoder struct {
 	// counters
 	delivered, rebuilt, dups, stale, bad uint64
 	codecLimited                         uint64 // repairs skipped when codec cache or construction work has no room
+	// Blocks that lost their repair to the receive buffer limit, once per block: evicted when a
+	// new packet could not be retained, or skipped when the missing shards did not fit.
+	rxEvict, rxSkip uint64
 	// wire loss, accounted per block once it is holdBlocks behind (see account)
 	expected, lost, unrecovered, late uint64
 	lateData                          uint64 // late data packets of blocks not rebuilt: unrecovered, net
@@ -409,12 +412,16 @@ type decoder struct {
 type dcount struct {
 	delivered, rebuilt, dups, stale, bad uint64
 	codecLimited                         uint64
+	rxEvict, rxSkip                      uint64
 	expected, lost, unrecovered, late    uint64
 }
 
 func (d *decoder) counts() dcount {
-	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad, d.codecLimited, d.expected, d.lost, d.unrecovered, d.late}
+	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad, d.codecLimited, d.rxEvict, d.rxSkip, d.expected, d.lost, d.unrecovered, d.late}
 }
+
+// rxLimited is the blocks that lost their repair to the receive buffer limit.
+func (c dcount) rxLimited() uint64 { return c.rxEvict + c.rxSkip }
 
 func (a *dcount) add(b dcount) {
 	a.delivered += b.delivered
@@ -423,6 +430,8 @@ func (a *dcount) add(b dcount) {
 	a.stale += b.stale
 	a.bad += b.bad
 	a.codecLimited += b.codecLimited
+	a.rxEvict += b.rxEvict
+	a.rxSkip += b.rxSkip
 	a.expected += b.expected
 	a.lost += b.lost
 	a.unrecovered += b.unrecovered
@@ -683,7 +692,8 @@ func (d *decoder) packetValid(buf []byte, n int, out func([]byte)) bool {
 		// Stop retaining this block for repair. Received data has already been
 		// delivered, and its masks remain for duplicate and loss accounting.
 		d.drop(b)
-		b.evicted = true
+		b.evicted = true // later packets of the block return above: counted once
+		d.rxEvict++
 		return false
 	}
 	if b.bufs == nil {
@@ -726,6 +736,7 @@ func (d *decoder) rebuild(b *block, out func([]byte)) bool {
 		return true
 	}
 	if !d.canRetain(len(miss)) {
+		d.rxSkip++   // rebuild runs once per block: the caller evicts it either way
 		return false // not enough room to allocate every missing data shard
 	}
 	if largest+2 > size {
