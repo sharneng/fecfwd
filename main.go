@@ -318,17 +318,22 @@ func (w *writer) add(b []byte, to net.Addr) {
 // unwire turns a received wire packet into the plain inner packet; -1: not ours, or too long.
 func unwire(buf []byte, n int) int {
 	if ob == nil {
-		if n > maxInner {
+		if n > maxInner && !isReport(buf, n) {
 			ctr.oversize.Add(1)
 			return -1
 		}
 		return n
 	}
-	if n > maxInner+obfsOvh {
+	if n > maxRecv+obfsOvh {
 		ctr.oversize.Add(1)
 		return -1
 	}
-	return ob.unwrap(buf, n)
+	n = ob.unwrap(buf, n)
+	if n > maxInner && !isReport(buf, n) { // data and parity keep their limit
+		ctr.oversize.Add(1)
+		return -1
+	}
+	return n
 }
 
 func (w *writer) flush() {
@@ -706,7 +711,7 @@ func client(k, mmin, mmax int, configuredPeer *net.UDPAddr) {
 	go encodeLoop(local, remote, toPeer, k, mmax, a, acceptSrc, txs, nil)
 
 	// decode: server -> local WireGuard
-	x := &rxPath{rxs: rxs, txs: txs, a: a, rw: newWriter(remote, ob), rb: make([]byte, reportLen), ra: ra, server: server}
+	x := &rxPath{rxs: rxs, txs: txs, a: a, rw: newWriter(remote, ob), rb: make([]byte, reportMax), ra: ra, server: server}
 	p := &pool{}
 	var sp *spool
 	if pipeMode > 1 {
@@ -829,6 +834,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 					}
 				}
 				x.tunInstance = instance
+				peerT.follow(instance)
 			}
 		}
 		if isReport(bufs[i], ln) {
@@ -837,6 +843,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 			if x.a != nil {
 				x.a.report(bufs[i], now)
 			}
+			peerT.report(bufs[i], ln, now)
 			continue
 		}
 		ctr.in.Add(1)
@@ -856,7 +863,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 		}
 	}
 	if got && now.Sub(x.lastRep) >= reportEvery {
-		x.rw.add(x.rb[:d.encodeReport(x.rb)], x.ra)
+		x.rw.add(x.rb[:buildReport(d, x.rb, time.Now())], x.ra) // the target as of now, not the batch's read
 		rxs.traceReport(tf.KReportTx, x.rb, tnow)
 		x.lastRep = now
 	}
@@ -1001,7 +1008,7 @@ func server(k, mmin, mmax int) {
 	} // shared receive budgets
 	r := newReader(pub, 0)
 	rw := newWriter(pub, ob) // reports back to the clients
-	rb := make([]byte, reportLen)
+	rb := make([]byte, reportMax)
 	// mu guards sessions and their decoders (the reaper and the stats line read them);
 	// the read loop holds it for each batch, uncontended but for those two.
 	var mu sync.Mutex
@@ -1057,11 +1064,7 @@ func server(k, mmin, mmax int) {
 			if isReport(r.bufs[i], ln) {
 				ctr.reports.Add(1)
 				if s != nil {
-					s.tx.traceReport(tf.KReportRx, r.bufs[i], ttr)
-					s.touch() // the client is there, receiving what WireGuard sends it
-					if s.a != nil {
-						s.a.report(r.bufs[i], tnow)
-					}
+					s.takeReport(r.bufs[i], ln, tnow, ttr)
 				}
 				continue // never opens a session
 			}
@@ -1114,7 +1117,7 @@ func server(k, mmin, mmax int) {
 		}
 		for _, s := range reporting {
 			if tnow.Sub(s.lastRep) >= reportEvery {
-				rw.add(rb[:s.d.encodeReport(rb)], s.peer)
+				rw.add(rb[:buildReport(s.d, rb, time.Now())], s.peer) // the target as of now, not the batch's read
 				s.rx.traceReport(tf.KReportTx, rb, ttr)
 				rw.flush() // rb is reused: one report per send (without -k, add keeps a reference)
 				s.lastRep = tnow
@@ -1126,6 +1129,16 @@ func server(k, mmin, mmax int) {
 		mu.Unlock()
 		flushTouched()
 	}
+}
+
+// takeReport applies a report (either type) from the session's client, received at now.
+func (s *session) takeReport(b []byte, n int, now time.Time, ttr int64) {
+	s.tx.traceReport(tf.KReportRx, b, ttr)
+	s.touch() // the client is there, receiving what WireGuard sends it
+	if s.a != nil {
+		s.a.report(b, now)
+	}
+	peerT.report(b, n, now)
 }
 
 const idleAfter = 10 * time.Minute
@@ -1171,7 +1184,7 @@ func stats(dec func() (dcount, int)) {
 		s := fmt.Sprintf("in %d out %d encoded %d short-blocks %d oversize %d", ctr.in.Load(), ctr.out.Load(), ctr.enc.Load(), ctr.flushed.Load(), ctr.oversize.Load())
 		c, n := dec()
 		s += fmt.Sprintf(" delivered %d rebuilt %d dups %d stale %d bad %d codec-limited %d", c.delivered, c.rebuilt, c.dups, c.stale, c.bad, c.codecLimited)
-		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load())
+		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d peer-target accepted %d pending %d rejected %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load(), peerT.accepted.Load(), peerT.pending.Load(), peerT.rejected.Load())
 		if n >= 0 {
 			s += fmt.Sprintf(" sessions %d session-limited %d session-rate-limited %d", n, ctr.sessionLimited.Load(), ctr.sessionRateLimited.Load())
 		} else if *fTun == "" {
@@ -1409,7 +1422,7 @@ func main() {
 		startDebug()
 	}
 	traceStart()
-	statusStart()
+	check(statusStart(*fStatus, *fStatusOptional, nil))
 	if trc != nil || tunAuth != nil && tunAuth.trace != nil {
 		// Close the trace files cleanly (close events, buffers written) on SIGTERM or SIGINT.
 		sig := make(chan os.Signal, 1)

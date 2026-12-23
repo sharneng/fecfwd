@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,9 @@ var statusKeys = []string{"start", "seq", "time", "data_pkts", "data_bytes", "wi
 	"parity_pkts", "m_sum", "escapes", "excess_bytes", "sessions", "pace_queue_bytes", "pace_queue_age_ns",
 	"par_target", "par_k", "par_max"}
 
+// peerKeys follow statusKeys when a peer target report has been accepted (issue #62).
+var peerKeys = []string{"peer_par_target", "peer_par_k", "peer_par_max", "peer_gen", "peer_seq", "peer_report_age_ns"}
+
 // parseStatus reads a status file's content: every key, once, as an integer, and one line.
 func parseStatus(t *testing.T, b []byte) map[string]int64 {
 	t.Helper()
@@ -29,14 +33,26 @@ func parseStatus(t *testing.T, b []byte) map[string]int64 {
 		t.Fatalf("not one whole line: %q", s)
 	}
 	f := strings.Fields(s)
-	if len(f) != len(statusKeys) {
-		t.Fatalf("%d fields, want %d: %q", len(f), len(statusKeys), s)
+	keys := statusKeys
+	if len(f) == len(statusKeys)+len(peerKeys) { // issue #62: all six peer_* fields, or none
+		keys = append(slices.Clone(statusKeys), peerKeys...)
+	}
+	if len(f) != len(keys) {
+		t.Fatalf("%d fields, want %d: %q", len(f), len(keys), s)
 	}
 	m := map[string]int64{}
 	for i, kv := range f {
 		k, v, ok := strings.Cut(kv, "=")
-		if !ok || k != statusKeys[i] {
-			t.Fatalf("field %d %q, want key %s", i, kv, statusKeys[i])
+		if !ok || k != keys[i] {
+			t.Fatalf("field %d %q, want key %s", i, kv, keys[i])
+		}
+		if k == "peer_gen" {
+			g, err := strconv.ParseUint(v, 16, 64)
+			if err != nil || len(v) != 16 {
+				t.Fatalf("%s: want 16 hex digits (%v)", kv, err)
+			}
+			m[k] = int64(g)
+			continue
 		}
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {

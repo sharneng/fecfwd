@@ -768,7 +768,7 @@ func (s *stream) traceRx(buf []byte, inner, wireLen int, code byte, at int64) {
 	s.rec(&r, at)
 }
 
-// traceReport records a report packet rep (7 bytes) sent (tf.KReportTx) or received.
+// traceReport records a report packet rep (either type: its six counter bytes) sent (tf.KReportTx) or received.
 func (s *stream) traceReport(kind byte, rep []byte, at int64) {
 	if s == nil {
 		return
