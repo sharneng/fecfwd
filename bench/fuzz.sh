@@ -14,9 +14,18 @@ cd "$(dirname "$0")/.."
 LONG="FuzzDecoder FuzzServerAdmit FuzzTunOpen"
 want=${1:-}
 time=${2:-${FUZZTIME:-10m}}
+# Discover every target before fuzzing any: a package whose tests don't build would otherwise
+# look like one with no targets, and the run would pass without it (or fail only after hours).
+pkgs=$(go list ./...) || { echo "fuzz.sh: go list failed" >&2; exit 1; }
+jobs=""
 found=0
-for pkg in $(go list ./...); do
-	for t in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz' || true); do
+for pkg in $pkgs; do
+	list=$(go test -list '^Fuzz' "$pkg") || {
+		printf '%s\n' "$list" >&2
+		echo "fuzz.sh: listing the fuzz targets of $pkg failed" >&2
+		exit 1
+	}
+	for t in $(printf '%s\n' "$list" | grep '^Fuzz' || true); do
 		d=$time
 		case $want in
 		"") ;;
@@ -25,11 +34,16 @@ for pkg in $(go list ./...); do
 		*) continue ;;
 		esac
 		found=1
-		echo "== $t ($pkg) for $d"
-		go test -run '^$' -fuzz "^$t\$" -fuzztime "$d" ${FUZZPAR:+-parallel "$FUZZPAR"} "$pkg"
+		jobs="$jobs $pkg|$t|$d"
 	done
 done
 if [ "$found" = 0 ]; then
 	echo "fuzz.sh: no fuzz target ${want:-in the module}" >&2
 	exit 1
 fi
+for j in $jobs; do
+	pkg=${j%%|*} rest=${j#*|}
+	t=${rest%%|*} d=${rest#*|}
+	echo "== $t ($pkg) for $d"
+	go test -run '^$' -fuzz "^$t\$" -fuzztime "$d" ${FUZZPAR:+-parallel "$FUZZPAR"} "$pkg"
+done
