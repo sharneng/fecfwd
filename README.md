@@ -309,11 +309,14 @@ Go fuzz targets cover the parsers that take bytes from anyone who can reach fecf
 - `FuzzDecoder`: frame sequences (real encoded blocks with losses, raw frames, fuzzed header fields) into the FEC decoder, with small buffer and codec budgets. The buffer count matches what is held and stays within the per-decoder and shared limits, the codec cache stays within its entry, weight and build budgets, and each block counts in `rx-limited` at most once.
 - `FuzzServerAdmit`: first packets from many sources into UDP server session admission, with reaping and closing. A frame the server refuses creates no session and spends no attempt credit, the global and per-address limits hold from admission until a closed session is collected, and opens stay within the attempt rate.
 - `FuzzTunOpen`: crafted, mutated, replayed and withheld datagrams to both ends of a TUN pair (with and without `-k`). A datagram the other end did not produce changes nothing: no session, no endpoint move, no replay window step, no queued initiation. A replayed data frame changes no session, and only a fresh authenticated frame moves the endpoint.
+- `FuzzReport`: loss reports of either type, any length and any counters, with target fields from few generations and small sequences, into the parity controller and the peer target (TUN and not). The chosen m, its floor and every short-block bound stay within `-f`'s range. Only a full `tReportT` reaches the peer target. A refused report changes nothing, and an accepted one is valid, of the current or candidate generation (never a retired one), with a sequence above the last. The target shown is hidden while a candidate is pending.
+- `FuzzObfsUnwrap`: any bytes and lengths into `-k` unwrapping. It returns an inner length within the datagram or refuses without touching the buffer. Unwrap passes only fecfwd's own packet types. Wrapping then unwrapping gives back the packet for every length and padding.
+- `FuzzTraceFile` (`internal/tracejoin`): up to four trace files, with fuzzed or raw headers, records and partial tails, loaded and analysed as `fectrace` does (pairing, join, windows, loss bins, block windows, wire bins). A file is refused or read whole, with a valid header and TX wire lengths within the UDP maximum. Every packet is counted once, rates are probabilities, and a dense array is planned within `MaxBinBytes` or refused.
 
 `go test ./...` runs only their seeds and any saved failures, in milliseconds. Mutation runs are for `bench/fuzz.sh`, before a release:
 
 ```sh
-bench/fuzz.sh release           # 1h each on the three targets above, FUZZTIME (default 10m) on any others
+bench/fuzz.sh release           # 1h each on the decoder, admission and TUN targets, FUZZTIME (default 10m) on the others
 bench/fuzz.sh                   # every target, FUZZTIME each
 bench/fuzz.sh FuzzDecoder 1h    # one target
 ```
