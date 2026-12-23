@@ -785,7 +785,7 @@ func (d *decoder) rebuild(b *block, out func([]byte)) bool {
 			continue
 		}
 		l := int(binary.BigEndian.Uint16(x[6:8]))
-		if 2+l > size {
+		if l == 0 || 2+l > size { // a length validFrame refuses: inconsistent parity
 			d.bad++
 			ok = false
 			continue
