@@ -328,6 +328,7 @@ bench/ab.sh v0.3.0 main              # full: 5 runs per case, 60 s each, then a 
 - **UDP:** `abtool flow-server`/`flow-client` at `RATE` Mbit/s, over either leg.
   - The flow server sends to whichever address its client's latest hello came from, as WireGuard does. So the stream follows a spoke that comes back from a new address, which iperf3 `-u -R` can't do.
   - It counts loss, reordering, the longest gap and holes of 64+ packets.
+  - Its throughput covers the whole run, and the gaps before the first packet and after the last are reported separately. A timeline of 250 ms buckets shows when delivery came back after a restart or redial.
 - Case names give the leg and the traffic: `tun-tcp`, `tun-udp`, `udp-udp`.
 
 **Scenarios**
@@ -338,7 +339,7 @@ bench/ab.sh v0.3.0 main              # full: 5 runs per case, 60 s each, then a 
   - garbage;
   - well-formed frames (with the key), each from a new source address and port, which ask for a session (TUN: handshake initiations);
   - frames that pass the first check but are inconsistent: parity whose k, m and index change within one block, data far ahead in sequence (TUN: data frames with unknown sessions and wrong tags).
-- `churn`: the profile cycles clean → night-bad → clean → day every `CHURN_S` seconds (60 s in full mode), so the adaptive m keeps moving.
+- `churn`: the profile cycles clean → night-bad → clean → day, changing every `CHURN_S` seconds (5 s) for the run's `DUR`, so the adaptive m keeps moving. `tc qdisc change` keeps the queue, so a switch itself drops nothing.
 - `mixed`: hub A with spoke B and the reverse, each without and with `-report-target` on the B side.
 - `soak`: 2 h (`SOAK_DUR`) of `SOAK_CASE` under `night-bad`, sampling RSS every minute.
 - `SCENARIOS`, `PROFILES`, `STEADY_CASES`, `RUNS` and `DUR` select a subset.
@@ -346,21 +347,28 @@ bench/ab.sh v0.3.0 main              # full: 5 runs per case, 60 s each, then a 
 **Reading the report**
 - There is one table per scenario.
 - Each figure is the median over the runs, with [min–max] when there is more than one run.
+- A summary line counts the checks that pass, FAIL and are INCOMPLETE. In `MODE=quick`, the report is marked as a smoke check, not the release gate.
 - Columns:
   - throughput, plus the UDP flow's own loss and longest gap;
-  - the spoke's `unrecovered`, `lost` and `rebuilt`, in percent of the wire packets it expected, since versions and runs carry different amounts of traffic;
+  - resume: for restart and redial, the time from the action to the first delivery after it (flow: 250 ms buckets; TCP: iperf3's 1 s intervals);
+  - the spoke's `unrecovered` and `rebuilt`, in percent of the data packets it should have delivered (`delivered + rebuilt + unrecovered`). Parity isn't in that denominator, so sending more parity can't lower the figure. `lost` is in percent of the wire packets (data and parity), as a diagnostic;
   - hub/spoke `codec-limited` and `rx-limited` (main only, `–` on v0.3.0);
   - the hub's `session-limited` and `session-rate-limited`;
-  - `bad`;
+  - `bad` and `reports` (reports received), hub/spoke;
   - peak RSS and CPU (% of one core).
-- `check` applies the pass criteria to B:
+- `check` is pass, **FAIL** (a criterion not met) or **INCOMPLETE** (evidence missing). Evidence means every expected run of both versions, each with a valid traffic result and exit status 0, and the counters the check reads, B's limit counters included (the session counters only in UDP mode). For the soak, it also means samples on both ends covering the run.
+- For an A/B case, `check` applies the pass criteria to B:
   - B's throughput is within 5 % of A's;
   - B's unrecovered rate is no worse than A's beyond the larger run-to-run spread;
-  - every limit counter is 0 (under hostile load, the hub's may count the attacker; the spoke's must stay 0);
+  - every limit counter is 0 in every run (under hostile load, the hub's may count the attacker; the spoke's must stay 0);
+  - restart and redial: in every run, delivery resumes after the action and lasts to the end (flow: a trailing gap under 2 s; TCP: bytes in the run's last quarter);
   - under hostile load, B's throughput is within 5 % of its own `steady` figure under the same profile;
   - for the soak, RSS doesn't grow from the second quarter of the run to the last.
 - With one run (`MODE=quick`) there is no spread. TCP under 13 % loss also varies widely from run to run, so a quick report's `check` column is a smoke signal, not a verdict.
-- **Expected in `mixed`:** a v0.3.0 peer counts the 22-byte reports as `bad` over TUN. In UDP mode with `-k`, it drops them before counting, so `bad` stays 0 there.
+- **`mixed`:** each label has its own check:
+  - the transfer runs, and the B side takes A's reports;
+  - without `-report-target`, A takes B's reports;
+  - with it, A takes none (its `reports` stays 0). Over TUN it counts each as `bad`. In UDP mode with `-k`, the unwrap rejects them, so `bad` stays 0.
 
 ## Known limits
 

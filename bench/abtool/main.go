@@ -6,6 +6,7 @@
 //	abtool attack -r ADDR -mode udp|tun ...        hostile load against a hub
 //	abtool sample -i DUR -o FILE                   RSS and CPU of every fecfwd process
 //	abtool report DIR                              the A/B tables (see report.go)
+//	abtool now                                     unix ns (marks an action's time)
 //
 // The flow pair stands in for WireGuard over UDP mode: the server sends to the address the
 // latest hello came from, so a client that comes back from a new address (a restarted or
@@ -47,6 +48,8 @@ func main() {
 		sample(args)
 	case "report":
 		report(args)
+	case "now":
+		fmt.Println(time.Now().UnixNano()) // the container's clock, for action times
 	default:
 		usage()
 	}
@@ -120,21 +123,32 @@ func flowServer(args []string) {
 	}
 }
 
-// flowResult is what flow-client writes: the stream's sequence numbers from the first packet
-// received to the last, and how many of them arrived. Lost includes any outage (a restart).
+// flowResult is what flow-client writes. The measurement window is the whole run, from the
+// client's start to its end: Bps is over all of it. Expected and Lost cover the sequence numbers
+// from the first packet received to the last; time before the first packet and after the last
+// is LeadingGap and TrailingGap (a terminal outage shows there, not in Lost). Timeline counts
+// the packets received in each bucket of TimelineMs from StartNs, so the report can see when
+// delivery resumed after a restart or redial.
 type flowResult struct {
-	Seconds    float64 `json:"seconds"` // from the first packet received to the end
-	Received   uint64  `json:"received"`
-	Expected   uint64  `json:"expected"`
-	Lost       uint64  `json:"lost"`
-	Dups       uint64  `json:"dups"`
-	Reordered  uint64  `json:"reordered"` // arrived after a higher sequence number
-	Bytes      uint64  `json:"bytes"`
-	Bps        float64 `json:"bits_per_second"`
-	LongestGap float64 `json:"longest_gap_ms"` // longest time with nothing received
-	Holes64    uint64  `json:"holes_64"`       // runs of 64 or more consecutive sequence numbers lost
-	LongestRun uint64  `json:"longest_run"`    // the longest such run
+	StartNs     int64    `json:"start_ns"` // unix ns, the container's clock
+	Seconds     float64  `json:"seconds"`  // the measurement window
+	Received    uint64   `json:"received"`
+	Expected    uint64   `json:"expected"`
+	Lost        uint64   `json:"lost"`
+	Dups        uint64   `json:"dups"`
+	Reordered   uint64   `json:"reordered"` // arrived after a higher sequence number
+	Bytes       uint64   `json:"bytes"`
+	Bps         float64  `json:"bits_per_second"`
+	LongestGap  float64  `json:"longest_gap_ms"`  // longest time with nothing received between two packets
+	LeadingGap  float64  `json:"leading_gap_ms"`  // from the start to the first packet (the whole window if none)
+	TrailingGap float64  `json:"trailing_gap_ms"` // from the last packet to the end
+	Holes64     uint64   `json:"holes_64"`        // runs of 64 or more consecutive sequence numbers lost
+	LongestRun  uint64   `json:"longest_run"`     // the longest such run
+	TimelineMs  int      `json:"timeline_ms"`
+	Timeline    []uint32 `json:"timeline"`
 }
+
+const timelineMs = 250
 
 func flowClient(args []string) {
 	fs := flag.NewFlagSet("flow-client", flag.ExitOnError)
@@ -146,14 +160,16 @@ func flowClient(args []string) {
 	check(err)
 	c, err := net.ListenUDP("udp", nil)
 	check(err)
-	end := time.Now().Add(*dur)
+	start := time.Now()
+	end := start.Add(*dur)
 	go func() {
 		for time.Now().Before(end) {
 			c.WriteToUDP(helloMagic, ra)
 			time.Sleep(100 * time.Millisecond)
 		}
 	}()
-	var r flowResult
+	r := flowResult{StartNs: start.UnixNano(), TimelineMs: timelineMs,
+		Timeline: make([]uint32, int(*dur/(timelineMs*time.Millisecond))+1)}
 	var first, top uint64
 	var seen bitset // by seq-first: a 2 h soak at 5,000 packets/s is 4.5 MB
 	var t0, last time.Time
@@ -185,21 +201,23 @@ func flowClient(args []string) {
 		last = now
 		r.Received++
 		r.Bytes += uint64(n)
+		if i := int(now.Sub(start) / (timelineMs * time.Millisecond)); i >= 0 && i < len(r.Timeline) {
+			r.Timeline[i]++
+		}
 		if seq < top {
 			r.Reordered++
 		}
 		top = max(top, seq)
 	}
+	stop := time.Now()
+	r.Seconds = stop.Sub(start).Seconds()
+	r.Bps = float64(r.Bytes*8) / r.Seconds
+	r.LeadingGap = r.Seconds * 1000
 	if first != 0 {
-		r.Seconds = time.Since(t0).Seconds()
+		r.LeadingGap = t0.Sub(start).Seconds() * 1000
+		r.TrailingGap = stop.Sub(last).Seconds() * 1000
 		r.Expected = top - first + 1
 		r.Lost = r.Expected - r.Received
-		if g := time.Since(last).Seconds() * 1000; g > r.LongestGap {
-			r.LongestGap = g
-		}
-		if r.Seconds > 0 {
-			r.Bps = float64(r.Bytes*8) / r.Seconds
-		}
 		var run uint64
 		for i := uint64(0); i <= top-first; i++ {
 			if seen.has(i) {

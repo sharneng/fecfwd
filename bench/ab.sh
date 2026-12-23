@@ -16,16 +16,16 @@ repo=$(cd "$here/.." && pwd)
 # ---- settings (environment) ----
 MODE=${MODE:-full}
 if [ "$MODE" = quick ]; then
-    RUNS=${RUNS:-1}; DUR=${DUR:-20}; CHURN_S=${CHURN_S:-5}; SOAK=${SOAK:-0}
+    RUNS=${RUNS:-1}; DUR=${DUR:-20}; SOAK=${SOAK:-0}
 else
-    RUNS=${RUNS:-5}; DUR=${DUR:-60}; CHURN_S=${CHURN_S:-60}; SOAK=${SOAK:-1}
+    RUNS=${RUNS:-5}; DUR=${DUR:-60}; SOAK=${SOAK:-1}
 fi
 SCENARIOS=${SCENARIOS:-"steady restart redial hostile churn mixed"}
 [ "$SOAK" = 1 ] && SCENARIOS="$SCENARIOS soak"
 PROFILES=${PROFILES:-"clean night-bad day overflow"}
 STEADY_CASES=${STEADY_CASES:-"tun-tcp tun-udp udp-udp"}
 BASE=${BASE:-night-bad}             # loss profile of the restart, redial, hostile and mixed scenarios
-CHURN_DUR=${CHURN_DUR:-$((4 * CHURN_S))} # one cycle: clean, night-bad, clean, day
+CHURN_S=${CHURN_S:-5}               # churn: the profile changes this often, cycling clean, night-bad, clean, day for the run's DUR
 SOAK_DUR=${SOAK_DUR:-7200}
 SOAK_CASE=${SOAK_CASE:-tun-tcp}
 SOAK_LABELS=${SOAK_LABELS:-"A B"}
@@ -189,6 +189,9 @@ tun_up() {
     done
 }
 
+# mark DIR: the action's time (the containers' clock), from which the report measures resume
+mark() { echo "action_at_ns=$(x "$spoke" /out/bin/abtool now)" >>"$1/meta"; }
+
 # run_case SCENARIO CASE LABEL HUBBIN SPOKEBIN RUN PROFILE [ACTION] [HUB_EXTRA] [SPOKE_EXTRA]
 # CASE is LEG-TRAFFIC: tun-tcp, tun-udp, udp-udp, with an optional prefix (hub-, spoke-).
 run_case() {
@@ -199,7 +202,6 @@ run_case() {
     local lt=${cs#hub-}
     lt=${lt#spoke-}
     local leg=${lt%-*} traffic=${lt#*-} dur=$DUR
-    [ "$sc" = churn ] && dur=$CHURN_DUR
     [ "$sc" = soak ] && dur=$SOAK_DUR
     local burst=$FLOW_BURST
     [ "$prof" = overflow ] && burst=$OVERFLOW_BURST
@@ -227,6 +229,10 @@ run=$n
 seed=$seed
 profile=$prof
 seconds=$dur
+mode=$MODE
+runs_expected=$RUNS
+leg=$leg
+action=$action
 baseline=steady-$BASE
 hub_flags=$hf
 spoke_flags=$sf
@@ -253,22 +259,26 @@ EOF
     fi
     sleep 0.5
     local tpid
+    echo "traffic_start_ns=$(x "$spoke" /out/bin/abtool now)" >>"$hd/meta"
+    # The traffic client's exit status goes to traffic.status (timeout: 124).
     if [ "$traffic" = tcp ]; then
-        x "$spoke" timeout $((dur + 60)) iperf3 -c 10.91.0.1 -p 5201 -R -P "$STREAMS" -t "$dur" --json >"$hd/traffic.json" 2>&1 &
+        { st=0; x "$spoke" timeout $((dur + 60)) iperf3 -c 10.91.0.1 -p 5201 -R -P "$STREAMS" -t "$dur" --json >"$hd/traffic.json" 2>"$hd/traffic.err" || st=$?
+          echo $st >"$hd/traffic.status"; } &
     else
         local dst=127.0.0.1:5301
         [ "$leg" = tun ] && dst=10.91.0.1:5301
-        x "$spoke" timeout $((dur + 60)) /out/bin/abtool flow-client -r $dst -t "${dur}s" -o "$d/traffic.json" &
+        { st=0; x "$spoke" timeout $((dur + 60)) /out/bin/abtool flow-client -r $dst -t "${dur}s" -o "$d/traffic.json" 2>"$hd/traffic.err" || st=$?
+          echo $st >"$hd/traffic.status"; } &
     fi
     tpid=$!
     case $action in
     restart-hub)
-        sleep $((dur / 2)); stopfec "$hub"; start "$hub" "$hb" 1 "$d" "$hf" ;;
+        sleep $((dur / 2)); mark "$hd"; stopfec "$hub"; start "$hub" "$hb" 1 "$d" "$hf" ;;
     restart-spoke)
-        sleep $((dur / 2)); stopfec "$spoke"; start "$spoke" "$sb" 1 "$d" "$sf" ;;
+        sleep $((dur / 2)); mark "$hd"; stopfec "$spoke"; start "$spoke" "$sb" 1 "$d" "$sf" ;;
     redial)
         # The spoke comes back from a new address and port; the hub still holds the old session.
-        sleep $((dur / 2)); stopfec "$spoke"
+        sleep $((dur / 2)); mark "$hd"; stopfec "$spoke"
         x "$spoke" ip route replace "$HUB_IP/32" dev eth0 src "$SPOKE_IP2"
         start "$spoke" "$sb" 1 "$d" "$sf" ;;
     hostile)
@@ -313,12 +323,16 @@ for sc in $SCENARIOS; do
                 done
             done ;;
         restart)
-            for cs in hub-tun-tcp spoke-tun-tcp hub-udp-udp spoke-udp-udp; do
+            for cs in hub-tun-tcp spoke-tun-tcp hub-tun-udp spoke-tun-udp hub-udp-udp spoke-udp-udp; do
                 for lb in A B; do run_case restart $cs $lb $lb $lb "$n" "$BASE" "restart-${cs%%-*}"; done
             done ;;
-        redial | hostile)
+        redial)
+            for cs in tun-tcp tun-udp udp-udp; do
+                for lb in A B; do run_case redial $cs $lb $lb $lb "$n" "$BASE" redial; done
+            done ;;
+        hostile)
             for cs in tun-tcp udp-udp; do
-                for lb in A B; do run_case $sc $cs $lb $lb $lb "$n" "$BASE" $sc; done
+                for lb in A B; do run_case hostile $cs $lb $lb $lb "$n" "$BASE" hostile; done
             done ;;
         churn)
             for cs in tun-tcp udp-udp; do
