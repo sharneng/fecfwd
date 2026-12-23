@@ -193,6 +193,43 @@ func TestLateAfterEviction(t *testing.T) {
 	}
 }
 
+// A shard rebuilt with length 0 is refused like an oversized one (issue #70): the decoder never
+// delivers a payload validFrame would refuse. With k=1, m=1 the parity shard is the data shard.
+func TestRebuildEmptyPayload(t *testing.T) {
+	p := &pool{}
+	d := newDecoder(p)
+	var got []string
+	out := func(b []byte) { got = append(got, string(b)) }
+	frame := func(seq uint32, idx int, typ byte, body string) {
+		b := p.get()
+		b[0] = typ
+		binary.BigEndian.PutUint32(b[1:5], seq)
+		b[5] = byte(idx)
+		if typ == tData {
+			binary.BigEndian.PutUint16(b[6:8], uint16(len(body)))
+		} else {
+			b[6], b[7] = 1, 1
+		}
+		copy(b[hdrLen:], body)
+		if !d.packet(b, hdrLen+len(body), out) {
+			p.put(b)
+		}
+	}
+	frame(10, 1, tParity, "\x00\x03abc") // a real parity shard: rebuilt
+	if strings.Join(got, ",") != "abc" || d.rebuilt != 1 || d.bad != 0 {
+		t.Fatalf("real shard: delivered %q, rebuilt %d, bad %d", got, d.rebuilt, d.bad)
+	}
+	got = nil
+	frame(11, 1, tParity, "\x00\x00\x00") // zeros: length 0
+	if len(got) != 0 || d.rebuilt != 1 || d.bad != 1 {
+		t.Fatalf("zero shard: delivered %q, rebuilt %d, bad %d; want nothing, 1, 1", got, d.rebuilt, d.bad)
+	}
+	frame(11, 0, tData, "a") // the block's data still arrives normally
+	if strings.Join(got, ",") != "a" {
+		t.Fatalf("data after a refused repair: delivered %q", got)
+	}
+}
+
 // The reedsolomon internals noTable16 relies on must still be there.
 func TestNoTable16(t *testing.T) {
 	for _, km := range [][2]int{{1, 1}, {4, 2}, {20, 1}, {20, 10}} {
