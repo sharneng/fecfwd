@@ -3,9 +3,11 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -172,11 +174,11 @@ func TestVerdict(t *testing.T) {
 	}
 	for sc, want := range map[string]string{"steady-x": "pass", "slow": "**FAIL**: throughput 90% of A",
 		"lossy": "**FAIL**: unrecovered above A"} {
-		if got := verdict(all, sc, "udp-udp", "B"); got != want {
+		if got := verdict(all, planFor(all), sc, "udp-udp", "B"); got != want {
 			t.Errorf("%s: %q, want %q", sc, got, want)
 		}
 	}
-	if v := verdict(all, "steady-x", "udp-udp", "A"); v != "" {
+	if v := verdict(all, planFor(all), "steady-x", "udp-udp", "A"); v != "" {
 		t.Errorf("A row has a check: %q", v)
 	}
 }
@@ -194,7 +196,7 @@ func TestVerdictLimitAnyRun(t *testing.T) {
 		a, b = append(a, ra), append(b, rb)
 	}
 	all := map[string]map[string]map[string][]run{"steady-x": {"udp-udp": ab(a, b)}}
-	if got := verdict(all, "steady-x", "udp-udp", "B"); got != "**FAIL**: rx-limited > 0" {
+	if got := verdict(all, planFor(all), "steady-x", "udp-udp", "B"); got != "**FAIL**: rx-limited > 0" {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -223,7 +225,7 @@ func TestVerdictIncomplete(t *testing.T) {
 		if name == "hostile no base" {
 			sc = "hostile"
 		}
-		if got := verdict(all, sc, "udp-udp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**") {
+		if got := verdict(all, planFor(all), sc, "udp-udp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**") {
 			t.Errorf("%s: %q", name, got)
 		}
 	}
@@ -231,7 +233,7 @@ func TestVerdictIncomplete(t *testing.T) {
 	tun := good(100, 10)
 	delete(tun.hub, "session-limited")
 	all := map[string]map[string]map[string][]run{"s": {"tun-tcp": ab([]run{good(100, 10)}, []run{tun})}}
-	if got := verdict(all, "s", "tun-tcp", "B"); got != "pass" {
+	if got := verdict(all, planFor(all), "s", "tun-tcp", "B"); got != "pass" {
 		t.Errorf("tun: %q", got)
 	}
 }
@@ -242,7 +244,7 @@ func TestVerdictDataDenominator(t *testing.T) {
 	a, b := good(100, 10), good(100, 12)
 	a.spoke["expected"], b.spoke["expected"] = 1000, 1500 // wire: 1.0 % vs 0.8 %
 	all := map[string]map[string]map[string][]run{"s": {"udp-udp": ab([]run{a}, []run{b})}}
-	if got := verdict(all, "s", "udp-udp", "B"); got != "**FAIL**: unrecovered above A" {
+	if got := verdict(all, planFor(all), "s", "udp-udp", "B"); got != "**FAIL**: unrecovered above A" {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -255,17 +257,17 @@ func TestVerdictRestart(t *testing.T) {
 		return r
 	}
 	all := map[string]map[string]map[string][]run{"restart": {"hub-udp-udp": ab([]run{mk(true)}, []run{mk(true)})}}
-	if got := verdict(all, "restart", "hub-udp-udp", "B"); got != "pass" {
+	if got := verdict(all, planFor(all), "restart", "hub-udp-udp", "B"); got != "pass" {
 		t.Errorf("resumed: %q", got)
 	}
 	all["restart"]["hub-udp-udp"]["B"] = []run{mk(false)}
-	if got := verdict(all, "restart", "hub-udp-udp", "B"); got != "**FAIL**: delivery did not resume to the end" {
+	if got := verdict(all, planFor(all), "restart", "hub-udp-udp", "B"); got != "**FAIL**: delivery did not resume to the end" {
 		t.Errorf("not resumed: %q", got)
 	}
 	noMark := mk(true)
 	delete(noMark.meta, "action_at_ns")
 	all["restart"]["hub-udp-udp"]["B"] = []run{noMark}
-	if got := verdict(all, "restart", "hub-udp-udp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**") {
+	if got := verdict(all, planFor(all), "restart", "hub-udp-udp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**") {
 		t.Errorf("no action time: %q", got)
 	}
 }
@@ -291,15 +293,41 @@ func TestMixedVerdict(t *testing.T) {
 		{"hubA-spokeB-rt", "udp", 0, 40, false},
 	}
 	for _, c := range cases {
-		got := mixedVerdict(c.lb, []run{mk(c.leg, c.aBad, c.aRep)})
+		cs := c.leg + "-tcp"
+		rs := []run{mk(c.leg, c.aBad, c.aRep)}
+		got := mixedVerdict(onePlan("mixed", cs, c.lb, 1), cs, c.lb, rs)
 		if (got == "pass") != c.pass {
 			t.Errorf("%s %s bad %v reports %v: %q", c.lb, c.leg, c.aBad, c.aRep, got)
 		}
 	}
 	r := mk("udp", 0, 50)
 	r.trafficErr = "x"
-	if got := mixedVerdict("hubA-spokeB", []run{r}); !strings.HasPrefix(got, "**INCOMPLETE**") {
+	pl := onePlan("mixed", "udp-udp", "hubA-spokeB", 1)
+	if got := mixedVerdict(pl, "udp-udp", "hubA-spokeB", []run{r}); !strings.HasPrefix(got, "**INCOMPLETE**") {
 		t.Errorf("traffic error: %q", got)
+	}
+	// the B end's limit counters gate mixed runs too (#74 re-review)
+	r = mk("udp", 0, 50)
+	r.spoke["rx-limited"] = 1 // hubA-spokeB: B is the spoke
+	if got := mixedVerdict(pl, "udp-udp", "hubA-spokeB", []run{r}); got != "**FAIL**: rx-limited > 0" {
+		t.Errorf("B spoke rx-limited: %q", got)
+	}
+	r = mk("udp", 0, 50)
+	r.hub["rx-limited"] = 1 // the A hub's are not B's, and v0.3.0 has none
+	if got := mixedVerdict(pl, "udp-udp", "hubA-spokeB", []run{r}); got != "pass" {
+		t.Errorf("A hub counter: %q", got)
+	}
+	r = mk("udp", 0, 50)
+	delete(r.spoke, "codec-limited")
+	if got := mixedVerdict(pl, "udp-udp", "hubA-spokeB", []run{r}); !strings.HasPrefix(got, "**INCOMPLETE**") {
+		t.Errorf("B spoke counter missing: %q", got)
+	}
+	// hubB in UDP mode: the B hub's session counters are required and gated
+	r = good(50, 10)
+	r.hub["session-rate-limited"] = 2
+	pl = onePlan("mixed", "udp-udp", "hubB-spokeA", 1)
+	if got := mixedVerdict(pl, "udp-udp", "hubB-spokeA", []run{r}); got != "**FAIL**: session-rate-limited > 0" {
+		t.Errorf("B hub session: %q", got)
 	}
 }
 
@@ -321,14 +349,123 @@ func TestSoakVerdict(t *testing.T) {
 		"no trend": {mk(120, 2, math.NaN()), "**INCOMPLETE**"},
 	} {
 		all := map[string]map[string]map[string][]run{"soak": {"tun-tcp": {"B": {c.r}}}}
-		if got := verdict(all, "soak", "tun-tcp", "B"); !strings.HasPrefix(got, c.want) {
+		if got := verdict(all, planFor(all), "soak", "tun-tcp", "B"); !strings.HasPrefix(got, c.want) {
 			t.Errorf("%s: %q", name, got)
 		}
 	}
 	bad := mk(120, 2, 0)
 	bad.trafficErr = "x"
 	all := map[string]map[string]map[string][]run{"soak": {"tun-tcp": {"B": {bad}}}}
-	if got := verdict(all, "soak", "tun-tcp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**") {
+	if got := verdict(all, planFor(all), "soak", "tun-tcp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**") {
 		t.Errorf("soak traffic error: %q", got)
+	}
+}
+
+// planFor is the plan the runs' metadata describes: each observed row with its runs_expected.
+func planFor(all map[string]map[string]map[string][]run) plan {
+	pl := plan{ok: true, mode: "full", runs: map[string]int{}}
+	for sc, cases := range all {
+		for cs, labels := range cases {
+			for lb, rs := range labels {
+				if len(rs) > 0 {
+					n, _ := strconv.Atoi(rs[0].meta["runs_expected"])
+					pl.runs[sc+"/"+cs+"/"+lb] = n
+					pl.total += n
+				}
+			}
+		}
+	}
+	return pl
+}
+
+func onePlan(sc, cs, lb string, n int) plan {
+	return plan{ok: true, runs: map[string]int{sc + "/" + cs + "/" + lb: n}, total: n}
+}
+
+// TestPlanRows: a planned row with no runs gets a check, and the check is INCOMPLETE (#74
+// re-review: a missing B, label or case vanished from the summary).
+func TestPlanRows(t *testing.T) {
+	d := t.TempDir()
+	os.WriteFile(filepath.Join(d, "plan"), []byte("mode=full\nsubset=\nrun steady-clean udp-udp A 1 60\nrun steady-clean udp-udp B 1 60\n"+
+		"run mixed tun-tcp hubA-spokeB 1 60\nrun soak tun-tcp A 1 7200\nrun soak tun-tcp B 1 7200\n"), 0o644)
+	pl := loadPlan(d)
+	if !pl.ok || pl.total != 5 || pl.mode != "full" || pl.runs["soak/tun-tcp/B"] != 1 {
+		t.Fatalf("plan %+v", pl)
+	}
+	a := good(100, 10)
+	a.meta["seconds"] = "60"
+	all := rows(map[string]map[string]map[string][]run{"steady-clean": {"udp-udp": {"A": {a}}}}, pl)
+	for _, k := range [][3]string{{"steady-clean", "udp-udp", "B"}, {"mixed", "tun-tcp", "hubA-spokeB"}, {"soak", "tun-tcp", "B"}} {
+		if _, ok := all[k[0]][k[1]][k[2]]; !ok {
+			t.Fatalf("no row for %v", k)
+		}
+		if got := verdict(all, pl, k[0], k[1], k[2]); !strings.HasPrefix(got, "**INCOMPLETE**") {
+			t.Errorf("%v: %q", k, got)
+		}
+	}
+	// no plan: INCOMPLETE even when the runs are there
+	full := map[string]map[string]map[string][]run{"s": {"udp-udp": ab([]run{good(100, 10)}, []run{good(100, 10)})}}
+	if got := verdict(full, plan{}, "s", "udp-udp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**: no run plan") {
+		t.Errorf("no plan: %q", got)
+	}
+	// metadata that disagrees with the plan, or is missing
+	bad := good(100, 10)
+	bad.meta["runs_expected"] = "x"
+	full["s"]["udp-udp"]["B"] = []run{bad}
+	if got := verdict(full, onePlan("s", "udp-udp", "B", 1), "s", "udp-udp", "B"); !strings.HasPrefix(got, "**INCOMPLETE**") {
+		t.Errorf("bad runs_expected: %q", got)
+	}
+}
+
+// TestSoakPlannedOnce: the full-mode soak runs once per label; with that plan a flat soak passes
+// (#74 re-review: runs_expected was RUNS=5 and the soak was always INCOMPLETE).
+func TestSoakPlannedOnce(t *testing.T) {
+	r := good(50, 10)
+	r.meta["seconds"], r.meta["runs_expected"] = "7200", "1"
+	r.samples, r.sampleH, r.rssTrend = [2]int{120, 120}, [2]float64{2, 2}, [2]float64{0, 0}
+	r.rssH, r.rssS = 20, 20
+	pl := onePlan("soak", "tun-tcp", "B", 1)
+	all := map[string]map[string]map[string][]run{"soak": {"tun-tcp": {"B": {r}}}}
+	if got := verdict(all, pl, "soak", "tun-tcp", "B"); got != "pass" {
+		t.Fatalf("flat soak: %q", got)
+	}
+	r.spoke["rx-limited"] = 1 // the limit gate applies to the B soak too
+	if got := verdict(all, pl, "soak", "tun-tcp", "B"); got != "**FAIL**: rx-limited > 0" {
+		t.Errorf("soak rx-limited: %q", got)
+	}
+}
+
+// TestReadRunDuration: a traffic result shorter than the run's window, or a run without a valid
+// window, is a traffic error (#74 re-review).
+func TestReadRunDuration(t *testing.T) {
+	mk := func(meta, traffic string) run {
+		d := t.TempDir()
+		os.WriteFile(filepath.Join(d, "meta"), []byte(meta), 0o644)
+		os.WriteFile(filepath.Join(d, "traffic.json"), []byte(traffic), 0o644)
+		os.WriteFile(filepath.Join(d, "traffic.status"), []byte("0\n"), 0o644)
+		return readRun(d)
+	}
+	flow := func(secs float64) string {
+		return fmt.Sprintf(`{"bits_per_second": 4e7, "expected": 1000, "lost": 1, "seconds": %g}`, secs)
+	}
+	iperf := func(secs float64) string {
+		return fmt.Sprintf(`{"end": {"sum_received": {"bits_per_second": 1e7, "seconds": %g}}}`, secs)
+	}
+	for name, c := range map[string]struct {
+		meta, traffic string
+		ok            bool
+	}{
+		"flow full":   {"seconds=60\n", flow(60.0), true},
+		"flow short":  {"seconds=60\n", flow(41.3), false},
+		"iperf full":  {"seconds=60\n", iperf(59.6), true},
+		"iperf short": {"seconds=60\n", iperf(30), false},
+		"soak short":  {"seconds=7200\n", iperf(3600), false},
+		"no seconds":  {"scenario=x\n", flow(60), false},
+		"bad seconds": {"seconds=abc\n", flow(60), false},
+		"flow error":  {"seconds=60\n", `{"bits_per_second": 4e7, "expected": 1000, "seconds": 60, "error": "read: connection refused"}`, false},
+	} {
+		if r := mk(c.meta, c.traffic); (r.trafficErr == "") != c.ok {
+			t.Errorf("%s: traffic error %q", name, r.trafficErr)
+		}
 	}
 }

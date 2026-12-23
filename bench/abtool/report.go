@@ -18,6 +18,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -56,8 +57,9 @@ func report(args []string) {
 		os.Exit(2)
 	}
 	dir := fs.Arg(0)
-	all := load(dir)
-	quick := false
+	pl := loadPlan(dir)
+	all := rows(load(dir), pl)
+	quick := pl.mode == "quick"
 	for _, cases := range all {
 		for _, labels := range cases {
 			for _, rs := range labels {
@@ -73,7 +75,7 @@ func report(args []string) {
 	for _, sc := range sortedKeys(all) {
 		for _, cs := range sortedKeys(all[sc]) {
 			for _, lb := range sortedKeys(all[sc][cs]) {
-				v := verdict(all, sc, cs, lb)
+				v := verdict(all, pl, sc, cs, lb)
 				checks[sc+"/"+cs+"/"+lb] = v
 				switch {
 				case v == "":
@@ -87,12 +89,31 @@ func report(args []string) {
 			}
 		}
 	}
+	if !pl.ok {
+		count["incomplete"]++ // the plan itself: without it, nothing shows what is missing
+	}
 	w := bufio.NewWriter(os.Stdout)
 	defer w.Flush()
 	fmt.Fprintf(w, "# A/B report: %s\n\n", dir)
 	if quick {
-		fmt.Fprintln(w, "**MODE=quick: a smoke check of the harness, not the release gate.** One run per case has no run-to-run spread, so a check here is a signal only.")
+		fmt.Fprintln(w, "**MODE=quick: a smoke check of the harness, not the release gate.** With the quick default of one run per case there is no run-to-run spread, so a check here is a signal only.")
 		fmt.Fprintln(w)
+	}
+	found := 0
+	for _, cases := range all {
+		for _, labels := range cases {
+			for _, rs := range labels {
+				found += len(rs)
+			}
+		}
+	}
+	switch {
+	case !pl.ok:
+		fmt.Fprintf(w, "**No run plan (OUT/plan): every check is INCOMPLETE,** and missing rows can't be listed. Runs found: %d.\n\n", found)
+	case pl.subset != "":
+		fmt.Fprintf(w, "**Subset run:** %s. Runs planned: %d; found: %d.\n\n", pl.subset, pl.total, found)
+	default:
+		fmt.Fprintf(w, "Runs planned: %d (MODE=%s defaults); found: %d.\n\n", pl.total, pl.mode, found)
 	}
 	fmt.Fprintf(w, "Checks: %d pass, %d FAIL, %d INCOMPLETE.\n\n", count["pass"], count["fail"], count["incomplete"])
 	fmt.Fprintln(w, "Each figure is the median over runs, with [min–max] when there is more than one run. h/s: hub/spoke.")
@@ -137,6 +158,63 @@ func report(args []string) {
 	}
 }
 
+// plan is what the harness set out to run (OUT/plan): the runs per scenario/case/label.
+type plan struct {
+	ok           bool
+	mode, subset string
+	runs         map[string]int // "scenario/case/label" → runs
+	total        int
+}
+
+func loadPlan(dir string) plan {
+	p := plan{runs: map[string]int{}}
+	b, err := os.ReadFile(filepath.Join(dir, "plan"))
+	if err != nil {
+		return p
+	}
+	p.ok = true
+	for _, l := range strings.Split(string(b), "\n") {
+		f := strings.Fields(l)
+		switch {
+		case strings.HasPrefix(l, "mode="):
+			p.mode = strings.TrimPrefix(l, "mode=")
+		case strings.HasPrefix(l, "subset="):
+			p.subset = strings.TrimPrefix(l, "subset=")
+		case len(f) >= 4 && f[0] == "run": // run SCENARIO CASE LABEL N SECONDS
+			p.runs[f[1]+"/"+f[2]+"/"+f[3]]++
+			p.total++
+		}
+	}
+	return p
+}
+
+// rows lists every scenario → case → label that is planned or has runs, so a planned row with no
+// runs still gets a row and a check.
+func rows(all map[string]map[string]map[string][]run, pl plan) map[string]map[string]map[string][]run {
+	out := map[string]map[string]map[string][]run{}
+	add := func(sc, cs, lb string, rs []run) {
+		if out[sc] == nil {
+			out[sc] = map[string]map[string][]run{}
+		}
+		if out[sc][cs] == nil {
+			out[sc][cs] = map[string][]run{}
+		}
+		out[sc][cs][lb] = rs
+	}
+	for k := range pl.runs {
+		p := strings.SplitN(k, "/", 3)
+		add(p[0], p[1], p[2], nil)
+	}
+	for sc, cases := range all {
+		for cs, labels := range cases {
+			for lb, rs := range labels {
+				add(sc, cs, lb, rs)
+			}
+		}
+	}
+	return out
+}
+
 // load reads every run: scenario → case → label → runs.
 func load(dir string) map[string]map[string]map[string][]run {
 	metas, err := filepath.Glob(filepath.Join(dir, "*", "*", "*", "run*", "meta"))
@@ -177,6 +255,12 @@ func readRun(rd string) run {
 		}
 	} else if st := strings.TrimSpace(string(b)); st != "0" && r.trafficErr == "" {
 		r.trafficErr = "traffic client exited with status " + st
+	}
+	// the traffic must have covered the run's window (meta seconds), within timing tolerance
+	if secs, err := strconv.ParseFloat(r.meta["seconds"], 64); err != nil || secs <= 0 {
+		r.trafficErr = cmp.Or(r.trafficErr, "no valid seconds in meta")
+	} else if r.trafficErr == "" && t.secs < secs-max(1, 0.02*secs) {
+		r.trafficErr = fmt.Sprintf("traffic ran %.1f of %.0f s", t.secs, secs)
 	}
 	r.resumeMs, r.resumed = math.NaN(), false
 	if at, err := strconv.ParseInt(r.meta["action_at_ns"], 10, 64); err == nil {
@@ -232,6 +316,7 @@ func parseStats(line string) map[string]float64 {
 // traffic is a traffic result: flow-client's, or iperf3's.
 type traffic struct {
 	mbps, loss, gap, lead, trail float64
+	secs                         float64 // elapsed: flow seconds, iperf's receiver seconds
 	err                          string
 	// flow: packets per bucket from startNs; iperf: bytes per interval from the traffic start
 	startNs   int64
@@ -253,7 +338,8 @@ func readTraffic(path string) traffic {
 		Error string `json:"error"`
 		End   *struct {
 			SumReceived *struct {
-				Bps *float64 `json:"bits_per_second"`
+				Bps     *float64 `json:"bits_per_second"`
+				Seconds float64  `json:"seconds"`
 			} `json:"sum_received"`
 		} `json:"end"`
 		Intervals []struct {
@@ -265,6 +351,7 @@ func readTraffic(path string) traffic {
 		} `json:"intervals"`
 		// flow-client
 		Bps        *float64  `json:"bits_per_second"`
+		Seconds    float64   `json:"seconds"`
 		Expected   float64   `json:"expected"`
 		Lost       float64   `json:"lost"`
 		Gap        float64   `json:"longest_gap_ms"`
@@ -280,7 +367,7 @@ func readTraffic(path string) traffic {
 	}
 	switch {
 	case j.Bps != nil:
-		t.mbps, t.gap, t.lead, t.trail = *j.Bps/1e6, j.Gap, j.Lead, j.Trail
+		t.mbps, t.gap, t.lead, t.trail, t.secs = *j.Bps/1e6, j.Gap, j.Lead, j.Trail, j.Seconds
 		t.startNs, t.bucketMs, t.timeline = j.StartNs, j.TimelineMs, j.Timeline
 		if j.Expected > 0 {
 			t.loss = 100 * j.Lost / j.Expected
@@ -288,7 +375,7 @@ func readTraffic(path string) traffic {
 			t.err = "flow: nothing received"
 		}
 	case j.End != nil && j.End.SumReceived != nil && j.End.SumReceived.Bps != nil: // TCP
-		t.mbps = *j.End.SumReceived.Bps / 1e6
+		t.mbps, t.secs = *j.End.SumReceived.Bps/1e6, j.End.SumReceived.Seconds
 		for _, iv := range j.Intervals {
 			t.intervals = append(t.intervals, iperfInterval{iv.Sum.Start, iv.Sum.End, iv.Sum.Bytes})
 		}
@@ -485,12 +572,21 @@ func (e *evidence) need(ok bool, what string) {
 	}
 }
 
-// runsOK requires the expected number of runs (meta runs_expected), each with a valid traffic
-// result and the counters every version logs.
-func (e *evidence) runsOK(lb string, rs []run) {
-	want, _ := strconv.Atoi(firstMeta(rs, "runs_expected"))
-	e.need(len(rs) > 0 && len(rs) >= want, fmt.Sprintf("%s: %d of %d runs", lb, len(rs), want))
+// runsOK requires every planned run, each with metadata that agrees with the plan, a valid
+// traffic result over the run's window, and the counters every version logs.
+func (e *evidence) runsOK(pl plan, sc, cs, lb string, rs []run) {
+	want := pl.runs[sc+"/"+cs+"/"+lb]
+	switch {
+	case !pl.ok:
+		e.need(false, "no run plan")
+	case want == 0:
+		e.need(false, lb+": not in the plan")
+	default:
+		e.need(len(rs) >= want, fmt.Sprintf("%s: %d of %d runs", lb, len(rs), want))
+	}
 	for i, r := range rs {
+		n, err := strconv.Atoi(r.meta["runs_expected"])
+		e.need(err == nil && (!pl.ok || n == want), fmt.Sprintf("%s run %d runs_expected %q", lb, i+1, r.meta["runs_expected"]))
 		e.need(r.trafficErr == "", fmt.Sprintf("%s run %d traffic", lb, i+1))
 		for _, k := range []string{"expected", "delivered", "rebuilt", "unrecovered", "bad", "reports"} {
 			e.need(!math.IsNaN(get(r.spoke, k)), fmt.Sprintf("%s run %d spoke %s", lb, i+1, k))
@@ -522,14 +618,18 @@ func allRuns(rs []run, f func(run) bool) bool {
 
 // verdict applies the pass criteria of issue #73: to label B of an A/B case, to every mixed-
 // version label, and to every soak label. Other rows (A) have none.
-func verdict(all map[string]map[string]map[string][]run, sc, cs, lb string) string {
+func verdict(all map[string]map[string]map[string][]run, pl plan, sc, cs, lb string) string {
 	labels := all[sc][cs]
 	rs := labels[lb]
 	var miss evidence
 	var fails []string
 	switch {
 	case sc == "soak":
-		miss.runsOK(lb, rs)
+		miss.runsOK(pl, sc, cs, lb, rs)
+		if lb == "B" {
+			both := []string{"hub", "spoke"}
+			limitsOK(&miss, &fails, rs, "B", both, both, udpCase(cs), udpCase(cs))
+		}
 		secs, _ := strconv.ParseFloat(firstMeta(rs, "seconds"), 64)
 		for i, side := range []string{"hub", "spoke"} {
 			for k, r := range rs {
@@ -543,40 +643,21 @@ func verdict(all map[string]map[string]map[string][]run, sc, cs, lb string) stri
 		}
 		return outcome(miss, fails)
 	case sc == "mixed":
-		return mixedVerdict(lb, rs)
+		return mixedVerdict(pl, cs, lb, rs)
 	case lb != "B":
 		return ""
 	}
 	a := labels["A"]
-	miss.runsOK("A", a)
-	miss.runsOK("B", rs)
-	udp := strings.HasPrefix(strings.TrimPrefix(strings.TrimPrefix(cs, "hub-"), "spoke-"), "udp")
-	limits := []string{"codec-limited", "rx-limited"}
-	for i, r := range rs {
-		for _, k := range limits {
-			miss.need(!math.IsNaN(get(r.hub, k)) && !math.IsNaN(get(r.spoke, k)), fmt.Sprintf("B run %d %s", i+1, k))
-		}
-		if udp {
-			for _, k := range []string{"session-limited", "session-rate-limited"} {
-				miss.need(!math.IsNaN(get(r.hub, k)), fmt.Sprintf("B run %d hub %s", i+1, k))
-			}
-		}
-	}
+	miss.runsOK(pl, sc, cs, "A", a)
+	miss.runsOK(pl, sc, cs, "B", rs)
 	hostile := sc == "hostile"
-	// legitimate traffic only: every limit counter 0 in every run (under hostile load the hub's
-	// count the attacker, so only the spoke's are checked)
-	for _, k := range append(limits, "session-limited", "session-rate-limited") {
-		sides := []func(string) func(run) float64{hub, spoke}
-		if hostile {
-			sides = sides[1:]
-		}
-		for _, side := range sides {
-			if _, _, hi, n := med(rs, side(k)); n > 0 && hi > 0 {
-				fails = append(fails, k+" > 0")
-				break
-			}
-		}
+	// legitimate traffic only: under hostile load the hub's limit counters count the attacker, so
+	// only the spoke's are checked
+	both, checked := []string{"hub", "spoke"}, []string{"hub", "spoke"}
+	if hostile {
+		checked = []string{"spoke"}
 	}
+	limitsOK(&miss, &fails, rs, "B", both, checked, udpCase(cs), udpCase(cs) && !hostile)
 	bt, _, _, nb := med(rs, func(r run) float64 { return r.mbps })
 	at, _, _, na := med(a, func(r run) float64 { return r.mbps })
 	if nb > 0 && na > 0 && bt < 0.95*at {
@@ -607,20 +688,61 @@ func verdict(all map[string]map[string]map[string][]run, sc, cs, lb string) stri
 	return outcome(miss, fails)
 }
 
+func udpCase(cs string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(strings.TrimPrefix(cs, "hub-"), "spoke-"), "udp")
+}
+
+// limitsOK requires a main (B) end's limit counters and checks that each is 0 in every run.
+// need: the ends whose codec-limited and rx-limited must be logged; check: the ends whose must be
+// 0 (hostile: the spoke only, since the hub counts the attacker). needSession and checkSession
+// do the same for the hub's session-limited and session-rate-limited (UDP mode only).
+func limitsOK(miss *evidence, fails *[]string, rs []run, who string, need, check []string, needSession, checkSession bool) {
+	end := map[string]func(string) func(run) float64{"hub": hub, "spoke": spoke}
+	for i, r := range rs {
+		for _, k := range []string{"codec-limited", "rx-limited"} {
+			for _, e := range need {
+				miss.need(!math.IsNaN(end[e](k)(r)), fmt.Sprintf("%s run %d %s %s", who, i+1, e, k))
+			}
+		}
+		if needSession {
+			for _, k := range []string{"session-limited", "session-rate-limited"} {
+				miss.need(!math.IsNaN(hub(k)(r)), fmt.Sprintf("%s run %d hub %s", who, i+1, k))
+			}
+		}
+	}
+	zero := func(k string, ends []string) {
+		for _, e := range ends {
+			if _, _, hi, n := med(rs, end[e](k)); n > 0 && hi > 0 {
+				*fails = append(*fails, k+" > 0")
+				return
+			}
+		}
+	}
+	zero("codec-limited", check)
+	zero("rx-limited", check)
+	if checkSession {
+		zero("session-limited", []string{"hub"})
+		zero("session-rate-limited", []string{"hub"})
+	}
+}
+
 // mixedVerdict checks a mixed-version run: the transfer works, and the reports behave as the
 // README says. The B side always takes A's 7-byte reports. Without -report-target, A takes B's
 // too. With it, A drops every one (reports stays 0): over TUN it counts each as bad; in UDP
 // mode with -k the unwrap rejects it and bad stays 0.
-func mixedVerdict(lb string, rs []run) string {
+func mixedVerdict(pl plan, cs, lb string, rs []run) string {
 	var miss evidence
-	miss.runsOK(lb, rs)
+	miss.runsOK(pl, "mixed", cs, lb, rs)
 	var fails []string
-	aSide, bSide := spoke, hub
+	aSide, bSide, bEnd := spoke, hub, "hub"
 	if strings.HasPrefix(lb, "hubA") {
-		aSide, bSide = hub, spoke
+		aSide, bSide, bEnd = hub, spoke, "spoke"
 	}
 	rt := strings.HasSuffix(lb, "-rt")
-	tun := firstMeta(rs, "leg") == "tun"
+	tun := !udpCase(cs)
+	// the B end's limit counters, as in an A/B case; the session counters only on a B hub in UDP mode
+	sess := bEnd == "hub" && !tun
+	limitsOK(&miss, &fails, rs, "B "+bEnd, []string{bEnd}, []string{bEnd}, sess, sess)
 	if !allRuns(rs, func(r run) bool { return r.mbps > 0 }) {
 		fails = append(fails, "no throughput")
 	}

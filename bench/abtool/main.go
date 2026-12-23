@@ -131,7 +131,7 @@ func flowServer(args []string) {
 // delivery resumed after a restart or redial.
 type flowResult struct {
 	StartNs     int64    `json:"start_ns"` // unix ns, the container's clock
-	Seconds     float64  `json:"seconds"`  // the measurement window
+	Seconds     float64  `json:"seconds"`  // elapsed: the window, unless a read error cut it short
 	Received    uint64   `json:"received"`
 	Expected    uint64   `json:"expected"`
 	Lost        uint64   `json:"lost"`
@@ -146,6 +146,7 @@ type flowResult struct {
 	LongestRun  uint64   `json:"longest_run"`     // the longest such run
 	TimelineMs  int      `json:"timeline_ms"`
 	Timeline    []uint32 `json:"timeline"`
+	Error       string   `json:"error,omitempty"` // a read error other than the deadline; the exit status is then 1
 }
 
 const timelineMs = 250
@@ -178,6 +179,9 @@ func flowClient(args []string) {
 		c.SetReadDeadline(end)
 		n, _, err := c.ReadFromUDP(b)
 		if err != nil {
+			if ne, ok := err.(net.Error); !ok || !ne.Timeout() || time.Now().Before(end) {
+				r.Error = err.Error() // not the end of the window: the measurement is cut short
+			}
 			break
 		}
 		if n < flowHdr {
@@ -233,9 +237,13 @@ func flowClient(args []string) {
 	j, _ := json.MarshalIndent(r, "", "  ")
 	if *out == "" {
 		os.Stdout.Write(append(j, '\n'))
-		return
+	} else {
+		check(os.WriteFile(*out, append(j, '\n'), 0o644))
 	}
-	check(os.WriteFile(*out, append(j, '\n'), 0o644))
+	if r.Error != "" {
+		fmt.Fprintln(os.Stderr, "flow-client:", r.Error)
+		os.Exit(1)
+	}
 }
 
 type bitset []uint64

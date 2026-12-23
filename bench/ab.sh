@@ -14,6 +14,13 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 
 # ---- settings (environment) ----
+# Settings that narrow or change the matrix, when set: the plan records them, so a subset run is
+# identifiable as one.
+SUBSET=""
+for v in SCENARIOS PROFILES STEADY_CASES RUNS DUR SOAK SOAK_DUR SOAK_CASE SOAK_LABELS; do
+    [ -n "${!v+x}" ] && SUBSET="$SUBSET $v=${!v}"
+done
+SUBSET=${SUBSET# }
 MODE=${MODE:-full}
 if [ "$MODE" = quick ]; then
     RUNS=${RUNS:-1}; DUR=${DUR:-20}; SOAK=${SOAK:-0}
@@ -196,13 +203,17 @@ mark() { echo "action_at_ns=$(x "$spoke" /out/bin/abtool now)" >>"$1/meta"; }
 # CASE is LEG-TRAFFIC: tun-tcp, tun-udp, udp-udp, with an optional prefix (hub-, spoke-).
 run_case() {
     local sc=$1 cs=$2 lb=$3 hb=$4 sb=$5 n=$6 prof=$7 action=${8:-} hx=${9:-} sx=${10:-}
+    local lt=${cs#hub-}
+    lt=${lt#spoke-}
+    local leg=${lt%-*} traffic=${lt#*-} dur=$DUR runs=$RUNS
+    [ "$sc" = soak ] && dur=$SOAK_DUR && runs=1
+    if [ -n "${PLAN:-}" ]; then
+        echo "run $sc $cs $lb $n $dur" >>"$OUT/plan"
+        return
+    fi
     local d=/out/$sc/$cs/$lb/run$n hd
     hd=$OUT/$sc/$cs/$lb/run$n
     mkdir -p "$hd"
-    local lt=${cs#hub-}
-    lt=${lt#spoke-}
-    local leg=${lt%-*} traffic=${lt#*-} dur=$DUR
-    [ "$sc" = soak ] && dur=$SOAK_DUR
     local burst=$FLOW_BURST
     [ "$prof" = overflow ] && burst=$OVERFLOW_BURST
     printf '%s %-16s %-14s run %s ... ' "$sc" "$cs" "$lb" "$n"
@@ -230,7 +241,7 @@ seed=$seed
 profile=$prof
 seconds=$dur
 mode=$MODE
-runs_expected=$RUNS
+runs_expected=$runs
 leg=$leg
 action=$action
 baseline=steady-$BASE
@@ -311,7 +322,8 @@ EOF
     [ -s "$hd/traffic.json" ] || echo "  (no traffic result)"
 }
 
-echo "results: $OUT"
+# matrix runs every case; with PLAN set, run_case only lists it in the plan.
+matrix() {
 for sc in $SCENARIOS; do
     for n in $(seq "$RUNS"); do
         [ "$sc" = soak ] && [ "$n" -gt 1 ] && break
@@ -352,6 +364,14 @@ for sc in $SCENARIOS; do
         esac
     done
 done
+}
+
+# The plan: every run this invocation will make. The report checks against it, so a stopped or
+# partial matrix can't look complete.
+printf 'mode=%s\nsubset=%s\n' "$MODE" "$SUBSET" >"$OUT/plan"
+PLAN=1 matrix
+echo "results: $OUT ($(grep -c '^run ' "$OUT/plan") runs planned)"
+matrix
 
 (cd "$repo" && go run ./bench/abtool report "$OUT") >"$OUT/report.md"
 echo "report: $OUT/report.md"

@@ -328,7 +328,7 @@ bench/ab.sh v0.3.0 main              # full: 5 runs per case, 60 s each, then a 
 - **UDP:** `abtool flow-server`/`flow-client` at `RATE` Mbit/s, over either leg.
   - The flow server sends to whichever address its client's latest hello came from, as WireGuard does. So the stream follows a spoke that comes back from a new address, which iperf3 `-u -R` can't do.
   - It counts loss, reordering, the longest gap and holes of 64+ packets.
-  - Its throughput covers the whole run, and the gaps before the first packet and after the last are reported separately. A timeline of 250 ms buckets shows when delivery came back after a restart or redial.
+  - Its throughput covers the whole run, and the gaps before the first packet and after the last are reported separately. A timeline of 250 ms buckets shows when delivery came back after a restart or redial. Only the end of the window ends it normally: any other read error is recorded and the client exits 1.
 - Case names give the leg and the traffic: `tun-tcp`, `tun-udp`, `udp-udp`.
 
 **Scenarios**
@@ -343,10 +343,12 @@ bench/ab.sh v0.3.0 main              # full: 5 runs per case, 60 s each, then a 
 - `mixed`: hub A with spoke B and the reverse, each without and with `-report-target` on the B side.
 - `soak`: 2 h (`SOAK_DUR`) of `SOAK_CASE` under `night-bad`, sampling RSS every minute.
 - `SCENARIOS`, `PROFILES`, `STEADY_CASES`, `RUNS` and `DUR` select a subset.
+- Before the first run, the script writes `OUT/plan`: the mode, any of those settings (and `SOAK*`) set in the environment, and one line per planned run. The soak is planned once per label.
 
 **Reading the report**
 - There is one table per scenario.
 - Each figure is the median over the runs, with [min–max] when there is more than one run.
+- The report is checked against the plan. Every planned scenario, case and label gets a row and a check, including those with no runs, so a stopped or partial matrix shows as INCOMPLETE. A subset run says so at the top, with the settings that narrowed it. Without a plan, every check is INCOMPLETE.
 - A summary line counts the checks that pass, FAIL and are INCOMPLETE. In `MODE=quick`, the report is marked as a smoke check, not the release gate.
 - Columns:
   - throughput, plus the UDP flow's own loss and longest gap;
@@ -356,11 +358,11 @@ bench/ab.sh v0.3.0 main              # full: 5 runs per case, 60 s each, then a 
   - the hub's `session-limited` and `session-rate-limited`;
   - `bad` and `reports` (reports received), hub/spoke;
   - peak RSS and CPU (% of one core).
-- `check` is pass, **FAIL** (a criterion not met) or **INCOMPLETE** (evidence missing). Evidence means every expected run of both versions, each with a valid traffic result and exit status 0, and the counters the check reads, B's limit counters included (the session counters only in UDP mode). For the soak, it also means samples on both ends covering the run.
+- `check` is pass, **FAIL** (a criterion not met) or **INCOMPLETE** (evidence missing). Evidence means every planned run of both versions, each with valid metadata (`seconds`, `runs_expected`), a valid traffic result and exit status 0, and traffic that lasted the run's window (within 2 % or 1 s), plus the counters the check reads, B's limit counters included (the session counters only in UDP mode). For the soak, it also means samples on both ends covering the run.
 - For an A/B case, `check` applies the pass criteria to B:
   - B's throughput is within 5 % of A's;
   - B's unrecovered rate is no worse than A's beyond the larger run-to-run spread;
-  - every limit counter is 0 in every run (under hostile load, the hub's may count the attacker; the spoke's must stay 0);
+  - every limit counter is 0 in every run (under hostile load, the hub's may count the attacker; the spoke's must stay 0). This holds in `mixed` too, for the B end, and in B's soak;
   - restart and redial: in every run, delivery resumes after the action and lasts to the end (flow: a trailing gap under 2 s; TCP: bytes in the run's last quarter);
   - under hostile load, B's throughput is within 5 % of its own `steady` figure under the same profile;
   - for the soak, RSS doesn't grow from the second quarter of the run to the last.
