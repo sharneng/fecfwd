@@ -200,12 +200,12 @@ func (t *tunTransport) handshake() (*noise.HandshakeState, error) {
 	})
 }
 
-func newTunSession(id, peerInstance uint64, first, second *noise.CipherState, client bool, peer *net.UDPAddr, now time.Time) *tunSession {
+func newTunSession(mode byte, id, peerInstance uint64, first, second *noise.CipherState, client bool, peer *net.UDPAddr, now time.Time) *tunSession {
 	// Split returns initiator->responder and responder->initiator in pattern order.
 	if !client {
 		first, second = second, first
 	}
-	return &tunSession{id: id, peerInstance: peerInstance, tx: tunAEAD(first.UnsafeKey()), rx: tunAEAD(second.UnsafeKey()), peer: peer, created: now, lastRx: now}
+	return &tunSession{id: id, peerInstance: peerInstance, tx: tunCipher(mode, first.UnsafeKey()), rx: tunCipher(mode, second.UnsafeKey()), peer: peer, created: now, lastRx: now}
 }
 
 func (t *tunTransport) activate(s *tunSession, now time.Time) {
@@ -361,7 +361,7 @@ func (t *tunTransport) receiveHandshake(b []byte, addr *net.UDPAddr, now time.Ti
 		if id == 0 || peerInstance == 0 {
 			return nil, nil
 		}
-		s := newTunSession(id, peerInstance, first, second, true, addr, now)
+		s := newTunSession(t.mode, id, peerInstance, first, second, true, addr, now)
 		t.activate(s, now)
 		t.initState, t.initPacket = nil, nil
 		t.lastKeepalive = now
@@ -452,7 +452,7 @@ func (t *tunTransport) processQueuedInit(now time.Time) ([]byte, *net.UDPAddr) {
 		return nil, nil
 	}
 	t.pendingStamp = stamp
-	t.pending = newTunSession(id, peerInstance, first, second, false, addr, now)
+	t.pending = newTunSession(t.mode, id, peerInstance, first, second, false, addr, now)
 	response = t.appendHandshakeTag(response, b)
 	t.receivedInit, t.response, t.responseSent = bytes.Clone(b), response, now
 	return response, addr

@@ -23,7 +23,7 @@ for peer in s c; do
 done
 openssl rand 32 > "$tmp/psk"
 docker network create --internal "$name" >/dev/null
-for case in "gmac 2 off" "gcm 3 off" "gcm 2 3"; do
+for case in "gmac 2 off" "gcm 3 off" "gcm 2 3" "poly1305 2 off" "chacha20poly1305 2 3"; do
     set -- $case
     mode=$1
     rx=$2
