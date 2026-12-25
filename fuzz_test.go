@@ -433,12 +433,17 @@ func FuzzTunOpen(f *testing.F) {
 	f.Add([]byte{6, 4, 100, 1, 0, 0, 4, 1, 2, 0, 0, 0, 0, 1, 2, 5, 1, 9})
 	// Frame 1 withheld, frame 2 delivered, then frame 1 (not fresh) from another address.
 	f.Add([]byte{0, 3, 0, 4, 1, 2, 3, 4, 1, 3, 0, 4, 5, 6, 7, 8, 0, 0x23, 0})
+	f.Add([]byte{8, 3, 0, 0, 1, 2, 3, 0, 3, 0, 0, 2, 0, 0})
+	f.Add([]byte{9, 3, 0, 0, 1, 2, 3, 0, 3, 0, 0, 2, 0, 0})
 	f.Fuzz(func(t *testing.T, in []byte) {
 		r := &fuzzIn{b: in}
 		cfg := r.byte()
 		mode := byte(tunGMAC)
 		if cfg&1 != 0 {
 			mode = tunGCM
+		}
+		if cfg&8 != 0 { // the same of the ChaCha20-Poly1305 family
+			mode += tunPoly1305 - tunGMAC
 		}
 		c, s := fuzzTunPeers(t, mode)
 		if cfg&2 != 0 {

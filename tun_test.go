@@ -5,6 +5,8 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
+	"fmt"
 	randv2 "math/rand/v2"
 	"net"
 	"net/netip"
@@ -15,6 +17,12 @@ import (
 	"github.com/flynn/noise"
 	"golang.org/x/net/ipv4"
 )
+
+// Every protection mode, by -tun-auth-alg name.
+var tunModes = []struct {
+	name string
+	mode byte
+}{{"gmac", tunGMAC}, {"gcm", tunGCM}, {"poly1305", tunPoly1305}, {"chacha20poly1305", tunChaCha}}
 
 func tunTestPeers(t *testing.T, mode byte) (*tunTransport, *tunTransport) {
 	t.Helper()
@@ -85,8 +93,9 @@ func tunTestFrame(t *tunTransport, seq uint64, payload []byte) []byte {
 }
 
 func TestTunSession(t *testing.T) {
-	for _, mode := range []byte{tunGMAC, tunGCM} {
-		t.Run(map[byte]string{tunGMAC: "gmac", tunGCM: "gcm"}[mode], func(t *testing.T) {
+	for _, m := range tunModes {
+		mode := m.mode
+		t.Run(m.name, func(t *testing.T) {
 			h := setupTunHandshake(t, mode)
 			if h.s.active != nil {
 				t.Fatal("unconfirmed initiation activated")
@@ -121,8 +130,8 @@ func TestTunSession(t *testing.T) {
 				}
 			}
 			p := frame(3)
-			if mode == tunGMAC && !bytes.Equal(p[tunHeader:len(p)-tunTag], payload) ||
-				mode == tunGCM && bytes.Equal(p[tunHeader:len(p)-tunTag], payload) {
+			encrypted := mode == tunGCM || mode == tunChaCha
+			if encrypted == bytes.Equal(p[tunHeader:len(p)-tunTag], payload) {
 				t.Fatal("incorrect encryption mode")
 			}
 			check(p, h.cAddr, true)
@@ -191,15 +200,9 @@ func TestTunSession(t *testing.T) {
 }
 
 func TestTunWrongPSKAndMode(t *testing.T) {
-	for _, wrongMode := range []bool{false, true} {
-		c, s := tunTestPeers(t, tunGMAC)
-		mode, psk := s.mode, s.psk
-		if wrongMode {
-			mode = tunGCM
-		} else {
-			psk = bytes.Repeat([]byte{12}, 32)
-		}
-		s = newTunTransport(false, mode, s.key, s.peerKey, psk)
+	check := func(clientMode, hubMode byte, psk byte) {
+		c, s := tunTestPeers(t, clientMode)
+		s = newTunTransport(false, hubMode, s.key, s.peerKey, bytes.Repeat([]byte{psk}, 32))
 		now := time.Now()
 		addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
 		s.send = func([]byte, *net.UDPAddr) { t.Fatal("mismatched link got a response") }
@@ -208,8 +211,23 @@ func TestTunWrongPSKAndMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.open(c.initPacket, len(c.initPacket), addr, now)
+		// The mode byte is not what protects: with it rewritten, the admission tag still fails.
+		forged := bytes.Clone(c.initPacket)
+		forged[5] = hubMode
+		s.open(forged, len(forged), addr, now)
+		if s.c.badHandshakeMAC.Load() == 0 {
+			t.Fatal("rewritten mode byte passed the admission tag")
+		}
 		if c.active != nil || s.active != nil || s.pending != nil || !s.lastAttempt.IsZero() {
 			t.Fatal("mismatch consumed admission or installed a session")
+		}
+	}
+	for _, a := range tunModes {
+		check(a.mode, a.mode, 12) // tunTestPeers' PSK is 42
+		for _, b := range tunModes {
+			if a.mode != b.mode {
+				check(a.mode, b.mode, 42)
+			}
 		}
 	}
 }
@@ -333,7 +351,8 @@ func (w *tunBatchCapture) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 }
 
 func TestTunBatchRetryAndCounterLimit(t *testing.T) {
-	for _, mode := range []byte{tunGMAC, tunGCM} {
+	for _, m := range tunModes {
+		mode := m.mode
 		h := setupTunHandshake(t, mode)
 		h.finish(t)
 		cap := &tunBatchCapture{limit: 1}
@@ -632,5 +651,90 @@ func TestTunNewestInitWinsAfterHubRestart(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestTunModeNames(t *testing.T) {
+	seen := map[byte]bool{0: true}
+	for _, m := range tunModes {
+		if got := tunMode(m.name); got != m.mode || seen[got] {
+			t.Errorf("%s: wire mode %d, want a unique %d", m.name, got, m.mode)
+		}
+		seen[m.mode] = true
+	}
+	for _, name := range []string{"", "GCM", "chacha20", "none"} {
+		if got := tunMode(name); got != 0 {
+			t.Errorf("%q: wire mode %d, want none", name, got)
+		}
+	}
+}
+
+// The ChaCha20-Poly1305 modes' wire bytes, from an independent implementation (Python integers, checked
+// against RFC 8439 section 2.8.2).
+// They pin the header, the counter's byte order in the nonce, what is associated data and what
+// is encrypted. Every byte of a frame is covered by the tag.
+func TestTunChaChaKnownAnswer(t *testing.T) {
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i)
+	}
+	const id, counter = uint64(0x0102030405060708), uint64(0x01020304)
+	payload := []byte("synthetic test")
+	for _, tc := range []struct {
+		name, wire string
+		mode       byte
+	}{
+		{"poly1305", "46543031030300000102030405060708000000000102030473796e7468657469632074657374919edb1e8a7fd2abadb8281b9033f165", tunPoly1305},
+		{"chacha20poly1305", "465430310304000001020304050607080000000001020304e5bb72c6b37452c0b74d5099db3473f001cd72f96f4a372441f3eb41bb6b", tunChaCha},
+	} {
+		want, err := hex.DecodeString(tc.wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := tunCipher(tc.mode, key)
+		if got := tunSeal(a, tc.mode, id, counter, make([]byte, tunOverhead+len(payload)), payload); !bytes.Equal(got, want) {
+			t.Errorf("%s: wire %x, want %x", tc.name, got, want)
+		}
+		if inner, ok := tunOpen(a, tc.mode, bytes.Clone(want), counter); !ok || !bytes.Equal(inner, payload) {
+			t.Errorf("%s: known frame refused", tc.name)
+		}
+		for i := range want {
+			bad := bytes.Clone(want)
+			bad[i] ^= 1
+			if _, ok := tunOpen(a, tc.mode, bad, counter); ok {
+				t.Errorf("%s: byte %d flipped: accepted", tc.name, i)
+			}
+		}
+		if _, ok := tunOpen(a, tc.mode, bytes.Clone(want), counter+1); ok {
+			t.Errorf("%s: accepted under another counter", tc.name)
+		}
+	}
+}
+
+// What one packet costs in each mode: -bench TunProtect. Two bytes of offset are -k's.
+func BenchmarkTunProtect(b *testing.B) {
+	inner := make([]byte, 1404)
+	for _, m := range tunModes {
+		a := tunCipher(m.mode, [32]byte{1, 2, 3})
+		for _, off := range []int{0, obfsPre} {
+			buf := make([]byte, off+len(inner)+tunOverhead)
+			b.Run(fmt.Sprintf("%s/seal/offset%d", m.name, off), func(b *testing.B) {
+				b.SetBytes(int64(tunHeader + len(inner)))
+				for i := 0; b.Loop(); i++ {
+					tunSeal(a, m.mode, 1, uint64(i), buf[off:], inner)
+				}
+			})
+		}
+		wire := tunSeal(a, m.mode, 1, 7, make([]byte, len(inner)+tunOverhead), inner)
+		buf := make([]byte, len(wire))
+		b.Run(m.name+"/open", func(b *testing.B) {
+			b.SetBytes(int64(tunHeader + len(inner)))
+			for b.Loop() {
+				copy(buf, wire) // decryption is in place
+				if _, ok := tunOpen(a, m.mode, buf, 7); !ok {
+					b.Fatal("refused")
+				}
+			}
+		})
 	}
 }

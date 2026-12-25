@@ -86,7 +86,8 @@ func tunObfsData(i, n int) []byte {
 // With -k in TUN mode, the handshake and data round-trip through the outermost mask, in both
 // modes and both directions; the receiver unmasks and then checks the tag.
 func TestTunObfsRoundTrip(t *testing.T) {
-	for _, mode := range []byte{tunGMAC, tunGCM} {
+	for _, m := range tunModes {
+		mode := m.mode
 		p := newTunObfsPeers(t, mode)
 		p.handshake(t)
 		// received control bytes count the datagrams as they arrived, outer framing included
@@ -134,7 +135,8 @@ func TestTunObfsRoundTrip(t *testing.T) {
 // data packet, except the padding bytes themselves (which carry nothing), gets it rejected.
 // A wrong mask key is rejected too.
 func TestTunObfsTamper(t *testing.T) {
-	for _, mode := range []byte{tunGMAC, tunGCM} {
+	for _, m := range tunModes {
+		mode := m.mode
 		p := newTunObfsPeers(t, mode)
 		p.handshake(t)
 		cap := &tunBatchCapture{limit: 1}

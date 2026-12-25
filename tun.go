@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 
 	"github.com/flynn/noise"
+	"github.com/sharneng/fecfwd/internal/chapoly"
 	"golang.org/x/net/ipv4"
 )
 
@@ -25,7 +26,7 @@ var (
 	fTunKey       = flag.String("tun-auth-keyfile", "", "32-byte binary preshared key for Noise IKpsk2")
 	fTunPrivate   = flag.String("tun-private-key", "", "32-byte binary X25519 private key")
 	fTunPeer      = flag.String("tun-peer-key", "", "32-byte binary X25519 peer public key")
-	fTunAlg       = flag.String("tun-auth-alg", "gmac", "TUN protection: gmac (authenticated plaintext) or gcm (encrypted)")
+	fTunAlg       = flag.String("tun-auth-alg", "gmac", "TUN protection: gmac or poly1305 (authenticated plaintext), gcm or chacha20poly1305 (encrypted); the ChaCha20-Poly1305 family suits CPUs without AES instructions")
 	fTunUnsafe    = flag.Bool("tun-unsafe", false, "TEST ONLY: permit unauthenticated TUN packets from a fixed UDP peer")
 	fTunPathMTU   = flag.Int("tun-path-mtu", 1500, "IPv4 WAN path MTU for TUN, including outer IP and UDP headers")
 	fTunAllow     = flag.String("tun-allow-src", "", "comma-separated IPv4 source prefixes allowed from the peer (required on hub)")
@@ -48,6 +49,8 @@ const (
 	tunData     = 3
 	tunGMAC     = 1
 	tunGCM      = 2
+	tunPoly1305 = 3
+	tunChaCha   = 4
 )
 
 var (
@@ -56,15 +59,36 @@ var (
 	tunBadIP atomic.Uint64
 )
 
+// tunMode is the wire mode byte of a -tun-auth-alg value, 0 if there is none.
 func tunMode(alg string) byte {
-	if alg == "gcm" {
+	switch alg {
+	case "gmac":
+		return tunGMAC
+	case "gcm":
 		return tunGCM
+	case "poly1305":
+		return tunPoly1305
+	case "chacha20poly1305":
+		return tunChaCha
 	}
-	return tunGMAC
+	return 0
 }
 
-// The first 24 bytes are authenticated as AAD in both modes. GMAC also
-// authenticates the plaintext FEC datagram; GCM encrypts it in place.
+// tunEncrypts reports whether a mode encrypts the FEC datagram. Every mode authenticates it,
+// and the first 24 bytes, as AAD; the others send it as plaintext, all of it AAD.
+func tunEncrypts(mode byte) bool { return mode == tunGCM || mode == tunChaCha }
+
+// tunCipher is the AEAD of a mode.
+func tunCipher(mode byte, key [32]byte) cipher.AEAD {
+	if mode == tunPoly1305 || mode == tunChaCha {
+		aead, err := chapoly.New(&key)
+		check(err)
+		return aead
+	}
+	return tunAEAD(key)
+}
+
+// tunAEAD is AES-256-GCM, for the gmac and gcm modes.
 func tunAEAD(key [32]byte) cipher.AEAD {
 	block, err := aes.NewCipher(key[:])
 	check(err)
@@ -88,7 +112,7 @@ func tunSeal(a cipher.AEAD, mode byte, id, seq uint64, dst, inner []byte) []byte
 	binary.BigEndian.PutUint64(dst[16:24], seq)
 	var nonce [12]byte
 	binary.BigEndian.PutUint64(nonce[4:], seq)
-	if mode == tunGCM {
+	if tunEncrypts(mode) {
 		return a.Seal(dst[:tunHeader], nonce[:], inner, dst[:tunHeader])
 	}
 	n := tunHeader + copy(dst[tunHeader:], inner)
@@ -100,7 +124,7 @@ func tunOpen(a cipher.AEAD, mode byte, b []byte, seq uint64) ([]byte, bool) {
 	binary.BigEndian.PutUint64(nonce[4:], seq)
 	var inner []byte
 	var err error
-	if mode == tunGCM {
+	if tunEncrypts(mode) {
 		// Exact overlap with ciphertext is supported by cipher.AEAD.
 		inner, err = a.Open(b[tunHeader:tunHeader], nonce[:], b[tunHeader:], b[:tunHeader])
 	} else {
@@ -200,8 +224,8 @@ func tunSetup() error {
 	if *fTunUnsafe && *fKey == "-" {
 		return errors.New("-k - derives the key from the TUN preshared key: not with -tun-unsafe")
 	}
-	if *fTunAlg != "gmac" && *fTunAlg != "gcm" {
-		return errors.New("-tun-auth-alg must be gmac or gcm")
+	if tunMode(*fTunAlg) == 0 {
+		return errors.New("-tun-auth-alg must be gmac, gcm, poly1305 or chacha20poly1305")
 	}
 	if *fTunAllow != "" {
 		for _, token := range strings.Split(*fTunAllow, ",") {
