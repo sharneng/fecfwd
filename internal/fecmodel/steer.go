@@ -21,8 +21,9 @@ const (
 // parities between them. Used by fecfwd's controller and by fectrace's replay of it.
 //
 // The sum is linear in the counters, so it doesn't matter how reports divide them, or whether
-// some are lost: any limit on one report's step, up or down, would shift the average. A report
-// with no data leaves the correction as it is.
+// some are lost: any limit on one report's step, up or down, would shift the average. The one
+// exception is at max, where more parity can't be had: loss there adds nothing to the sum, which
+// would only keep m high after it. A report with no data leaves the correction as it is.
 type Steer struct {
 	Goal     float64 // share of data lost after repair
 	Min, Max int     // m's limits
@@ -35,10 +36,13 @@ type Steer struct {
 // Next takes one report's sample, received at now: data packets accounted and lost after repair
 // since the last one. It returns the new m, given model, the m the loss model picks now.
 func (s *Steer) Next(model int, data, unrec float64, now time.Time) int {
-	s.Z += steerGain * (unrec - s.Goal*data) / steerLost
-	// Not below what brings this model's m to min; not above what brings min to max. A high model
-	// m must not cut Z to fit under max: it follows loss peaks, and Z would be too low after each.
-	s.Z = max(float64(s.Min-model), min(float64(s.Max-s.Min), s.Z))
+	d := steerGain * (unrec - s.Goal*data) / steerLost
+	if d > 0 {
+		// Up to max and no further. A high model m must not cut Z to fit under max, though: it
+		// follows loss peaks, and Z would be too low after each.
+		d = min(d, max(0, float64(s.Max-model)-s.Z))
+	}
+	s.Z = max(float64(s.Min-model), s.Z+d) // not below what brings this model's m to min
 	if s.last.IsZero() {
 		s.avg = float64(model)
 	} else {
@@ -57,15 +61,16 @@ func (s *Steer) Next(model int, data, unrec float64, now time.Time) int {
 // parity per data packet, and reports still account blocks sent at an earlier m.
 type Share struct {
 	data, shards   float64
-	data0, shards0 uint64
+	data0, shards0 uint32
 	last           time.Time
 	q              uint16
 }
 
-// Next takes the cumulative counts of data packets and shards sent by now and returns the share,
+// Next takes the cumulative counts of data packets and shards sent by now (mod 2^32, of the same
+// moment) and returns the share,
 // in units of 1/65535 as a trace records it. It is 0 until something was sent, and holds while
 // nothing is.
-func (s *Share) Next(data, shards uint64, now time.Time) uint16 {
+func (s *Share) Next(data, shards uint32, now time.Time) uint16 {
 	if shards == s.shards0 {
 		return s.q
 	}

@@ -62,8 +62,11 @@ type adapt struct {
 	pmax        []float64 // pmax[m]: the highest random loss at which k:m meets target
 
 	cur atomic.Int32 // chosen m
-	// Data packets and all shards sent, in closed blocks, for -steer's data share.
-	sentData, sentShards atomic.Uint64
+	// With -steer, for its data share: data packets and all shards sent in closed blocks, mod 2^32
+	// each. The encode goroutine counts and publishes both as one value (data<<32 | shards), so a
+	// reader never sees one without the other.
+	sent                 atomic.Uint64
+	sentData, sentShards uint32 // encode goroutine only
 
 	last atomic.Int64 // unix nanoseconds of the last report: the peer is there
 
@@ -214,8 +217,20 @@ func (a *adapt) takeShare(now time.Time) uint16 {
 	if a == nil || a.steer == nil {
 		return 0
 	}
-	a.shareQ = a.share.Next(a.sentData.Load(), a.sentShards.Load(), now)
+	v := a.sent.Load()
+	a.shareQ = a.share.Next(uint32(v>>32), uint32(v), now)
 	return a.shareQ
+}
+
+// countSent adds a closed block of k data and m parity packets to the data share's counts. Encode
+// goroutine only.
+func (a *adapt) countSent(k, m int) {
+	if a.steer == nil {
+		return
+	}
+	a.sentData += uint32(k)
+	a.sentShards += uint32(k + m)
+	a.sent.Store(uint64(a.sentData)<<32 | uint64(a.sentShards))
 }
 
 // report takes a report packet from the peer's decoder.
