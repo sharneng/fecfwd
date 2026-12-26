@@ -74,8 +74,9 @@ func tunMode(alg string) byte {
 	return 0
 }
 
-// tunEncrypts reports whether a mode encrypts the FEC datagram. Every mode authenticates it,
-// and the first 24 bytes, as AAD; the others send it as plaintext, all of it AAD.
+// tunEncrypts reports whether a mode encrypts the FEC datagram. Every mode uses the 24-byte
+// header as associated data. An encrypting mode authenticates the FEC datagram as ciphertext;
+// the others send it as plaintext and include it in the associated data.
 func tunEncrypts(mode byte) bool { return mode == tunGCM || mode == tunChaCha }
 
 // tunCipher is the AEAD of a mode.
