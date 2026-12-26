@@ -1,8 +1,8 @@
 package main
 
 // Loss runs (issue #22): how many consecutive shards the wire loses at a time, in send order.
-// Line loss comes in short runs; a receive buffer that overflows loses long ones, which no
-// parity setting repairs. Counting only: nothing here changes the reports or the parity.
+// On the links measured so far, line loss came in short runs and an overflowing receive buffer
+// lost long ones. Counting only: nothing here changes the reports or the parity.
 
 import (
 	"fmt"
@@ -16,6 +16,7 @@ const runBuckets = 11 // by powers of two: 1, 2-3, 4-7 … 512-1023, 1024+
 type lossRuns struct {
 	runs, shards [runBuckets]uint64
 	longest      uint64
+	unsure       uint64 // shards that may also have been lost in these runs (see runTracker)
 }
 
 func (r *lossRuns) record(n int) {
@@ -34,12 +35,14 @@ func (r *lossRuns) add(o lossRuns) {
 		r.shards[i] += o.shards[i]
 	}
 	r.longest = max(r.longest, o.longest)
+	r.unsure += o.unsure
 }
 
-// String is the stats line's part: length:runs/shards for each length class seen.
+// String is the stats line's part: length:runs/shards for each length class seen, finished runs
+// only.
 func (r lossRuns) String() string {
 	var s strings.Builder
-	fmt.Fprintf(&s, " | loss-runs longest %d", r.longest)
+	fmt.Fprintf(&s, " | loss-runs longest %d unsure %d", r.longest, r.unsure)
 	for i, n := range r.runs {
 		if n == 0 {
 			continue
@@ -60,29 +63,49 @@ func (r lossRuns) String() string {
 // runTracker follows the current run across blocks. Blocks come in sequence order, once each, as
 // they are accounted, and a block's shards are sent in index order.
 //
-// Lengths are estimates where the receiver can't know better. A block never seen counts as
-// large as the last block of known size (account's own guess can be far too small: the part of a
-// block seen before a run). In a block whose parity was all lost, shards after the last one seen
-// aren't counted. A shard that arrives after its block was accounted stays counted as lost here.
+// Lengths are the low estimate where the receiver can't know better: a block never seen counts
+// as account sizes it, like the block before it. If that one's parity is unknown (all lost, or it
+// came after the block's repair was given up), its size is only the part seen: right for a block
+// sent without parity, too small for one cut short by the run. An older block's parity can't tell
+// which, as the sender may have changed its block size since, so the difference isn't added to
+// the run but counted as unsure. Shards after the last one seen in such a block aren't counted at
+// all. A shard that arrives after its block was accounted stays counted as lost here.
 type runTracker struct {
-	cur   int // the current run's shards so far
-	known int // k+m of the last block whose parity told us (0: none yet)
+	cur, curUnsure int // the current run's shards so far
+	known          int // k+m of the last block whose parity told us (0: none, or out of date)
+	blind          int // blocks seen since then without parity
 	lossRuns
 }
 
+// end finishes the current run: at a shard received, and when the decoder's stream ends (a
+// sender restart, or an idle session closed).
 func (t *runTracker) end() {
 	t.record(t.cur)
-	t.cur = 0
+	t.unsure += uint64(t.curUnsure)
+	t.cur, t.curUnsure = 0, 0
+}
+
+// reset ends the run and forgets the sender's block size.
+func (t *runTracker) reset() {
+	t.end()
+	t.known, t.blind = 0, 0
 }
 
 // block takes an accounted block: n shards charged, got of them seen.
 func (t *runTracker) block(b *block, n, got int) {
-	if b.k > 0 {
-		t.known = b.k + b.m
+	switch {
+	case b.k > 0:
+		t.known, t.blind = b.k+b.m, 0
+	case got > 0:
+		// One block may have been cut short by a run. Two in a row say the size is out of date.
+		if t.blind++; t.blind > 1 {
+			t.known = 0
+		}
 	}
 	switch {
 	case got == 0:
-		t.cur += max(n, t.known)
+		t.cur += n
+		t.curUnsure += max(t.known-n, 0)
 	case got == n:
 		t.end()
 	default:

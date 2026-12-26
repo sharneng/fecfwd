@@ -1163,6 +1163,7 @@ func reapIdle(mu *sync.Mutex, sessions *sessionTable, now int64) {
 			s.local.c.Close()
 			s.tx.close()
 			s.rx.close()
+			s.d.runs.end()                    // counts has finished runs only
 			sessions.closed.add(s.d.counts()) // keep the server's totals monotonic
 			s.d.discard()
 			delete(sessions.live, ap)

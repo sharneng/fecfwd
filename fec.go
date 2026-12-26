@@ -459,8 +459,7 @@ func (d *decoder) restart() {
 		d.ring[i] = block{}
 	}
 	d.started, d.age, d.lastN, d.lastK = false, 0, 1, 1
-	d.runs.end()
-	d.runs.known = 0
+	d.runs.reset()
 }
 
 // account adds a block that has fallen holdBlocks behind to the loss counters. Shards
