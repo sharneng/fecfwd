@@ -426,10 +426,20 @@ type BlockClose struct {
 }
 
 // ReportRx is a loss report as the sender received it: when (µs), and its counters (shards
-// expected, lost net of late arrivals, data unrecovered; cumulative, mod 2^16).
+// expected, lost net of late arrivals, data unrecovered; cumulative, mod 2^16). With a receiver's
+// -peer-max (Result.PeerMax) they leave out its long loss runs, so they are what the controller
+// saw, not the line's loss. The packets give that.
 type ReportRx struct {
 	At      int64
 	E, L, U uint16
+}
+
+// PeerMax is the receiver's -peer-max while it recorded (issue #22), 0 if off.
+func (r *Result) PeerMax() int {
+	if r.Pair.RX == nil {
+		return 0
+	}
+	return r.Pair.RX.Header.PeerMax
 }
 
 // LossRate is lost / (delivered + late + lost): the line's loss on judged packets.

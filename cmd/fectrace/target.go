@@ -66,6 +66,7 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bo
 	if len(maxes) == 0 {
 		maxes = []int{l.cfg.Max}
 	}
+	fmt.Print(peerMaxOther(l.r.PeerMax(), maxes))
 	var cs []*sweepCand
 	ctl := -1
 	for _, mx := range maxes {

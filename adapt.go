@@ -42,12 +42,17 @@ var (
 	failed   = fm.Failed
 )
 
-// encodeReport writes a report of the decoder's counters into b and returns its length.
+// encodeReport writes a report of the decoder's counters into b and returns its length. With
+// -peer-max they leave out the long loss runs (longrun.go).
 func (d *decoder) encodeReport(b []byte) int {
+	e, l, u := d.expected, d.lost-d.late, d.unrecovered-d.lateData
+	if r := &d.rep; r.limit > 0 {
+		e, l, u = r.expected, r.lost-r.late, r.unrecovered-r.lateData
+	}
 	b[0] = tReport
-	binary.BigEndian.PutUint16(b[1:3], uint16(d.expected))
-	binary.BigEndian.PutUint16(b[3:5], uint16(d.lost-d.late))
-	binary.BigEndian.PutUint16(b[5:7], uint16(d.unrecovered-d.lateData))
+	binary.BigEndian.PutUint16(b[1:3], uint16(e))
+	binary.BigEndian.PutUint16(b[3:5], uint16(l))
+	binary.BigEndian.PutUint16(b[5:7], uint16(u))
 	return reportLen
 }
 

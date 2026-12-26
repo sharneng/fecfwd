@@ -79,6 +79,7 @@ func printCheck(l *legRun) {
 		}
 	}
 	fmt.Printf("   controller replay (-f %s -target %s%% -minpar %d -shorteps %s; %s):\n", l.h.FEC, l.h.Target, l.cfg.MinPar, orDash(l.h.ShortEps), start)
+	fmt.Print(peerMaxNote(l.r.PeerMax()))
 	ok := "VALIDATED"
 	if !c.Validated(validShare) {
 		ok = fmt.Sprintf("NOT VALIDATED (reports, recorded m changes, block-close m or applicable bounds below %.1f%%)", 100*validShare)
@@ -339,6 +340,7 @@ func capReplay(files, explicit []string, grace time.Duration, minpar int, warm, 
 		if !hasCtl {
 			caps = append([]int{l.cfg.Max}, caps...)
 		}
+		fmt.Print(peerMaxOther(l.r.PeerMax(), caps))
 		capsReplay(lb, i, o, caps, rec, wf, nb)
 	}
 	fmt.Println("\n(unrecovered data shown chain-60s/chain-episode/pessimistic; gates use the pessimistic mapping, against the replayed recorded max (the control) on the same blocks; a gain only under chain-episode is INCONCLUSIVE)")
