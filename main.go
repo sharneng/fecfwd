@@ -1163,6 +1163,7 @@ func reapIdle(mu *sync.Mutex, sessions *sessionTable, now int64) {
 			s.local.c.Close()
 			s.tx.close()
 			s.rx.close()
+			s.d.runs.end()                    // counts has finished runs only
 			sessions.closed.add(s.d.counts()) // keep the server's totals monotonic
 			s.d.discard()
 			delete(sessions.live, ap)
@@ -1193,6 +1194,7 @@ func stats(dec func() (dcount, int)) {
 		c, n := dec()
 		s += decLine(c)
 		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d peer-target accepted %d pending %d rejected %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load(), peerT.accepted.Load(), peerT.pending.Load(), peerT.rejected.Load())
+		s += c.runs.String()
 		if n >= 0 {
 			s += fmt.Sprintf(" sessions %d session-limited %d session-rate-limited %d", n, ctr.sessionLimited.Load(), ctr.sessionRateLimited.Load())
 		} else if *fTun == "" {

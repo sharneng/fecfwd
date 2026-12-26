@@ -406,6 +406,7 @@ type decoder struct {
 	// wire loss, accounted per block once it is holdBlocks behind (see account)
 	expected, lost, unrecovered, late uint64
 	lateData                          uint64 // late data packets of blocks not rebuilt: unrecovered, net
+	runs                              runTracker
 }
 
 // dcount is a snapshot of decoder counters, summed over a server's sessions.
@@ -414,10 +415,11 @@ type dcount struct {
 	codecLimited                         uint64
 	rxEvict, rxSkip                      uint64
 	expected, lost, unrecovered, late    uint64
+	runs                                 lossRuns
 }
 
 func (d *decoder) counts() dcount {
-	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad, d.codecLimited, d.rxEvict, d.rxSkip, d.expected, d.lost, d.unrecovered, d.late}
+	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad, d.codecLimited, d.rxEvict, d.rxSkip, d.expected, d.lost, d.unrecovered, d.late, d.runs.lossRuns}
 }
 
 // rxLimited is the blocks that lost their repair to the receive buffer limit.
@@ -436,6 +438,7 @@ func (a *dcount) add(b dcount) {
 	a.lost += b.lost
 	a.unrecovered += b.unrecovered
 	a.late += b.late
+	a.runs.add(b.runs)
 }
 
 func newDecoder(p *pool) *decoder {
@@ -456,6 +459,7 @@ func (d *decoder) restart() {
 		d.ring[i] = block{}
 	}
 	d.started, d.age, d.lastN, d.lastK = false, 0, 1, 1
+	d.runs.reset()
 }
 
 // account adds a block that has fallen holdBlocks behind to the loss counters. Shards
@@ -486,6 +490,7 @@ func (d *decoder) account(b *block) {
 			d.unrecovered++
 		}
 	}
+	d.runs.block(b, n, got)
 	d.lastN, d.lastK = n, k
 	b.acct, b.acctN, b.acctK = true, n, k
 }
