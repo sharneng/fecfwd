@@ -192,6 +192,7 @@ func (t *tracer) newStream(role, kind, local, remote string, session uint64) *st
 		FEC: *fFEC, Target: fmt.Sprint(*fTarget), Obfs: ob != nil, FixedWireOverhead: tunWireOverhead(),
 		Local: local, Remote: remote, Session: session,
 	}}
+	s.hdr.Steer = *fSteer
 	if *fShortEps > 0 {
 		s.hdr.ShortEps = fmt.Sprint(*fShortEps)
 	}
@@ -768,12 +769,14 @@ func (s *stream) traceRx(buf []byte, inner, wireLen int, code byte, at int64) {
 	s.rec(&r, at)
 }
 
-// traceReport records a report packet rep (either type: its six counter bytes) sent (tf.KReportTx) or received.
-func (s *stream) traceReport(kind byte, rep []byte, at int64) {
+// traceReport records a report packet rep (either type: its six counter bytes) sent (tf.KReportTx) or received,
+// with -steer's data share at a received one (adapt.takeShare).
+func (s *stream) traceReport(kind byte, rep []byte, share uint16, at int64) {
 	if s == nil {
 		return
 	}
 	r := tf.PutReport(kind, rep, 0)
+	r.Len = share
 	s.rec(&r, at)
 }
 

@@ -17,18 +17,24 @@ func TestCtlReplayMatchesAdapt(t *testing.T) {
 		minpar    int
 		eps, loss float64
 		seed      int64
+		steer     bool
 	}{
-		{[3]int{20, 0, 20}, 2, 0, 0.17, 1},
-		{[3]int{20, 0, 20}, 2, 0.001, 0.17, 2},
-		{[3]int{20, 0, 40}, 2, 0.001, 0.05, 3},
-		{[3]int{20, 2, 30}, 3, 0, 0.3, 4},
-		{[3]int{10, 0, 10}, 2, 0.002, 0.12, 5},
+		{[3]int{20, 0, 20}, 2, 0, 0.17, 1, false},
+		{[3]int{20, 0, 20}, 2, 0.001, 0.17, 2, false},
+		{[3]int{20, 0, 40}, 2, 0.001, 0.05, 3, false},
+		{[3]int{20, 2, 30}, 3, 0, 0.3, 4, false},
+		{[3]int{10, 0, 10}, 2, 0.002, 0.12, 5, false},
+		{[3]int{20, 0, 25}, 2, 0.001, 0.12, 6, true},
+		{[3]int{20, 2, 30}, 3, 0, 0.3, 7, true},
 	} {
 		rng := rand.New(rand.NewSource(tc.seed))
 		bk, lo, hi := tc.fec[0], tc.fec[1], tc.fec[2]
 		a := newAdapt(bk, lo, hi, defaultTarget)
 		a.setShortEps(tc.eps)
-		cfg := tracejoin.CtlConfig{BK: bk, Min: lo, Max: hi, MinPar: tc.minpar, Target: defaultTarget, Eps: tc.eps}
+		if tc.steer {
+			a.setSteer()
+		}
+		cfg := tracejoin.CtlConfig{BK: bk, Min: lo, Max: hi, MinPar: tc.minpar, Target: defaultTarget, Eps: tc.eps, Steer: tc.steer}
 		c := tracejoin.NewCtl(cfg)
 		var e, l, u uint16
 		now := time.Unix(1_800_000_000, 0)
@@ -65,8 +71,10 @@ func TestCtlReplayMatchesAdapt(t *testing.T) {
 			binary.BigEndian.PutUint16(b[1:3], e)
 			binary.BigEndian.PutUint16(b[3:5], l)
 			binary.BigEndian.PutUint16(b[5:7], u)
+			a.countSent(rng.Intn(300), rng.Intn(300))
+			share := a.takeShare(now)
 			a.report(b, now)
-			c.Report(tracejoin.ReportRx{At: now.UnixMicro(), E: e, L: l, U: u})
+			c.Report(tracejoin.ReportRx{At: now.UnixMicro(), E: e, L: l, U: u, Share: share})
 			if got, want := c.Cur, int(a.cur.Load()); got != want {
 				t.Fatalf("%v report %d: m %d, adapt %d", tc.fec, i, got, want)
 			}

@@ -11,7 +11,8 @@ import (
 )
 
 // A replay of fecfwd's adaptive controller (adapt.go) over the loss reports a sender received
-// (issue #33): the same estimator (fecmodel.Feedback), pick, burst floor, report-gap rule and
+// (issue #33): the same estimator (fecmodel.Feedback), pick, burst floor or -steer correction
+// (fecmodel.Steer), report-gap rule and
 // -shorteps bound, so the m it gives each recorded block can be checked against the trace's
 // KAdapt and block-close records before it is run with other settings. fecfwd's own tests check
 // it against adapt.go on the same reports.
@@ -28,6 +29,7 @@ const (
 type CtlConfig struct {
 	BK, Min, Max, MinPar int
 	Target, Eps          float64
+	Steer                bool // -steer (issue #82), from the trace header
 	Rise                 Rise
 	// Rec, if set, is the recorded setting when this one is a what-if (issue #36). A seeded
 	// replay takes the estimate the recorded controller is seeded with (it doesn't depend on the
@@ -97,6 +99,7 @@ type Ctl struct {
 	Cur        int
 	last       int64 // last report; 0: none yet
 	fb         *fm.Feedback
+	steer      *fm.Steer // nil: the burst floor
 	floor      int
 	floorAt    int64
 	uAcc, dAcc float64
@@ -108,6 +111,9 @@ type Ctl struct {
 // with the loss estimate that parity is sized for.
 func NewCtl(c CtlConfig) *Ctl {
 	a := &Ctl{cfg: c, pmax: lossTable(c.BK, c.Max, c.Target), floor: c.Min}
+	if c.Steer {
+		a.steer = &fm.Steer{Goal: c.Target, Min: c.Min, Max: c.Max}
+	}
 	if c.Eps > 0 {
 		a.tbl = fm.NewShortTable(c.BK, c.Max, c.Eps)
 	}
@@ -203,8 +209,27 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 		s.Rose = true
 	}
 	cur := a.Cur
-	a.dAcc += float64(de) * float64(a.cfg.BK) / float64(a.cfg.BK+cur)
-	a.uAcc += float64(du)
+	if a.steer != nil {
+		a.Cur = a.steer.Next(a.pick(a.fb.Est), fm.Data(de, rp.Share, a.cfg.BK, cur), float64(du), now)
+	} else {
+		a.judgeFloor(cur, float64(de)*float64(a.cfg.BK)/float64(a.cfg.BK+cur), float64(du), t)
+		a.Cur = max(a.pick(a.fb.Est), a.floor)
+	}
+	if a.cfg.Eps > 0 {
+		var m [256]uint8
+		for k := 1; k < a.cfg.BK; k++ {
+			m[k] = uint8(a.tbl.Min(k, a.fb.Est))
+		}
+		a.short, a.shortAt = &m, t
+	}
+	s.New, s.EstAfter = a.Cur, a.fb.Est
+	return s
+}
+
+// judgeFloor is adapt.judgeFloor.
+func (a *Ctl) judgeFloor(cur int, data, unrec float64, t int64) {
+	a.dAcc += data
+	a.uAcc += unrec
 	if a.uAcc > a.cfg.Target*a.dAcc && (a.dAcc >= ctlFloorWindow || a.uAcc >= ctlFloorEvidence) {
 		a.floor = min(max(a.floor, cur+1), a.cfg.Max)
 		a.floorAt = t
@@ -216,16 +241,6 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 			a.floorAt = t
 		}
 	}
-	a.Cur = max(a.pick(a.fb.Est), a.floor)
-	if a.cfg.Eps > 0 {
-		var m [256]uint8
-		for k := 1; k < a.cfg.BK; k++ {
-			m[k] = uint8(a.tbl.Min(k, a.fb.Est))
-		}
-		a.short, a.shortAt = &m, t
-	}
-	s.New, s.EstAfter = a.Cur, a.fb.Est
-	return s
 }
 
 // Target is the m for a block opened at open, read now: max if no report came within

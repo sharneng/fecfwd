@@ -65,6 +65,7 @@ var (
 	fSessionBurst     = flag.Int("session-burst", defaultSessionBurst, "UDP server: burst capacity for new-session allocation attempts")
 	fServerRXBytes    = flag.Int("server-rx-bytes", 32<<20, "UDP server: total open-block packet buffer budget, bytes")
 	fMaxPkt           = flag.Int("maxpkt", defaultMaxPayload, "largest UDP payload forwarded, bytes; larger ones are dropped (both ends: the same)")
+	fSteer            = flag.Bool("steer", false, "with -f k:min:max: steer the parity until the data lost after repair averages -target, instead of keeping it at most that")
 	fShortEps         = flag.Float64("shorteps", 0, "with -f k:min:max: give a short block at least the parity for at most this % of such blocks to fail at the measured loss, capped by max (0: off)")
 	fMinPar           = flag.Int("minpar", -1, "parity floor for a short block that gets parity: at least this many parity packets, capped by max (-1: 2 with -f k:min:max, else 0)")
 )
@@ -839,7 +840,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 		}
 		if isReport(bufs[i], ln) {
 			ctr.reports.Add(1)
-			x.txs.traceReport(tf.KReportRx, bufs[i], tnow)
+			x.txs.traceReport(tf.KReportRx, bufs[i], x.a.takeShare(now), tnow)
 			if x.a != nil {
 				x.a.report(bufs[i], now)
 			}
@@ -864,7 +865,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 	}
 	if got && now.Sub(x.lastRep) >= reportEvery {
 		x.rw.add(x.rb[:buildReport(d, x.rb, time.Now())], x.ra) // the target as of now, not the batch's read
-		rxs.traceReport(tf.KReportTx, x.rb, tnow)
+		rxs.traceReport(tf.KReportTx, x.rb, 0, tnow)
 		x.lastRep = now
 	}
 	x.mu.Unlock()
@@ -1118,7 +1119,7 @@ func server(k, mmin, mmax int) {
 		for _, s := range reporting {
 			if tnow.Sub(s.lastRep) >= reportEvery {
 				rw.add(rb[:buildReport(s.d, rb, time.Now())], s.peer) // the target as of now, not the batch's read
-				s.rx.traceReport(tf.KReportTx, rb, ttr)
+				s.rx.traceReport(tf.KReportTx, rb, 0, ttr)
 				rw.flush() // rb is reused: one report per send (without -k, add keeps a reference)
 				s.lastRep = tnow
 			}
@@ -1133,7 +1134,7 @@ func server(k, mmin, mmax int) {
 
 // takeReport applies a report (either type) from the session's client, received at now.
 func (s *session) takeReport(b []byte, n int, now time.Time, ttr int64) {
-	s.tx.traceReport(tf.KReportRx, b, ttr)
+	s.tx.traceReport(tf.KReportRx, b, s.a.takeShare(now), ttr)
 	s.touch() // the client is there, receiving what WireGuard sends it
 	if s.a != nil {
 		s.a.report(b, now)
@@ -1302,6 +1303,9 @@ func adaptFor(k, mmin, mmax int) *adapt {
 	}
 	a := newAdapt(k, mmin, mmax, *fTarget/100)
 	a.useShortTable(*fShortEps/100, shortTbl)
+	if *fSteer {
+		a.setSteer()
+	}
 	return a
 }
 
@@ -1386,6 +1390,9 @@ func main() {
 	}
 	if *fShortEps < 0 || *fShortEps >= 100 {
 		log.Fatalf("-shorteps %v: want a percentage between 0 (off) and 100, e.g. 0.1", *fShortEps)
+	}
+	if *fSteer && !adaptive {
+		log.Fatalf("-steer needs adaptive FEC (-f k:min:max with min < max)")
 	}
 	if *fShortEps > 0 && !adaptive {
 		log.Fatalf("-shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss")

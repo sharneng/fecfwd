@@ -50,7 +50,7 @@ const (
 	KBatch      = 0x03 // one send call: A = packets, Idx = failed (capped at 255), B = duration µs
 	KBlockClose = 0x04 // a block closed: Seq, Idx = data packets k, H0 = parity m (0 included), H1 = the -shorteps bound mε(k) in force (0: none)
 	KAdapt      = 0x05 // the controller's m changed: H0 = old m, H1 = new m
-	KReportRx   = 0x06 // a loss report received: Report = its 6 counter bytes
+	KReportRx   = 0x06 // a loss report received: Report = its 6 counter bytes; Len = with -steer, the data share it was judged at, in 1/65535 (0: unknown)
 	KRxData     = 0x11 // a received packet whose inner type is data
 	KRxParity   = 0x12 // ... parity
 	KRxOther    = 0x13 // ... anything else (unwrap failed, unknown type): H0 = the type byte
@@ -188,7 +188,7 @@ type Record struct {
 	Seq     uint32 // packets, block-close: block sequence. Batch, event: A
 	Idx     byte   // packets: index. Block-close: k. Batch: failed. Event: type
 	H0, H1  byte   // packets: inner header [6], [7]. Block-close: H0 = m, H1 = -shorteps bound. Adapt: old, new m
-	Len     uint16 // packets: inner length (or wire length, see RxUnwrapFailed, RxOversize)
+	Len     uint16 // packets: inner length (or wire length, see RxUnwrapFailed, RxOversize). Report-rx: data share (-steer)
 	Pad     byte   // packets: obfuscation padding (0..15)
 	Outcome byte   // TX packets: OutSent / OutFailed
 	Code    byte   // TX: errno class; RX: validation result
@@ -338,6 +338,7 @@ type Header struct {
 	FEC               string `json:"fec"`                           // -f
 	Target            string `json:"target"`                        // -target, %
 	ShortEps          string `json:"short_eps,omitempty"`           // -shorteps, % (issue #31); empty: off
+	Steer             bool   `json:"steer,omitempty"`               // -steer (issue #82)
 	FixedWireOverhead int    `json:"fixed_wire_overhead,omitempty"` // TUN protection overhead
 	Obfs              bool   `json:"obfs"`                          // -k in use
 	Local             string `json:"local"`                         // this end's socket address

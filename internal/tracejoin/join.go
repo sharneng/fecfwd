@@ -71,6 +71,12 @@ func Load(paths []string) ([]*Set, error) {
 					f.Path, h.Part, h.FixedWireOverhead, h.Obfs, s.Header.Part, s.Header.FixedWireOverhead, s.Header.Obfs)
 			}
 		}
+		// The replay runs one controller over all of a sender's parts.
+		for _, f := range s.Parts[1:] {
+			if h := &f.Header; h.Steer != s.Header.Steer {
+				return nil, fmt.Errorf("%s: part %d has steer %v; part %d has %v", f.Path, h.Part, h.Steer, s.Header.Part, s.Header.Steer)
+			}
+		}
 		sets = append(sets, s)
 	}
 	sort.Slice(sets, func(i, j int) bool { return sets[i].ID < sets[j].ID })
@@ -430,6 +436,7 @@ type BlockClose struct {
 type ReportRx struct {
 	At      int64
 	E, L, U uint16
+	Share   uint16 // with -steer: the data share it was judged at, in 1/65535 (0: unknown)
 }
 
 // LossRate is lost / (delivered + late + lost): the line's loss on judged packets.
@@ -483,7 +490,7 @@ func Join(p Pair, grace int64) *Result {
 				res.ReportsRx++
 				b := r.Report()
 				res.ReportLog = append(res.ReportLog, ReportRx{At: wall(f, r.Time),
-					E: uint16(b[0])<<8 | uint16(b[1]), L: uint16(b[2])<<8 | uint16(b[3]), U: uint16(b[4])<<8 | uint16(b[5])})
+					E: uint16(b[0])<<8 | uint16(b[1]), L: uint16(b[2])<<8 | uint16(b[3]), U: uint16(b[4])<<8 | uint16(b[5]), Share: r.Len})
 			case tf.KAdapt:
 				res.Adapts++
 				res.AdaptLog = append(res.AdaptLog, AdaptRx{At: wall(f, r.Time), Old: r.H0, New: r.H1})

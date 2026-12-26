@@ -286,11 +286,30 @@ func congested() channel {
 // closedLoop runs encoder -> channel -> decoder -> reports -> controller for warm + dur of
 // simulated time at pps, and returns the residual loss and the average m over dur.
 func closedLoop(t *testing.T, k, lo, hi int, ch channel, pps int, warm, dur time.Duration) (residual, avgM float64) {
+	return closedLoopWith(t, k, lo, hi, ch, pps, warm, dur, loopOpts{})
+}
+
+// loopOpts are closedLoopWith's extras: at most short packets per block (each block's limit drawn
+// from 1 to short; 0: full blocks) with -minpar minpar, reports delayed, and lost more often.
+type loopOpts struct {
+	short, minpar int
+	delay         time.Duration
+	reportLoss    float64
+}
+
+func closedLoopWith(t *testing.T, k, lo, hi int, ch channel, pps int, warm, dur time.Duration, o loopOpts) (residual, avgM float64) {
 	c := &clock{time.Unix(1e9, 0)}
 	ep, dp := &pool{}, &pool{}
 	a := adaptFor(k, lo, hi)
 	e := newEncoder(k, hi, 7, ep, a)
 	e.now = c.now
+	e.minpar = o.minpar
+	type report struct {
+		at time.Time
+		b  []byte
+	}
+	var reports []report
+	left := 0 // packets until the open block's timeout
 	d := newDecoder(dp)
 	var delivered, sent, parity, data int
 	var wire [][]byte
@@ -314,7 +333,13 @@ func closedLoop(t *testing.T, k, lo, hi int, ch channel, pps int, warm, dur time
 		b := ep.get()
 		n := copy(b[hdrLen:], fmt.Sprintf("pkt-%08d-padding-to-a-hundred-bytes-------------------------------------------------", sent))
 		sent++
+		if o.short > 0 && left == 0 {
+			left = 1 + rand.IntN(o.short)
+		}
 		e.add(b, n, emit)
+		if left--; o.short > 0 && left == 0 {
+			e.flush(emit)
+		}
 		ep.release()
 		over := 0.0
 		if data > 0 {
@@ -335,10 +360,15 @@ func closedLoop(t *testing.T, k, lo, hi int, ch channel, pps int, warm, dur time
 		c.step(gap)
 		if c.t.Sub(lastRep) >= reportEvery && a != nil {
 			d.encodeReport(rb)
-			if !ch(over) { // the report path is as lossy
-				a.report(rb, c.now())
+			if !ch(over) && (o.reportLoss == 0 || rand.Float64() >= o.reportLoss) { // the report path is as lossy
+				reports = append(reports, report{c.t.Add(o.delay), append([]byte(nil), rb...)})
 			}
 			lastRep = c.t
+		}
+		for len(reports) > 0 && !reports[0].at.After(c.t) {
+			a.takeShare(c.now())
+			a.report(reports[0].b, c.now())
+			reports = reports[1:]
 		}
 	}
 	// Leave out the tail: the last blocks may still be open.
