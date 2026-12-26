@@ -16,7 +16,7 @@ const runBuckets = 11 // by powers of two: 1, 2-3, 4-7 … 512-1023, 1024+
 type lossRuns struct {
 	runs, shards [runBuckets]uint64
 	longest      uint64
-	unsure       uint64 // shards that may also have been lost in these runs (see runTracker)
+	unsure       uint64 // extra shards an older block's parity suggests for these runs (see runTracker)
 }
 
 func (r *lossRuns) record(n int) {
@@ -63,13 +63,16 @@ func (r lossRuns) String() string {
 // runTracker follows the current run across blocks. Blocks come in sequence order, once each, as
 // they are accounted, and a block's shards are sent in index order.
 //
-// Lengths are the low estimate where the receiver can't know better: a block never seen counts
-// as account sizes it, like the block before it. If that one's parity is unknown (all lost, or it
-// came after the block's repair was given up), its size is only the part seen: right for a block
-// sent without parity, too small for one cut short by the run. An older block's parity can't tell
-// which, as the sender may have changed its block size since, so the difference isn't added to
-// the run but counted as unsure. Shards after the last one seen in such a block aren't counted at
-// all. A shard that arrives after its block was accounted stays counted as lost here.
+// Lengths are estimates. A block never seen counts as account sizes it, like the block before it:
+//   - Too large if the sender went to smaller blocks inside the gap: two single packets lost
+//     right after a 20:25 block count as 90. Nothing shows this.
+//   - Too small if the run cut the block before it short and its parity is unknown (all lost, or
+//     it came after the block's repair was given up): then its size is only the part seen. The
+//     extra that an older block's parity suggests is counted as unsure, not added to the run, as
+//     the sender may have changed its block size since. Unsure 0 doesn't make a length exact.
+//
+// Shards after the last one seen in a block without known parity aren't counted at all. A shard
+// that arrives after its block was accounted stays counted as lost here.
 type runTracker struct {
 	cur, curUnsure int // the current run's shards so far
 	known          int // k+m of the last block whose parity told us (0: none, or out of date)
