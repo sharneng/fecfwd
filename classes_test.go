@@ -529,3 +529,46 @@ func TestClassesExpire(t *testing.T) {
 		t.Fatal("not alone after class reports returned")
 	}
 }
+
+// Between that expiry and the next loss report of any kind, short blocks already close by the
+// bound without the correction: one opened with parity for full blocks, and one opened on its own.
+func TestClassesExpireAtClose(t *testing.T) {
+	for _, m := range []int{0, 1} {
+		c := &clock{time.Unix(1e9, 0)}
+		a := newAdapt(20, 0, 25, 0.02)
+		a.setShortEps(0.001)
+		a.setSteer()
+		a.fb.Est, a.shortSteer.Z = 0.03, 1.6
+		b := make([]byte, reportCLen)
+		putClassReport(b, &fm.ClassReport{K: 20, Gen: 1, Seq: 1})
+		a.classReport(b, c.now(), nil, 0)
+		a.publishShort(a.shortSteer.Loss(a.fb.Est), true, c.now())
+		a.cur.Store(int32(m))
+		c.step(1950 * time.Millisecond)
+		a.last.Store(c.now().UnixNano())
+		a.confirmShort(c.now())
+		plain, own := a.shortMin(3, 0.03), a.shortMin(3, a.shortSteer.Loss(0.03))
+		if own <= plain || plain < 2 {
+			t.Fatalf("bounds %d and %d: nothing to tell apart", own, plain)
+		}
+		p, par := &pool{}, 0
+		e := newEncoder(20, 25, 1, p, a)
+		e.now, e.minpar = c.now, 1
+		emit := func(b []byte) {
+			if b[0] == tParity {
+				par++
+			}
+		}
+		for _, late := range []time.Duration{0, 60 * time.Millisecond} {
+			par = 0
+			for range 3 {
+				e.add(p.get(), 100, emit)
+			}
+			c.step(late)
+			e.flush(emit)
+			if want := map[bool]int{true: plain, false: own}[late > 0]; par != want {
+				t.Errorf("m %d, closed %v later: %d parity, want %d", m, late, par, want)
+			}
+		}
+	}
+}

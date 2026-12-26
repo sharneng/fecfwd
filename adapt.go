@@ -130,7 +130,8 @@ type shortTable struct {
 	// own: short blocks have a correction of their own, so the bound applies to them even when the
 	// target, which is the full blocks', is 0. It is when the last class report came (unix
 	// nanoseconds; 0: no), and lasts as long as that is fresh, whatever other reports come.
-	own int64
+	own   int64
+	plain [maxShards]uint8 // with own: the bound without that correction, for when it goes stale
 }
 
 // bound is the bound for a short block of k data packets closed at now; 0: none, or stale.
@@ -138,13 +139,21 @@ func (s *shortTable) bound(k int, now time.Time) int {
 	if s == nil || now.UnixNano()-s.at > int64(reportsLost) {
 		return 0
 	}
+	if s.own != 0 && !s.fresh(now) {
+		return int(s.plain[k])
+	}
 	return int(s.m[k])
+}
+
+// fresh says whether the short blocks' own correction holds at now.
+func (s *shortTable) fresh(now time.Time) bool {
+	return s.own != 0 && now.UnixNano()-s.own <= int64(reportsLost)
 }
 
 // alone says whether short blocks get parity at now although the target is 0: only with their own
 // correction, and if the largest one (last, k-1) needs any.
 func (s *shortTable) alone(last int, now time.Time) bool {
-	return s != nil && s.own != 0 && now.UnixNano()-s.own <= int64(reportsLost) && s.bound(last, now) > 0
+	return s != nil && s.fresh(now) && s.bound(last, now) > 0
 }
 
 // setShortEps turns on the short-block bound (-shorteps) with failed-block goal eps (0: off),
@@ -191,6 +200,9 @@ func (a *adapt) publishShort(p float64, own bool, now time.Time) {
 	}
 	for k := 1; k < a.k; k++ {
 		s.m[k] = uint8(a.shortMin(k, p))
+		if own {
+			s.plain[k] = uint8(a.shortMin(k, a.fb.Est))
+		}
 	}
 	a.short.Store(s)
 }

@@ -105,7 +105,7 @@ type Ctl struct {
 	floor      int
 	floorAt    int64
 	uAcc, dAcc float64
-	short      *[256]uint8 // the -shorteps bound per short block size; nil: no valid estimate
+	short      *shortBounds // the -shorteps bounds; nil: no valid estimate
 	shortAt    int64
 	shortOwn   int64 // adapt's shortTable.own, in µs
 }
@@ -242,11 +242,23 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 	return s
 }
 
+// shortBounds is the -shorteps bound per short block size, and without the short blocks' own
+// correction, for when that has gone stale (adapt's shortTable.m and plain).
+type shortBounds struct{ m, plain [256]uint8 }
+
+// at is the bound at t for k data packets; own is when the class report it rests on came, 0: none.
+func (b *shortBounds) at(k int, own, t int64) int {
+	if own != 0 && t-own > fm.ReportsLost.Microseconds() {
+		return int(b.plain[k])
+	}
+	return int(b.m[k])
+}
+
 // publish is adapt.publishShort.
 func (a *Ctl) publish(p float64, own bool, t int64) {
-	var m [256]uint8
+	var m shortBounds
 	for k := 1; k < a.cfg.BK; k++ {
-		m[k] = uint8(a.tbl.Min(k, p))
+		m.m[k], m.plain[k] = uint8(a.tbl.Min(k, p)), uint8(a.tbl.Min(k, a.fb.Est))
 	}
 	a.short, a.shortAt, a.shortOwn = &m, t, 0
 	if own {
@@ -290,7 +302,7 @@ func (a *Ctl) ShortBound(k int, t int64) int {
 	if a.short == nil || k < 1 || k >= a.cfg.BK || t-a.shortAt > fm.ReportsLost.Microseconds() {
 		return 0
 	}
-	return int(a.short[k])
+	return a.short.at(k, a.shortOwn, t)
 }
 
 // ParityCount is fecfwd's parityCount: ⌈t·k/bk⌉ for target t, and for a short block at least
@@ -311,10 +323,10 @@ type CtlRun struct {
 	Cfg     CtlConfig
 	Samples []Sample // one per report, in order
 	cur     []uint8
-	bound   [][256]uint8 // published tables
-	bIdx    []int32      // per report: index into bound, -1: none
-	bAt     []int64      // per report: when the table in force was last published or confirmed
-	bOwn    []int64      // per report: when the class report it rests on came, 0: none (adapt.shortAlone)
+	bound   []shortBounds // published tables
+	bIdx    []int32       // per report: index into bound, -1: none
+	bAt     []int64       // per report: when the table in force was last published or confirmed
+	bOwn    []int64       // per report: when the class report it rests on came, 0: none (adapt.shortAlone)
 }
 
 // RunCtl replays the controller with setting c over r's reports. With seed < 0 it starts as
@@ -325,7 +337,7 @@ func RunCtl(r *Result, c CtlConfig, seed int) *CtlRun {
 		a.Seed(seed)
 	}
 	run := &CtlRun{Cfg: c}
-	var lastTab *[256]uint8
+	var lastTab *shortBounds
 	for _, rp := range r.ReportLog {
 		s := a.Report(rp)
 		run.Samples = append(run.Samples, s)
@@ -392,7 +404,7 @@ func (c *CtlRun) Block(k int, open, close int64) (m, bound int, noPar, ok bool) 
 	}
 	boundAt := func(i, k int, t int64) int {
 		if b := c.bIdx[i]; b >= 0 && t-c.bAt[i] <= lost && k >= 1 {
-			return int(c.bound[b][k])
+			return c.bound[b].at(k, c.bOwn[i], t)
 		}
 		return 0
 	}
