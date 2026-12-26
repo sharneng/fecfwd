@@ -71,8 +71,11 @@ func TestCtlReplayMatchesAdapt(t *testing.T) {
 			binary.BigEndian.PutUint16(b[1:3], e)
 			binary.BigEndian.PutUint16(b[3:5], l)
 			binary.BigEndian.PutUint16(b[5:7], u)
+			a.sentData.Add(uint64(rng.Intn(300)))
+			a.sentShards.Store(a.sentData.Load()*2 + uint64(i))
+			share := a.takeShare(now)
 			a.report(b, now)
-			c.Report(tracejoin.ReportRx{At: now.UnixMicro(), E: e, L: l, U: u})
+			c.Report(tracejoin.ReportRx{At: now.UnixMicro(), E: e, L: l, U: u, Share: share})
 			if got, want := c.Cur, int(a.cur.Load()); got != want {
 				t.Fatalf("%v report %d: m %d, adapt %d", tc.fec, i, got, want)
 			}

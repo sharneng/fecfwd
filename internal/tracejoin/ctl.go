@@ -209,11 +209,10 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 		s.Rose = true
 	}
 	cur := a.Cur
-	data := float64(de) * float64(a.cfg.BK) / float64(a.cfg.BK+cur)
 	if a.steer != nil {
-		a.Cur = a.steer.Next(a.pick(a.fb.Est), cur, data, float64(du))
+		a.Cur = a.steer.Next(a.pick(a.fb.Est), fm.Data(de, rp.Share, a.cfg.BK, cur), float64(du), now)
 	} else {
-		a.judgeFloor(cur, data, float64(du), t)
+		a.judgeFloor(cur, float64(de)*float64(a.cfg.BK)/float64(a.cfg.BK+cur), float64(du), t)
 		a.Cur = max(a.pick(a.fb.Est), a.floor)
 	}
 	if a.cfg.Eps > 0 {

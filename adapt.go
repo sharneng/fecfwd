@@ -61,7 +61,10 @@ type adapt struct {
 	goal        float64   // the one target: at most this share of data lost after repair
 	pmax        []float64 // pmax[m]: the highest random loss at which k:m meets target
 
-	cur  atomic.Int32 // chosen m
+	cur atomic.Int32 // chosen m
+	// Data packets and all shards sent, in closed blocks, for -steer's data share.
+	sentData, sentShards atomic.Uint64
+
 	last atomic.Int64 // unix nanoseconds of the last report: the peer is there
 
 	// -shorteps (issue #31): a lower bound on the parity of short blocks, sized for a
@@ -74,6 +77,8 @@ type adapt struct {
 	// decode goroutine only
 	fb         *fm.Feedback // the report counters and the loss estimate
 	steer      *fm.Steer    // -steer: corrects the model's m by the result, instead of floor (nil: off)
+	share      fm.Share
+	shareQ     uint16 // the data share the next report is judged at (takeShare); 0: unknown
 	floor      int
 	floorAt    time.Time
 	uAcc, dAcc float64 // unrecovered and data packets in the current window
@@ -203,6 +208,16 @@ func (a *adapt) restartPeer() {
 	a.uAcc, a.dAcc = 0, 0
 }
 
+// takeShare brings the data share up to now, for the next report, and returns it for the trace's
+// record of that report. 0 without -steer. Decode goroutine only.
+func (a *adapt) takeShare(now time.Time) uint16 {
+	if a == nil || a.steer == nil {
+		return 0
+	}
+	a.shareQ = a.share.Next(a.sentData.Load(), a.sentShards.Load(), now)
+	return a.shareQ
+}
+
 // report takes a report packet from the peer's decoder.
 func (a *adapt) report(b []byte, now time.Time) {
 	e, l, u := binary.BigEndian.Uint16(b[1:3]), binary.BigEndian.Uint16(b[3:5]), binary.BigEndian.Uint16(b[5:7])
@@ -221,12 +236,12 @@ func (a *adapt) report(b []byte, now time.Time) {
 		return
 	}
 	cur := int(a.cur.Load())
-	data := float64(de) * float64(a.k) / float64(a.k+cur) // data share of the shards, roughly
 	var m int
 	if a.steer != nil {
-		m = a.steer.Next(a.pick(a.fb.Est), cur, data, float64(du))
+		m = a.steer.Next(a.pick(a.fb.Est), fm.Data(de, a.shareQ, a.k, cur), float64(du), now)
 	} else {
-		a.judgeFloor(cur, data, float64(du), now)
+		// The data share of the shards, roughly.
+		a.judgeFloor(cur, float64(de)*float64(a.k)/float64(a.k+cur), float64(du), now)
 		m = max(a.pick(a.fb.Est), a.floor)
 	}
 	a.cur.Store(int32(m))

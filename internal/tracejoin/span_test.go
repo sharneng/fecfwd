@@ -232,6 +232,10 @@ func TestLoadInconsistentParts(t *testing.T) {
 	if _, err := Load([]string{p0, write("p1c", h)}); err == nil {
 		t.Fatal("mixed -k accepted")
 	}
+	h.Obfs, h.Steer = false, true
+	if _, err := Load([]string{p0, write("p1d", h)}); err == nil || !strings.Contains(err.Error(), "steer") {
+		t.Fatalf("mixed -steer: %v", err)
+	}
 }
 
 func mustLossBins(t *testing.T, r *Result) *Bins {

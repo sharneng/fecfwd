@@ -295,6 +295,10 @@ func (e *encoder) flush(emit func([]byte)) {
 		base = m // the bound added none
 	}
 	stc.mSum.Add(uint64(k * m))
+	if e.a != nil {
+		e.a.sentData.Add(uint64(k))
+		e.a.sentShards.Add(uint64(k + m))
+	}
 	if m > 0 {
 		stc.parityPkts.Add(uint64(m))
 		size := e.size

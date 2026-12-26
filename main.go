@@ -840,7 +840,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 		}
 		if isReport(bufs[i], ln) {
 			ctr.reports.Add(1)
-			x.txs.traceReport(tf.KReportRx, bufs[i], tnow)
+			x.txs.traceReport(tf.KReportRx, bufs[i], x.a.takeShare(now), tnow)
 			if x.a != nil {
 				x.a.report(bufs[i], now)
 			}
@@ -865,7 +865,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 	}
 	if got && now.Sub(x.lastRep) >= reportEvery {
 		x.rw.add(x.rb[:buildReport(d, x.rb, time.Now())], x.ra) // the target as of now, not the batch's read
-		rxs.traceReport(tf.KReportTx, x.rb, tnow)
+		rxs.traceReport(tf.KReportTx, x.rb, 0, tnow)
 		x.lastRep = now
 	}
 	x.mu.Unlock()
@@ -1119,7 +1119,7 @@ func server(k, mmin, mmax int) {
 		for _, s := range reporting {
 			if tnow.Sub(s.lastRep) >= reportEvery {
 				rw.add(rb[:buildReport(s.d, rb, time.Now())], s.peer) // the target as of now, not the batch's read
-				s.rx.traceReport(tf.KReportTx, rb, ttr)
+				s.rx.traceReport(tf.KReportTx, rb, 0, ttr)
 				rw.flush() // rb is reused: one report per send (without -k, add keeps a reference)
 				s.lastRep = tnow
 			}
@@ -1134,7 +1134,7 @@ func server(k, mmin, mmax int) {
 
 // takeReport applies a report (either type) from the session's client, received at now.
 func (s *session) takeReport(b []byte, n int, now time.Time, ttr int64) {
-	s.tx.traceReport(tf.KReportRx, b, ttr)
+	s.tx.traceReport(tf.KReportRx, b, s.a.takeShare(now), ttr)
 	s.touch() // the client is there, receiving what WireGuard sends it
 	if s.a != nil {
 		s.a.report(b, now)
