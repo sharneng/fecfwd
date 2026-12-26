@@ -195,6 +195,9 @@ func (t *tracer) newStream(role, kind, local, remote string, session uint64) *st
 	if *fShortEps > 0 {
 		s.hdr.ShortEps = fmt.Sprint(*fShortEps)
 	}
+	if kind == "rx" {
+		s.hdr.PeerMax = *fPeerMax
+	}
 	if kind == "tx" && *fPaceObs && paceCfg != nil {
 		c := paceCfg
 		s.obs = true

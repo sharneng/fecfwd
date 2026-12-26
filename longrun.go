@@ -1,0 +1,264 @@
+package main
+
+// -peer-max N (issue #22): leave long loss runs out of the loss this end reports, so they don't
+// raise the peer's parity.
+//
+// A run of consecutive lost shards can be repaired in full only if it splits over two blocks that
+// each lose at most as many as they have parity. So a run longer than twice the peer's largest
+// parity (its -f k:min:max) always breaks a block, whatever parity the peer picks. When such a run
+// is a full queue or receive buffer, the parity it would bring adds to the overload.
+//
+// The report's three counters leave the run out together: the shards expected, the shards lost,
+// and the data unrecovered because of it. A block it cuts may have lost other shards too. Those
+// count, and their unrecovered data does if they alone would have broken the block. The wire
+// format and the sender don't change. The stats line's counters stay complete.
+//
+// A run's shards are held back until a received shard ends it. Until then they are in no report.
+
+import (
+	"flag"
+	"fmt"
+)
+
+var fPeerMax = flag.Int("peer-max", 0, "the peer's max parity (its -f k:min:max): leave loss runs longer than twice this, which no parity it can send repairs in full, out of the loss reports (0: report all loss)")
+
+// longRuns is what the reports left out.
+type longRuns struct{ runs, shards, data uint64 }
+
+func (a *longRuns) add(b longRuns) {
+	a.runs += b.runs
+	a.shards += b.shards
+	a.data += b.data
+}
+
+func (l longRuns) String() string {
+	if *fPeerMax == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" | long-runs over %d unreported %d packets %d unrecovered %d", 2**fPeerMax, l.runs, l.shards, l.data)
+}
+
+// lossMark says what of an accounted block the reports left out, for shards that arrive later.
+type lossMark struct {
+	shards [4]uint64 // lost shards in an unreported run
+	data   bool      // the unrecovered data of its other shards
+}
+
+func (m *lossMark) has(i int) bool { return m.shards[i>>6]&(1<<(i&63)) != 0 }
+
+// lossReport keeps the report's counters. Blocks come in sequence order, once each, as they are
+// accounted.
+type lossReport struct {
+	limit int        // longer runs are left out (0: off, and nothing here is used)
+	marks []lossMark // by ring slot
+
+	expected, lost, unrecovered, late, lateData uint64 // as the decoder's, without the long runs
+	out                                         longRuns
+
+	// The open run. It reaches to the last shard accounted.
+	open   bool
+	seq    uint32 // where it starts: its first shard
+	idx    int
+	n      int // its shards in blocks partly seen
+	gaps   int // and its blocks never seen
+	shards uint64
+	late1  uint64 // of those, arrived since
+	data   uint64 // unrecovered data of its blocks
+	// What of that data counts, and what arrived since, by how the run ends; and whether the
+	// data beside it in its first block does.
+	short, long openData
+
+	size int // of the last block seen, as far as it showed
+}
+
+type openData struct {
+	data, late uint64
+	beside     bool
+}
+
+func newLossReport(peerMax int) lossReport {
+	if peerMax <= 0 {
+		return lossReport{}
+	}
+	return lossReport{limit: 2 * peerMax, marks: make([]lossMark, ringSize)}
+}
+
+// block takes an accounted block: n shards charged, got of them seen, and k data packets.
+func (l *lossReport) block(b *block, n, got, k int) {
+	if l.limit == 0 {
+		return
+	}
+	mark := &l.marks[b.seq%ringSize]
+	*mark = lossMark{}
+	size := n // at least: up to the last shard seen
+	if b.k > 0 {
+		size = b.k + b.m
+	}
+	if got == 0 {
+		if !l.open {
+			l.start(b.seq, 0)
+			l.short.beside = true
+		}
+		l.gaps++
+		l.shards += uint64(n)
+		l.data += uint64(k)
+		l.short.data += uint64(k)
+		return
+	}
+	// Lost shards of b, and those of them that are unrecovered data: beside long runs, and in the
+	// run open at its end. In cut, the data that long runs took.
+	var beside, tail, besideData, tailData, cutData int
+	cut := false
+	for i := range n {
+		lost := i < k && !b.delivered(i)
+		if !b.has(i) {
+			l.start(b.seq, i)
+			tail++
+			if lost {
+				tailData++
+			}
+			continue
+		}
+		if l.open {
+			l.n += tail
+			l.shards += uint64(tail)
+			if l.end(b, i, size) {
+				cut = cut || tail > 0
+				cutData += tailData
+			} else {
+				beside += tail
+				besideData += tailData
+			}
+			tail, tailData = 0, 0
+		}
+		l.expected++
+		if lost {
+			besideData++
+		}
+	}
+	l.size = size
+	// Would the block have broken without its long runs? Not known without its parity: yes.
+	breaks := func(lost int) bool { return !cut || b.k == 0 || lost > b.m }
+	all := uint64(besideData + tailData)
+	if !l.open {
+		if !breaks(beside) {
+			mark.data = true
+			l.out.data += all
+			all = 0
+		}
+		l.unrecovered += all
+		l.out.data += uint64(cutData)
+		return
+	}
+	l.n += tail
+	l.shards += uint64(tail)
+	l.out.data += uint64(cutData)
+	l.data += all
+	if l.short.beside = breaks(beside + tail); l.short.beside {
+		l.short.data = all
+	}
+	cut = true // if the run is long
+	if l.long.beside = breaks(beside); l.long.beside {
+		l.long.data = uint64(besideData)
+	}
+}
+
+func (l *lossReport) start(seq uint32, idx int) {
+	if !l.open {
+		l.open, l.seq, l.idx = true, seq, idx
+	}
+}
+
+// end closes the open run, if any, at shard i of block b, the first one received after it. It
+// returns whether the run was left out. size is b's.
+//
+// How large the blocks never seen were is a guess, so each counts as the smaller of the blocks
+// seen before and after them, and a block without parity only as large as it showed. That is too
+// much only if the sender went to smaller blocks and back within the run.
+func (l *lossReport) end(b *block, i, size int) bool {
+	if l.n+l.gaps*min(l.size, size) <= l.limit {
+		l.count()
+		return false
+	}
+	l.out.runs++
+	l.out.shards += l.shards
+	for s := l.seq; s != b.seq; s++ {
+		from := 0
+		if s == l.seq {
+			from = l.idx
+		}
+		l.marks[s%ringSize].mark(from, maxShards)
+	}
+	from := 0
+	if l.seq == b.seq {
+		from = l.idx
+	}
+	l.marks[b.seq%ringSize].mark(from, i)
+	l.settle(l.long)
+	return true
+}
+
+func (m *lossMark) mark(from, to int) {
+	for i := from; i < to; i++ {
+		m.shards[i>>6] |= 1 << (i & 63)
+	}
+}
+
+// count closes the open run as ordinary loss.
+func (l *lossReport) count() {
+	l.expected += l.shards
+	l.lost += l.shards
+	l.late += l.late1
+	l.settle(l.short)
+}
+
+// settle closes the open run; d is its data that counts.
+func (l *lossReport) settle(d openData) {
+	if l.open && l.data > 0 {
+		l.marks[l.seq%ringSize].data = !d.beside
+	}
+	l.unrecovered += d.data
+	l.lateData += d.late
+	l.out.data += l.data - d.data
+	l.open, l.n, l.gaps, l.shards, l.late1, l.data = false, 0, 0, 0, 0, 0
+	l.short, l.long = openData{}, openData{}
+}
+
+// restart: a new sender. An open run has no block after it to size it by, so it counts.
+func (l *lossReport) restart() {
+	if l.limit > 0 {
+		l.count()
+		l.size = 0
+	}
+}
+
+// arrived takes a shard that arrived after its block b was accounted and charged it as lost; data
+// says that it was also charged as unrecovered. What no report has counted, none takes back.
+func (l *lossReport) arrived(b *block, idx int, data bool) {
+	if l.limit == 0 {
+		return
+	}
+	m := &l.marks[b.seq%ringSize]
+	after := int32(b.seq - l.seq)
+	switch {
+	case m.has(idx): // in a run left out
+	case !l.open || after < 0:
+		l.late++
+		if data && !m.data {
+			l.lateData++
+		}
+	case after > 0 || idx >= l.idx: // in the open run
+		l.late1++
+		if data && (after > 0 || l.short.beside) {
+			l.short.late++
+		}
+	default: // beside it, in its first block
+		l.late++
+		if data && l.short.beside {
+			l.short.late++
+		}
+		if data && l.long.beside {
+			l.long.late++
+		}
+	}
+}

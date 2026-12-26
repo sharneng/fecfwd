@@ -108,6 +108,9 @@ func FuzzDecoder(f *testing.F) {
 		}
 		d := newDecoder(p)
 		d.bufferLimit = 1 + int(cfg&31)
+		if cfg&0x20 != 0 {
+			d.rep = newLossReport(1 + int(cache%8)) // -peer-max
+		}
 		d.cs.maxEntries = int(cache % 5)
 		d.cs.limit = 5000 + int(cache)*300
 		d.cs.build = newWorkBudget(1<<16, 1<<18)
@@ -219,6 +222,7 @@ func shardsForCodec(cs codecs, k, m, size int, payloads [][]byte) [][]byte {
 // fuzzDecoderInvariants checks the decoder's buffer and codec cache accounting after a frame.
 func fuzzDecoderInvariants(t *testing.T, d *decoder, shared *receiveBudget, cb *serverCodecBudget) {
 	t.Helper()
+	checkLossReport(t, d)
 	if h := d.held(); d.bufferCount != h || h > d.bufferLimit {
 		t.Fatalf("buffers: counted %d held %d limit %d", d.bufferCount, h, d.bufferLimit)
 	}
