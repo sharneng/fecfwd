@@ -448,3 +448,84 @@ func TestClassReportTun(t *testing.T) {
 		}
 	}
 }
+
+// Class reports that stop take the short blocks' own correction with them within 2 s, although
+// unchanged loss reports go on. A short block opened just before that still gets parity.
+func TestClassesExpire(t *testing.T) {
+	c := &clock{time.Unix(1e9, 0)}
+	a := newAdapt(20, 0, 25, 0.02)
+	a.setShortEps(0.001)
+	a.setSteer()
+	p := &pool{}
+	e := newEncoder(20, 25, 1, p, a)
+	e.now, e.minpar = c.now, 2
+	var data, par int
+	emit := func(b []byte) {
+		if b[0] == tParity {
+			par++
+		} else {
+			data++
+		}
+	}
+	add := func() { e.add(p.get(), 100, emit) }
+	cls := func(seq uint32) {
+		b := make([]byte, reportCLen)
+		putClassReport(b, &fm.ClassReport{K: 20, Gen: 1, Seq: seq})
+		a.classReport(b, c.now(), nil, 0)
+	}
+	n := 0
+	for i := 0; i < 600; i++ { // 1% loss: no parity for full blocks, some for short ones
+		c.step(reportEvery)
+		n += 300
+		cls(uint32(i + 1))
+		a.report(reportOf(n, n/100, 0), c.now())
+	}
+	if a.target(c.now()) != 0 || !a.shortAlone(c.now()) {
+		t.Fatalf("m %d, short blocks alone %v", a.target(c.now()), a.shortAlone(c.now()))
+	}
+	scaled := a.short.Load().own
+	for i := 0; i < 30; i++ { // idle: neither counts anything new
+		c.step(reportEvery)
+		cls(uint32(601 + i))
+		a.report(reportOf(n, n/100, 0), c.now())
+	}
+	if !a.shortAlone(c.now()) || a.short.Load().own == scaled {
+		t.Fatal("expired while class reports came")
+	}
+	last := c.now()
+	for c.now().Sub(last) < reportsLost-50*time.Millisecond {
+		c.step(50 * time.Millisecond)
+		a.report(reportOf(n, n/100, 0), c.now())
+	}
+	add() // opened just before
+	add()
+	for i := 0; i < 5; i++ {
+		c.step(50 * time.Millisecond)
+		if i < 4 && c.now().Sub(last) > reportsLost && a.shortAlone(c.now()) {
+			t.Fatal("still alone, before the next report")
+		}
+		a.report(reportOf(n, n/100, 0), c.now())
+	}
+	got := a.short.Load()
+	a.publishShort(a.fb.Est, false, c.now())
+	if got.own != 0 || got.m != a.short.Load().m {
+		t.Fatal("the bound still has the class reports' correction")
+	}
+	p0 := par
+	e.flush(emit)
+	if data != 2 || par < p0+2 {
+		t.Fatalf("opened before: %d data, %d parity", data, par)
+	}
+	p0 = par
+	add() // opened after: a single packet without parity, as without class reports
+	if data != 3 || par != p0 || e.n != 0 {
+		t.Fatalf("opened after: %d data, %d waiting", data, e.n)
+	}
+	cls(700)
+	cls(701)
+	n += 300
+	a.report(reportOf(n, n/100, 0), c.now())
+	if !a.shortAlone(c.now()) {
+		t.Fatal("not alone after class reports returned")
+	}
+}

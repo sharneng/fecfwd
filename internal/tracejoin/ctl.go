@@ -107,7 +107,7 @@ type Ctl struct {
 	uAcc, dAcc float64
 	short      *[256]uint8 // the -shorteps bound per short block size; nil: no valid estimate
 	shortAt    int64
-	shortOwn   bool // adapt's shortTable.own
+	shortOwn   int64 // adapt's shortTable.own, in µs
 }
 
 // NewCtl is the controller as fecfwd starts it: at the parity halfway between min and max,
@@ -205,6 +205,12 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 	}
 	if !sample {
 		if a.cfg.Eps > 0 && a.short != nil {
+			switch {
+			case a.shortOwn != 0 && !a.classes.Fresh(now):
+				a.publish(a.fb.Est, false, t)
+			case a.shortOwn != 0:
+				a.shortOwn = a.classes.Last().UnixMicro()
+			}
 			a.shortAt = t
 		}
 		s.EstAfter = a.fb.Est
@@ -230,14 +236,27 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 		a.Cur = max(a.pick(a.fb.Est), a.floor)
 	}
 	if a.cfg.Eps > 0 {
-		var m [256]uint8
-		for k := 1; k < a.cfg.BK; k++ {
-			m[k] = uint8(a.tbl.Min(k, p))
-		}
-		a.short, a.shortAt, a.shortOwn = &m, t, own
+		a.publish(p, own, t)
 	}
 	s.New, s.EstAfter = a.Cur, a.fb.Est
 	return s
+}
+
+// publish is adapt.publishShort.
+func (a *Ctl) publish(p float64, own bool, t int64) {
+	var m [256]uint8
+	for k := 1; k < a.cfg.BK; k++ {
+		m[k] = uint8(a.tbl.Min(k, p))
+	}
+	a.short, a.shortAt, a.shortOwn = &m, t, 0
+	if own {
+		a.shortOwn = a.classes.Last().UnixMicro()
+	}
+}
+
+// ShortAlone is adapt.shortAlone: whether a short block gets parity at t although the target is 0.
+func (a *Ctl) ShortAlone(t int64) bool {
+	return a.shortOwn != 0 && t-a.shortOwn <= fm.ReportsLost.Microseconds() && a.ShortBound(a.cfg.BK-1, t) > 0
 }
 
 // judgeFloor is adapt.judgeFloor.
@@ -295,7 +314,7 @@ type CtlRun struct {
 	bound   [][256]uint8 // published tables
 	bIdx    []int32      // per report: index into bound, -1: none
 	bAt     []int64      // per report: when the table in force was last published or confirmed
-	bOwn    []bool       // per report: whether it applies at target 0 too (adapt.shortAlone)
+	bOwn    []int64      // per report: when the class report it rests on came, 0: none (adapt.shortAlone)
 }
 
 // RunCtl replays the controller with setting c over r's reports. With seed < 0 it starts as
@@ -377,7 +396,9 @@ func (c *CtlRun) Block(k int, open, close int64) (m, bound int, noPar, ok bool) 
 		}
 		return 0
 	}
-	alone := func(i int, t int64) bool { return c.bOwn[i] && boundAt(i, c.Cfg.BK-1, t) > 0 }
+	alone := func(i int, t int64) bool {
+		return c.bOwn[i] != 0 && t-c.bOwn[i] <= lost && boundAt(i, c.Cfg.BK-1, t) > 0
+	}
 	zero := tAt(io, open) == 0
 	if zero && !alone(io, open) {
 		return 0, 0, true, true

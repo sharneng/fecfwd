@@ -127,9 +127,24 @@ func maxLoss(k, m int, target float64) float64 {
 type shortTable struct {
 	at int64 // unix nanoseconds of the report that produced or confirmed it
 	m  [maxShards]uint8
-	// own: short blocks have a correction of their own (class reports), so the bound applies to
-	// them even when the target, which is the full blocks', is 0.
-	own bool
+	// own: short blocks have a correction of their own, so the bound applies to them even when the
+	// target, which is the full blocks', is 0. It is when the last class report came (unix
+	// nanoseconds; 0: no), and lasts as long as that is fresh, whatever other reports come.
+	own int64
+}
+
+// bound is the bound for a short block of k data packets closed at now; 0: none, or stale.
+func (s *shortTable) bound(k int, now time.Time) int {
+	if s == nil || now.UnixNano()-s.at > int64(reportsLost) {
+		return 0
+	}
+	return int(s.m[k])
+}
+
+// alone says whether short blocks get parity at now although the target is 0: only with their own
+// correction, and if the largest one (last, k-1) needs any.
+func (s *shortTable) alone(last int, now time.Time) bool {
+	return s != nil && s.own != 0 && now.UnixNano()-s.own <= int64(reportsLost) && s.bound(last, now) > 0
 }
 
 // setShortEps turns on the short-block bound (-shorteps) with failed-block goal eps (0: off),
@@ -159,23 +174,21 @@ func (a *adapt) shortMin(k int, p float64) int { return a.pfail.Min(k, p) }
 // shortBound is the lower bound for a short block of k data packets closed at now: mε(k) at the
 // latest valid estimate, or 0 if there is none or no report confirmed it within reportsLost.
 func (a *adapt) shortBound(k int, now time.Time) int {
-	s := a.short.Load()
-	if s == nil || k < 1 || k >= a.k || now.UnixNano()-s.at > int64(reportsLost) {
+	if k < 1 || k >= a.k {
 		return 0
 	}
-	return int(s.m[k])
+	return a.short.Load().bound(k, now)
 }
 
-// shortAlone says whether short blocks get parity at now although the target is 0: only with
-// their own correction, and if the largest one needs any.
-func (a *adapt) shortAlone(now time.Time) bool {
-	s := a.short.Load()
-	return s != nil && s.own && a.shortBound(a.k-1, now) > 0
-}
+// shortAlone is shortTable.alone for the table in force.
+func (a *adapt) shortAlone(now time.Time) bool { return a.short.Load().alone(a.k-1, now) }
 
 // publishShort publishes the bound for every short block size at loss p, as of now.
 func (a *adapt) publishShort(p float64, own bool, now time.Time) {
-	s := &shortTable{at: now.UnixNano(), own: own}
+	s := &shortTable{at: now.UnixNano()}
+	if own {
+		s.own = a.classes.Last().UnixNano()
+	}
 	for k := 1; k < a.k; k++ {
 		s.m[k] = uint8(a.shortMin(k, p))
 	}
@@ -186,8 +199,15 @@ func (a *adapt) publishShort(p float64, own bool, now time.Time) {
 // estimate it was computed from still stands. No-op without a bound.
 func (a *adapt) confirmShort(now time.Time) {
 	if s := a.short.Load(); s != nil {
+		if s.own != 0 && !a.classes.Fresh(now) {
+			a.publishShort(a.fb.Est, false, now) // the class reports stopped: without their correction
+			return
+		}
 		c := *s
 		c.at = now.UnixNano()
+		if s.own != 0 {
+			c.own = a.classes.Last().UnixNano()
+		}
 		a.short.Store(&c)
 	}
 }

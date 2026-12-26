@@ -190,8 +190,12 @@ func (c *Classes) Report(r ClassReport, k int, x Mix, now time.Time) {
 // peer doesn't send them, or they are lost.
 func (c *Classes) Take(now time.Time) (s ClassSample, ok bool) {
 	s, c.add = c.add, ClassSample{Up: c.add.Up, Down: c.add.Down}
-	return s, c.have && now.Sub(c.last) <= ReportsLost
+	return s, c.Fresh(now)
 }
+
+// Fresh says whether a class report came within ReportsLost of now, and Last when the last did.
+func (c *Classes) Fresh(now time.Time) bool { return c.have && now.Sub(c.last) <= ReportsLost }
+func (c *Classes) Last() time.Time          { return c.last }
 
 func (c *Classes) isRetired(gen uint32) bool {
 	for _, g := range c.retired[:min(c.nRetired, len(c.retired))] {

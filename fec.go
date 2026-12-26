@@ -294,12 +294,13 @@ func (e *encoder) flush(emit func([]byte)) {
 			bound = e.a.shortBound(k, e.now())
 			base = m
 			m = max(m, bound)
-		} else if k < e.bk && !e.noPar && (e.alone || e.a.shortAlone(e.now())) {
+		} else if s, now := e.a.short.Load(), e.now(); k < e.bk && !e.noPar && (e.alone || s.alone(e.k-1, now)) {
 			// No parity for full blocks, but short ones have their own correction. One parity at
-			// least, so that the receiver can tell the size.
+			// least, so that the receiver can tell the size, also if the class reports went stale
+			// since the block opened. The bound is the one in force at close, if any.
 			m = max(1, min(e.minpar, e.a.max))
 			floor = m
-			bound = e.a.shortBound(k, e.now())
+			bound = s.bound(k, now)
 			m = max(m, bound) // base stays 0: all of it is there for -shorteps
 		}
 	}

@@ -114,6 +114,9 @@ func TestCtlReplayMatchesAdapt(t *testing.T) {
 			if got, want := c.Target(open.UnixMicro()), a.target(open); got != want {
 				t.Fatalf("%v report %d: target %d, adapt %d", tc.fec, i, got, want)
 			}
+			if got, want := c.ShortAlone(later.UnixMicro()), a.shortAlone(later); got != want {
+				t.Fatalf("%v report %d: short blocks alone %v, adapt %v", tc.fec, i, got, want)
+			}
 			for k := 1; k < bk; k++ {
 				if got, want := c.ShortBound(k, later.UnixMicro()), a.shortBound(k, later); got != want {
 					t.Fatalf("%v report %d k %d: bound %d, adapt %d", tc.fec, i, k, got, want)
