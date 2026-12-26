@@ -32,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	fm "github.com/sharneng/fecfwd/internal/fecmodel"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
@@ -778,6 +779,17 @@ func (s *stream) traceReport(kind byte, rep []byte, share uint16, at int64) {
 	r := tf.PutReport(kind, rep, 0)
 	r.Len = share
 	s.rec(&r, at)
+}
+
+// traceClasses records a class report sent (tf.KClassTx) or received (tf.KClassRx, with the mix it
+// was read by).
+func (s *stream) traceClasses(kind byte, r *fm.ClassReport, x fm.Mix, at int64) {
+	if s == nil {
+		return
+	}
+	for _, rec := range tf.PutClasses(kind, r.K, r.Gen, r.Seq, r.C, [4]uint16{x.Full, x.Short, x.NoPar, uint16(x.Up)<<8 | uint16(x.Down)}) {
+		s.rec(&rec, at)
+	}
 }
 
 // rxCode classifies a decoder.packet call by the counters it moved.

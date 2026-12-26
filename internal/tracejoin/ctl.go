@@ -100,11 +100,14 @@ type Ctl struct {
 	last       int64 // last report; 0: none yet
 	fb         *fm.Feedback
 	steer      *fm.Steer // nil: the burst floor
+	classes    fm.Classes
+	shortSteer fm.ShortSteer
 	floor      int
 	floorAt    int64
 	uAcc, dAcc float64
-	short      *[256]uint8 // the -shorteps bound per short block size; nil: no valid estimate
+	short      *shortBounds // the -shorteps bounds; nil: no valid estimate
 	shortAt    int64
+	shortOwn   int64 // adapt's shortTable.own, in µs
 }
 
 // NewCtl is the controller as fecfwd starts it: at the parity halfway between min and max,
@@ -116,6 +119,7 @@ func NewCtl(c CtlConfig) *Ctl {
 	}
 	if c.Eps > 0 {
 		a.tbl = fm.NewShortTable(c.BK, c.Max, c.Eps)
+		a.shortSteer.Goal = c.Eps
 	}
 	mid := (c.Min + c.Max + 1) / 2
 	a.Cur = mid
@@ -191,6 +195,9 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 	t := rp.At
 	now := time.UnixMicro(t)
 	a.last = t
+	for _, c := range rp.Classes {
+		a.classes.Report(c.R, a.cfg.BK, c.Mix, time.UnixMicro(c.At))
+	}
 	s := Sample{At: t, EstBefore: a.fb.Est, Old: a.Cur, New: a.Cur}
 	de, du, sample := a.fb.Report(rp.E, rp.L, rp.U, now)
 	if a.cfg.Eps > 0 && !a.fb.Valid() {
@@ -198,6 +205,12 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 	}
 	if !sample {
 		if a.cfg.Eps > 0 && a.short != nil {
+			switch {
+			case a.shortOwn != 0 && !a.classes.Fresh(now):
+				a.publish(a.fb.Est, false, t)
+			case a.shortOwn != 0:
+				a.shortOwn = a.classes.Last().UnixMicro()
+			}
 			a.shortAt = t
 		}
 		s.EstAfter = a.fb.Est
@@ -209,21 +222,53 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 		s.Rose = true
 	}
 	cur := a.Cur
-	if a.steer != nil {
+	p := a.fb.Est
+	c, own := a.classes.Take(now)
+	own = own && a.steer != nil && a.cfg.Eps > 0
+	if own {
+		a.Cur = a.steer.Next(a.pick(p), c.FullData, c.FullLost, now)
+		a.shortSteer.Next(c)
+		p = a.shortSteer.Loss(p)
+	} else if a.steer != nil {
 		a.Cur = a.steer.Next(a.pick(a.fb.Est), fm.Data(de, rp.Share, a.cfg.BK, cur), float64(du), now)
 	} else {
 		a.judgeFloor(cur, float64(de)*float64(a.cfg.BK)/float64(a.cfg.BK+cur), float64(du), t)
 		a.Cur = max(a.pick(a.fb.Est), a.floor)
 	}
 	if a.cfg.Eps > 0 {
-		var m [256]uint8
-		for k := 1; k < a.cfg.BK; k++ {
-			m[k] = uint8(a.tbl.Min(k, a.fb.Est))
-		}
-		a.short, a.shortAt = &m, t
+		a.publish(p, own, t)
 	}
 	s.New, s.EstAfter = a.Cur, a.fb.Est
 	return s
+}
+
+// shortBounds is the -shorteps bound per short block size, and without the short blocks' own
+// correction, for when that has gone stale (adapt's shortTable.m and plain).
+type shortBounds struct{ m, plain [256]uint8 }
+
+// at is the bound at t for k data packets; own is when the class report it rests on came, 0: none.
+func (b *shortBounds) at(k int, own, t int64) int {
+	if own != 0 && t-own > fm.ReportsLost.Microseconds() {
+		return int(b.plain[k])
+	}
+	return int(b.m[k])
+}
+
+// publish is adapt.publishShort.
+func (a *Ctl) publish(p float64, own bool, t int64) {
+	var m shortBounds
+	for k := 1; k < a.cfg.BK; k++ {
+		m.m[k], m.plain[k] = uint8(a.tbl.Min(k, p)), uint8(a.tbl.Min(k, a.fb.Est))
+	}
+	a.short, a.shortAt, a.shortOwn = &m, t, 0
+	if own {
+		a.shortOwn = a.classes.Last().UnixMicro()
+	}
+}
+
+// ShortAlone is adapt.shortAlone: whether a short block gets parity at t although the target is 0.
+func (a *Ctl) ShortAlone(t int64) bool {
+	return a.shortOwn != 0 && t-a.shortOwn <= fm.ReportsLost.Microseconds() && a.ShortBound(a.cfg.BK-1, t) > 0
 }
 
 // judgeFloor is adapt.judgeFloor.
@@ -257,7 +302,7 @@ func (a *Ctl) ShortBound(k int, t int64) int {
 	if a.short == nil || k < 1 || k >= a.cfg.BK || t-a.shortAt > fm.ReportsLost.Microseconds() {
 		return 0
 	}
-	return int(a.short[k])
+	return a.short.at(k, a.shortOwn, t)
 }
 
 // ParityCount is fecfwd's parityCount: ⌈t·k/bk⌉ for target t, and for a short block at least
@@ -278,9 +323,10 @@ type CtlRun struct {
 	Cfg     CtlConfig
 	Samples []Sample // one per report, in order
 	cur     []uint8
-	bound   [][256]uint8 // published tables
-	bIdx    []int32      // per report: index into bound, -1: none
-	bAt     []int64      // per report: when the table in force was last published or confirmed
+	bound   []shortBounds // published tables
+	bIdx    []int32       // per report: index into bound, -1: none
+	bAt     []int64       // per report: when the table in force was last published or confirmed
+	bOwn    []int64       // per report: when the class report it rests on came, 0: none (adapt.shortAlone)
 }
 
 // RunCtl replays the controller with setting c over r's reports. With seed < 0 it starts as
@@ -291,7 +337,7 @@ func RunCtl(r *Result, c CtlConfig, seed int) *CtlRun {
 		a.Seed(seed)
 	}
 	run := &CtlRun{Cfg: c}
-	var lastTab *[256]uint8
+	var lastTab *shortBounds
 	for _, rp := range r.ReportLog {
 		s := a.Report(rp)
 		run.Samples = append(run.Samples, s)
@@ -307,6 +353,7 @@ func RunCtl(r *Result, c CtlConfig, seed int) *CtlRun {
 			run.bIdx = append(run.bIdx, int32(len(run.bound)-1))
 		}
 		run.bAt = append(run.bAt, a.shortAt)
+		run.bOwn = append(run.bOwn, a.shortOwn)
 	}
 	return run
 }
@@ -339,7 +386,8 @@ func (c *CtlRun) TargetAt(open, close int64) int {
 }
 
 // Block is the m the controller gives a block of k data packets opened at open and closed at
-// close, as fecfwd's encoder does it: no parity if the target was 0 when it opened; else
+// close, as fecfwd's encoder does it: no parity if the target was 0 when it opened (for a
+// short block: and class reports don't give it its own); else
 // parityCount at the target read at close (stale by the open time), and for a short block at
 // least the -shorteps bound fresh at close. ok is false before the first report.
 func (c *CtlRun) Block(k int, open, close int64) (m, bound int, noPar, ok bool) {
@@ -354,16 +402,27 @@ func (c *CtlRun) Block(k int, open, close int64) (m, bound int, noPar, ok bool) 
 		}
 		return int(c.cur[i])
 	}
-	if tAt(io, open) == 0 {
+	boundAt := func(i, k int, t int64) int {
+		if b := c.bIdx[i]; b >= 0 && t-c.bAt[i] <= lost && k >= 1 {
+			return c.bound[b].at(k, c.bOwn[i], t)
+		}
+		return 0
+	}
+	alone := func(i int, t int64) bool {
+		return c.bOwn[i] != 0 && t-c.bOwn[i] <= lost && boundAt(i, c.Cfg.BK-1, t) > 0
+	}
+	zero := tAt(io, open) == 0
+	if zero && !alone(io, open) {
 		return 0, 0, true, true
 	}
 	t := tAt(ic, open)
 	m = ParityCount(t, k, c.Cfg.BK, c.Cfg.MinPar, c.Cfg.Max)
 	if t > 0 && k < c.Cfg.BK && c.Cfg.Eps > 0 {
-		if b := c.bIdx[ic]; b >= 0 && close-c.bAt[ic] <= lost && k >= 1 {
-			bound = int(c.bound[b][k])
-			m = max(m, bound)
-		}
+		bound = boundAt(ic, k, close)
+		m = max(m, bound)
+	} else if k < c.Cfg.BK && (zero || alone(ic, close)) {
+		bound = boundAt(ic, k, close)
+		m = max(1, min(c.Cfg.MinPar, c.Cfg.Max), bound)
 	}
 	return m, bound, false, true
 }

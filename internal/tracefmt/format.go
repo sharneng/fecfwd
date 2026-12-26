@@ -51,10 +51,12 @@ const (
 	KBlockClose = 0x04 // a block closed: Seq, Idx = data packets k, H0 = parity m (0 included), H1 = the -shorteps bound mε(k) in force (0: none)
 	KAdapt      = 0x05 // the controller's m changed: H0 = old m, H1 = new m
 	KReportRx   = 0x06 // a loss report received: Report = its 6 counter bytes; Len = with -steer, the data share it was judged at, in 1/65535 (0: unknown)
+	KClassRx    = 0x0B // a class report received (issue #82), in ClassParts records: PutClasses
 	KRxData     = 0x11 // a received packet whose inner type is data
 	KRxParity   = 0x12 // ... parity
 	KRxOther    = 0x13 // ... anything else (unwrap failed, unknown type): H0 = the type byte
 	KReportTx   = 0x14 // a loss report sent: Report = its 6 counter bytes
+	KClassTx    = 0x15 // a class report sent, likewise
 	KEvent      = 0x20 // an event: Idx = event type, A, B as per type
 
 	// Pace observations (-pace-obs, issue #44), on a paced TX stream only. Their times are
@@ -263,7 +265,7 @@ func (r *Record) Put(b []byte) {
 	b[5] = r.Idx
 	b[6], b[7] = r.H0, r.H1
 	switch r.Kind {
-	case KBatch, KEvent, KEnq, KRelease, KSettle, KPhase:
+	case KBatch, KEvent, KEnq, KRelease, KSettle, KPhase, KClassRx, KClassTx:
 		binary.LittleEndian.PutUint32(b[8:12], r.B)
 	default:
 		binary.LittleEndian.PutUint16(b[8:10], r.Len)
@@ -284,7 +286,7 @@ func Get(b []byte) Record {
 		Time: binary.LittleEndian.Uint32(b[12:16]),
 	}
 	switch r.Kind {
-	case KBatch, KEvent, KEnq, KRelease, KSettle, KPhase:
+	case KBatch, KEvent, KEnq, KRelease, KSettle, KPhase, KClassRx, KClassTx:
 		r.B = binary.LittleEndian.Uint32(b[8:12])
 	default:
 		r.Len = binary.LittleEndian.Uint16(b[8:10])
@@ -322,6 +324,53 @@ func PutReport(kind byte, rep []byte, t uint32) Record {
 	copy(b[1:7], rep[1:7])
 	binary.LittleEndian.PutUint32(b[12:16], t)
 	return Get(b[:])
+}
+
+// ClassParts is how many records a class report takes.
+const ClassParts = 5
+
+// PutClasses makes the records of a class report (issue #82), to be written together: Idx = part.
+// Parts 0-3 have two counters each (A, B), part 4 the generation (A) and sequence (B). H0:H1 (big
+// endian) is the sender's mix in parts 0-3 (KClassRx only) and k in part 4.
+func PutClasses(kind byte, k int, gen, seq uint32, c [8]uint32, mix [4]uint16) (r [ClassParts]Record) {
+	for i := range r {
+		r[i] = Record{Kind: kind, Idx: byte(i)}
+		if i < 4 {
+			r[i].Seq, r[i].B = c[2*i], c[2*i+1]
+			r[i].H0, r[i].H1 = byte(mix[i]>>8), byte(mix[i])
+		} else {
+			r[i].Seq, r[i].B, r[i].H1 = gen, seq, byte(k)
+		}
+	}
+	return
+}
+
+// ClassReader puts class reports back together from their records, in order.
+type ClassReader struct {
+	n        int
+	K        int
+	Gen, Seq uint32
+	C        [8]uint32
+	Mix      [4]uint16
+}
+
+// Add takes the next record of one of the two kinds; true: it completed a report. A report with a
+// record missing (a trace gap) is left out.
+func (c *ClassReader) Add(r *Record) bool {
+	i := int(r.Idx)
+	if i != 0 && i != c.n || i >= ClassParts {
+		c.n = 0
+		return false
+	}
+	c.n = i + 1
+	h := uint16(r.H0)<<8 | uint16(r.H1)
+	if i < 4 {
+		c.C[2*i], c.C[2*i+1] = r.Seq, r.B
+		c.Mix[i] = h
+		return false
+	}
+	c.Gen, c.Seq, c.K, c.n = r.Seq, r.B, int(h), 0
+	return true
 }
 
 // Header is the JSON header at the start of every file.
@@ -489,6 +538,10 @@ func KindName(k byte) string {
 		return "rx-other"
 	case KReportTx:
 		return "report-tx"
+	case KClassRx:
+		return "class-rx"
+	case KClassTx:
+		return "class-tx"
 	case KEvent:
 		return "event"
 	case KEnq:

@@ -68,6 +68,9 @@ type adapt struct {
 	sent                 atomic.Uint64
 	sentData, sentShards uint32 // encode goroutine only
 
+	mix      atomic.Uint64 // fm.Mix, packed: what was sent lately
+	mixCount fm.MixCount   // encode goroutine only
+
 	last atomic.Int64 // unix nanoseconds of the last report: the peer is there
 
 	// -shorteps (issue #31): a lower bound on the parity of short blocks, sized for a
@@ -78,10 +81,13 @@ type adapt struct {
 	tr    *stream                    // -trace: adapt records when m changes (nil: off)
 
 	// decode goroutine only
-	fb         *fm.Feedback // the report counters and the loss estimate
-	steer      *fm.Steer    // -steer: corrects the model's m by the result, instead of floor (nil: off)
-	share      fm.Share
-	shareQ     uint16 // the data share the next report is judged at (takeShare); 0: unknown
+	fb     *fm.Feedback // the report counters and the loss estimate
+	steer  *fm.Steer    // -steer: corrects the model's m by the result, instead of floor (nil: off)
+	share  fm.Share
+	shareQ uint16 // the data share the next report is judged at (takeShare); 0: unknown
+	// With class reports (classes.go), -steer corrects full blocks and short ones separately.
+	classes    fm.Classes
+	shortSteer fm.ShortSteer
 	floor      int
 	floorAt    time.Time
 	uAcc, dAcc float64 // unrecovered and data packets in the current window
@@ -106,7 +112,10 @@ func newAdapt(k, min, max int, target float64) *adapt {
 }
 
 // setSteer turns on -steer. Call before the adapt is in use.
-func (a *adapt) setSteer() { a.steer = &fm.Steer{Goal: a.goal, Min: a.min, Max: a.max} }
+func (a *adapt) setSteer() {
+	a.steer = &fm.Steer{Goal: a.goal, Min: a.min, Max: a.max}
+	a.shortSteer.Goal = a.eps
+}
 
 func maxLoss(k, m int, target float64) float64 {
 	return fm.MaxLoss(func(p float64) float64 { return fm.Residual(k, m, p) }, target)
@@ -118,6 +127,33 @@ func maxLoss(k, m int, target float64) float64 {
 type shortTable struct {
 	at int64 // unix nanoseconds of the report that produced or confirmed it
 	m  [maxShards]uint8
+	// own: short blocks have a correction of their own, so the bound applies to them even when the
+	// target, which is the full blocks', is 0. It is when the last class report came (unix
+	// nanoseconds; 0: no), and lasts as long as that is fresh, whatever other reports come.
+	own   int64
+	plain [maxShards]uint8 // with own: the bound without that correction, for when it goes stale
+}
+
+// bound is the bound for a short block of k data packets closed at now; 0: none, or stale.
+func (s *shortTable) bound(k int, now time.Time) int {
+	if s == nil || now.UnixNano()-s.at > int64(reportsLost) {
+		return 0
+	}
+	if s.own != 0 && !s.fresh(now) {
+		return int(s.plain[k])
+	}
+	return int(s.m[k])
+}
+
+// fresh says whether the short blocks' own correction holds at now.
+func (s *shortTable) fresh(now time.Time) bool {
+	return s.own != 0 && now.UnixNano()-s.own <= int64(reportsLost)
+}
+
+// alone says whether short blocks get parity at now although the target is 0: only with their own
+// correction, and if the largest one (last, k-1) needs any.
+func (s *shortTable) alone(last int, now time.Time) bool {
+	return s != nil && s.fresh(now) && s.bound(last, now) > 0
 }
 
 // setShortEps turns on the short-block bound (-shorteps) with failed-block goal eps (0: off),
@@ -137,6 +173,7 @@ func (a *adapt) useShortTable(eps float64, t fm.ShortTable) {
 	if eps > 0 {
 		a.eps, a.pfail = eps, t
 	}
+	a.shortSteer.Goal = a.eps
 }
 
 // shortMin is mε(k): the fewest parity packets for a block of k data packets to fail at most eps
@@ -146,18 +183,26 @@ func (a *adapt) shortMin(k int, p float64) int { return a.pfail.Min(k, p) }
 // shortBound is the lower bound for a short block of k data packets closed at now: mε(k) at the
 // latest valid estimate, or 0 if there is none or no report confirmed it within reportsLost.
 func (a *adapt) shortBound(k int, now time.Time) int {
-	s := a.short.Load()
-	if s == nil || k < 1 || k >= a.k || now.UnixNano()-s.at > int64(reportsLost) {
+	if k < 1 || k >= a.k {
 		return 0
 	}
-	return int(s.m[k])
+	return a.short.Load().bound(k, now)
 }
 
-// publishShort publishes the bound for every short block size at the loss estimate, as of now.
-func (a *adapt) publishShort(now time.Time) {
+// shortAlone is shortTable.alone for the table in force.
+func (a *adapt) shortAlone(now time.Time) bool { return a.short.Load().alone(a.k-1, now) }
+
+// publishShort publishes the bound for every short block size at loss p, as of now.
+func (a *adapt) publishShort(p float64, own bool, now time.Time) {
 	s := &shortTable{at: now.UnixNano()}
+	if own {
+		s.own = a.classes.Last().UnixNano()
+	}
 	for k := 1; k < a.k; k++ {
-		s.m[k] = uint8(a.shortMin(k, a.fb.Est))
+		s.m[k] = uint8(a.shortMin(k, p))
+		if own {
+			s.plain[k] = uint8(a.shortMin(k, a.fb.Est))
+		}
 	}
 	a.short.Store(s)
 }
@@ -166,8 +211,15 @@ func (a *adapt) publishShort(now time.Time) {
 // estimate it was computed from still stands. No-op without a bound.
 func (a *adapt) confirmShort(now time.Time) {
 	if s := a.short.Load(); s != nil {
+		if s.own != 0 && !a.classes.Fresh(now) {
+			a.publishShort(a.fb.Est, false, now) // the class reports stopped: without their correction
+			return
+		}
 		c := *s
 		c.at = now.UnixNano()
+		if s.own != 0 {
+			c.own = a.classes.Last().UnixNano()
+		}
 		a.short.Store(&c)
 	}
 }
@@ -209,6 +261,7 @@ func (a *adapt) restartPeer() {
 	a.last.Store(0)
 	a.short.Store(nil)
 	a.uAcc, a.dAcc = 0, 0
+	a.classes.Restart()
 }
 
 // takeShare brings the data share up to now, for the next report, and returns it for the trace's
@@ -252,16 +305,27 @@ func (a *adapt) report(b []byte, now time.Time) {
 	}
 	cur := int(a.cur.Load())
 	var m int
-	if a.steer != nil {
+	p := a.fb.Est // what the short blocks' bound is for
+	s, own := a.classes.Take(now)
+	own = own && a.steer != nil && a.eps > 0
+	if own {
+		m = a.steer.Next(a.pick(a.fb.Est), s.FullData, s.FullLost, now)
+		a.shortSteer.Next(s)
+		p = a.shortSteer.Loss(p)
+	} else if a.steer != nil {
 		m = a.steer.Next(a.pick(a.fb.Est), fm.Data(de, a.shareQ, a.k, cur), float64(du), now)
 	} else {
 		// The data share of the shards, roughly.
 		a.judgeFloor(cur, float64(de)*float64(a.k)/float64(a.k+cur), float64(du), now)
 		m = max(a.pick(a.fb.Est), a.floor)
 	}
+	if a.steer != nil {
+		steerZ.full.Store(int64(1000 * a.steer.Z))
+		steerZ.short.Store(int64(1000 * a.shortSteer.Z))
+	}
 	a.cur.Store(int32(m))
 	if a.eps > 0 {
-		a.publishShort(now)
+		a.publishShort(p, own, now)
 	}
 	if a.tr != nil && m != cur {
 		a.tr.rec(&tf.Record{Kind: tf.KAdapt, H0: byte(cur), H1: byte(m)}, trc.now())
