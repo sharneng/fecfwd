@@ -31,6 +31,7 @@ import (
 
 	"github.com/klauspost/reedsolomon"
 
+	fm "github.com/sharneng/fecfwd/internal/fecmodel"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
@@ -206,6 +207,7 @@ type encoder struct {
 	bk     int    // size of the open block: k, or 1 when it gets no parity
 	minpar int    // -minpar: parity floor for a short block that gets parity (capped by max)
 	noPar  bool   // adaptive: the open block was opened at target 0, so it gets no parity
+	alone  bool   // ... or only if it closes short (adapt.shortAlone)
 	a      *adapt // -f k:min:max: chooses m per block; nil: fixed
 	seq    uint32
 	n      int      // data packets in the open block
@@ -243,7 +245,9 @@ func (e *encoder) add(buf []byte, n int, emit func([]byte)) {
 		e.opened = e.now()
 		if e.a != nil {
 			// Adaptive: a block that will get no parity is one packet (see newEncoder).
-			e.noPar = e.a.target(e.opened) == 0
+			zero := e.a.target(e.opened) == 0
+			e.alone = zero && e.a.shortAlone(e.opened)
+			e.noPar = zero && !e.alone
 			e.bk = e.k
 			if e.noPar {
 				e.bk = 1
@@ -271,7 +275,7 @@ func (e *encoder) flush(emit func([]byte)) {
 	if k == 0 {
 		return
 	}
-	var m, bound, base int // base: parity without the -shorteps bound; packets j >= base are its extra (issue #40)
+	var m, bound, floor, base int // floor: a short block's parity without the -shorteps bound; base: parity without the -shorteps bound; packets j >= base are its extra (issue #40)
 	if e.a == nil {
 		m = parityCount(e.m, k, e.k, e.minpar, e.m)
 	} else {
@@ -283,12 +287,20 @@ func (e *encoder) flush(emit func([]byte)) {
 		}
 		e.a.count(t, k)
 		m = parityCount(t, k, e.bk, e.minpar, e.a.max)
+		floor = m
 		if t > 0 && k < e.bk && e.a.eps > 0 {
 			// -shorteps (issue #31): at least mε(k), from a report fresh at close. t stays as
 			// above: the current target, judged stale by the open time.
 			bound = e.a.shortBound(k, e.now())
 			base = m
 			m = max(m, bound)
+		} else if k < e.bk && !e.noPar && (e.alone || e.a.shortAlone(e.now())) {
+			// No parity for full blocks, but short ones have their own correction. One parity at
+			// least, so that the receiver can tell the size.
+			m = max(1, min(e.minpar, e.a.max))
+			floor = m
+			bound = e.a.shortBound(k, e.now())
+			m = max(m, bound) // base stays 0: all of it is there for -shorteps
 		}
 	}
 	if bound <= base {
@@ -297,7 +309,7 @@ func (e *encoder) flush(emit func([]byte)) {
 	stc.mSum.Add(uint64(k * m))
 	if e.a != nil {
 		e.a.countSent(k, m)
-		e.a.countMix(k, m, k == e.k, e.opened)
+		e.a.countMix(fm.SentBlock{K: k, M: m, Full: k == e.k, Alone: e.noPar, Floor: floor, Max: e.a.max}, e.opened)
 	}
 	if m > 0 {
 		stc.parityPkts.Add(uint64(m))

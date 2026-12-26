@@ -505,7 +505,7 @@ func Join(p Pair, grace int64) *Result {
 				classes = nil
 			case tf.KClassRx:
 				if cr.Add(&r) {
-					classes = append(classes, ClassRx{At: wall(f, r.Time), R: fm.ClassReport{K: cr.K, Gen: cr.Gen, Seq: cr.Seq, C: cr.C}, Mix: fm.Mix{Full: cr.Mix[0], Short: cr.Mix[1], NoPar: cr.Mix[2]}})
+					classes = append(classes, ClassRx{At: wall(f, r.Time), R: fm.ClassReport{K: cr.K, Gen: cr.Gen, Seq: cr.Seq, C: cr.C}, Mix: fm.Mix{Full: cr.Mix[0], Short: cr.Mix[1], NoPar: cr.Mix[2], Up: uint8(cr.Mix[3] >> 8), Down: uint8(cr.Mix[3])}})
 				}
 			case tf.KAdapt:
 				res.Adapts++

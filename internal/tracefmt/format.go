@@ -331,17 +331,15 @@ const ClassParts = 5
 
 // PutClasses makes the records of a class report (issue #82), to be written together: Idx = part.
 // Parts 0-3 have two counters each (A, B), part 4 the generation (A) and sequence (B). H0:H1 (big
-// endian) is the sender's mix in parts 0-2 (KClassRx only) and k in part 4.
-func PutClasses(kind byte, k int, gen, seq uint32, c [8]uint32, mix [3]uint16) (r [ClassParts]Record) {
+// endian) is the sender's mix in parts 0-3 (KClassRx only) and k in part 4.
+func PutClasses(kind byte, k int, gen, seq uint32, c [8]uint32, mix [4]uint16) (r [ClassParts]Record) {
 	for i := range r {
 		r[i] = Record{Kind: kind, Idx: byte(i)}
 		if i < 4 {
 			r[i].Seq, r[i].B = c[2*i], c[2*i+1]
+			r[i].H0, r[i].H1 = byte(mix[i]>>8), byte(mix[i])
 		} else {
 			r[i].Seq, r[i].B, r[i].H1 = gen, seq, byte(k)
-		}
-		if i < 3 {
-			r[i].H0, r[i].H1 = byte(mix[i]>>8), byte(mix[i])
 		}
 	}
 	return
@@ -353,7 +351,7 @@ type ClassReader struct {
 	K        int
 	Gen, Seq uint32
 	C        [8]uint32
-	Mix      [3]uint16
+	Mix      [4]uint16
 }
 
 // Add takes the next record of one of the two kinds; true: it completed a report. A report with a
@@ -368,9 +366,7 @@ func (c *ClassReader) Add(r *Record) bool {
 	h := uint16(r.H0)<<8 | uint16(r.H1)
 	if i < 4 {
 		c.C[2*i], c.C[2*i+1] = r.Seq, r.B
-		if i < 3 {
-			c.Mix[i] = h
-		}
+		c.Mix[i] = h
 		return false
 	}
 	c.Gen, c.Seq, c.K, c.n = r.Seq, r.B, int(h), 0

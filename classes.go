@@ -169,16 +169,16 @@ func (a *adapt) classReport(b []byte, now time.Time, tx *stream, at int64) {
 var steerZ struct{ full, short atomic.Int64 }
 
 // countMix adds a closed block to what was sent lately. Encode goroutine only.
-func (a *adapt) countMix(k, m int, full bool, now time.Time) {
+func (a *adapt) countMix(b fm.SentBlock, now time.Time) {
 	if a.steer == nil || a.eps == 0 {
 		return
 	}
-	if x, ok := a.mixCount.Add(k, m, full, now); ok {
-		a.mix.Store(uint64(x.Full)<<32 | uint64(x.Short)<<16 | uint64(x.NoPar))
+	if x, ok := a.mixCount.Add(b, now); ok {
+		a.mix.Store(uint64(x.Full)<<48 | uint64(x.Short)<<32 | uint64(x.NoPar)<<16 | uint64(x.Up)<<8 | uint64(x.Down))
 	}
 }
 
 func (a *adapt) sentMix() fm.Mix {
 	v := a.mix.Load()
-	return fm.Mix{Full: uint16(v >> 32), Short: uint16(v >> 16), NoPar: uint16(v)}
+	return fm.Mix{Full: uint16(v >> 48), Short: uint16(v >> 32), NoPar: uint16(v >> 16), Up: uint8(v >> 8), Down: uint8(v)}
 }

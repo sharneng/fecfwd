@@ -541,7 +541,7 @@ func FuzzClassReport(f *testing.F) {
 			for j := 10; j < reportCLen; j += 4 {
 				b[j+int(op)%4] = r.byte()
 			}
-			a.countMix(int(b[10])%21, int(b[11])%11, b[12]&1 == 0, now)
+			a.countMix(fm.SentBlock{K: int(b[10]) % 21, M: int(b[11]) % 11, Full: b[12]&1 == 0, Alone: b[12]&2 != 0, Floor: int(b[13]) % 11, Max: 10}, now)
 			a.classReport(b, now, nil, 0)
 			if op&1 == 0 {
 				e, l, u = e+int(b[13]), l+int(b[13])/8, u+int(b[13])/16

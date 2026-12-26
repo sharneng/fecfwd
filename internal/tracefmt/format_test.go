@@ -65,7 +65,7 @@ func TestFileRoundTrip(t *testing.T) {
 
 func TestClassRecords(t *testing.T) {
 	c := [8]uint32{1, 2, 3, 4, 5, 6, 1 << 31, 1<<32 - 1}
-	mix := [3]uint16{65535, 300, 7}
+	mix := [4]uint16{65535, 300, 7, 0x8001}
 	rs := PutClasses(KClassRx, 200, 9, 10, c, mix)
 	var cr ClassReader
 	add := func(i int) bool {

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/ipv4"
+
 	fm "github.com/sharneng/fecfwd/internal/fecmodel"
 )
 
@@ -27,7 +29,7 @@ type classResult struct {
 	parity, shortData, unk      float64 // parity per data packet, short blocks' data share, blocks of unknown size
 	fullM, z, zs                float64
 	builds                      float64 // codecs built per second
-	noPar                       float64 // share of data sent without parity
+	noPar                       float64 // share of data sent in short blocks without parity
 }
 
 func (l classLoop) run(t *testing.T, goal, eps float64) (r classResult) {
@@ -126,11 +128,11 @@ func (l classLoop) run(t *testing.T, goal, eps float64) (r classResult) {
 		data += float64(b.k)
 		par += float64(b.m)
 		r.lost += lost
-		if b.k == k || b.m == 0 { // a packet sent without parity is -target's too
+		if b.m == 0 && b.k < k {
+			r.noPar += float64(b.k)
+		}
+		if b.k == k {
 			full += float64(b.k)
-			if b.m == 0 {
-				r.noPar += float64(b.k)
-			}
 			fl += lost
 			fullB++
 			r.fullM += float64(b.m)
@@ -216,6 +218,11 @@ func TestSteerClasses(t *testing.T) {
 		{"bulk, 10%, long runs", bulkSizes, bulk, func() channel { return withRuns(randomLoss(0.1)) }, 0.03, 0.03, 1.5},
 		{"quiet, random 15%", quietSizes, quiet, random(0.15), 0.02, 0.02, 1.25},
 		{"quiet, uneven 13%", quietSizes, quiet, func() channel { return uneven(0.13) }, 0.02, 0.02, 1.25},
+		// Only small blocks: the bound of the largest size is nothing to go by.
+		{"small and full, 15%", func() int { return []int{3, 4, 5, 20}[rand.IntN(4)] }, bulk, random(0.15), 0.02, 0.02, 1.25},
+		// The full blocks need no parity, the short ones do.
+		{"quiet, 1%, strict short", quietSizes, quiet, random(0.01), 0.02, 0.001, 1.25},
+		{"bulk, 1%, strict short", bulkSizes, bulk, random(0.01), 0.02, 0.001, 1.6},
 	} { // long runs are lost whatever the parity, and few make up most of the loss: less exact
 		t.Run(c.name, func(t *testing.T) {
 			var off classResult
@@ -225,7 +232,7 @@ func TestSteerClasses(t *testing.T) {
 					l.cls = 0
 				}
 				r := l.run(t, c.goal, c.eps)
-				t.Logf("%-20s goals %.0f/%.0f%% %-7s full lost %.2f%%, short failed %.2f%% | all lost %.2f%%, parity %.0f%%, full m %.1f, Z %.1f, x%.2f | short data %.0f%%, unknown blocks %.2f%%, no parity %.2f%%, codecs built %.1f/s",
+				t.Logf("%-20s goals %.0f/%.1f%% %-7s full lost %.2f%%, short failed %.2f%% | all lost %.2f%%, parity %.0f%%, full m %.1f, Z %.1f, x%.2f | short data %.0f%%, unknown blocks %.2f%%, no parity %.2f%%, codecs built %.1f/s",
 					c.name, 100*c.goal, 100*c.eps, mode, 100*r.fullLost, 100*r.shortFailed, 100*r.lost, 100*r.parity, r.fullM, r.z, math.Exp(r.zs), 100*r.shortData, 100*r.unk, 100*r.noPar, r.builds)
 				if mode == "off" {
 					off = r
@@ -238,13 +245,18 @@ func TestSteerClasses(t *testing.T) {
 						t.Errorf("%s: %.2f%%, goal %.1f%%", what, 100*got, 100*goal)
 					}
 				}
-				if r.shortData < 1 {
+				if c.name == "bulk, 1%, strict short" { // full blocks: without parity, 1% is lost
+					if r.fullM > 0.5 {
+						t.Errorf("full blocks' m %.2f", r.fullM)
+					}
+					near("short blocks failed", r.shortFailed, c.eps, 0)
+				} else if r.shortData < 1 {
 					near("data lost in full blocks", r.fullLost, c.goal, 0.75)
 					near("short blocks failed", r.shortFailed, c.eps, 0.7)
 				} else { // no full block tells what those would need: a short one keeps at least its share of the model's m
 					near("short blocks failed", r.shortFailed, c.eps, 0)
 				}
-				if r.parity >= off.parity {
+				if r.parity >= off.parity && c.eps >= c.goal/2 {
 					t.Errorf("parity %.0f%%, not steered %.0f%%", 100*r.parity, 100*off.parity)
 				}
 				if r.noPar > 0 {
@@ -368,5 +380,71 @@ func TestClassesFallback(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Class reports through an authenticated TUN link, with and without -k: the client seals them
+// ahead of the loss report and the hub reads them back; the hub's reach the client's controller,
+// and a hub restart ends the old hub's.
+func TestClassReportTun(t *testing.T) {
+	defer func(a *tunTransport, n int) { tunAuth, *fReportClasses = a, n }(tunAuth, *fReportClasses)
+	*fReportClasses = 20
+	for _, withK := range []bool{false, true} {
+		freshPeer(t)
+		p := newTunObfsPeers(t, tunGCM)
+		p.handshake(t)
+		if !withK {
+			p.c.ob, p.s.ob = nil, nil
+		}
+		tunAuth = p.c
+		a := newAdapt(20, 0, 25, 0.02)
+		a.setShortEps(0.02)
+		a.setSteer()
+		up := &tunBatchCapture{limit: 1 << 30}
+		x := &rxPath{d: newDecoder(&pool{}), a: a, rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), cb: make([]byte, reportCLen), ra: p.cAddr}
+		x.rw.bw = &tunWireWriter{t: p.c, bw: up, ob: p.c.ob}
+		send := func(b []byte, now time.Time) {
+			cap := &tunBatchCapture{limit: 1}
+			w := &tunWireWriter{t: p.s, bw: cap, ob: p.s.ob}
+			if n, err := w.WriteBatch([]ipv4.Message{{Buffers: [][]byte{b}}}, 0); n != 1 || err != nil {
+				t.Fatalf("hub send: %d, %v", n, err)
+			}
+			buf := make([]byte, bufSize)
+			n := copy(buf, cap.packets[0])
+			x.batch([]ipv4.Message{{N: n, Addr: p.sAddr}}, [][]byte{buf}, now, 0, func([]byte) {}, func(int, bool) bool { return true })
+		}
+		// Down: the hub's class reports.
+		now := p.now
+		a.countMix(fm.SentBlock{K: 10, M: 2, Max: 25}, now)
+		cls := func(gen, seq, data uint32) {
+			b := make([]byte, reportCLen)
+			putClassReport(b, &fm.ClassReport{K: 20, Gen: gen, Seq: seq, C: [fm.NClass]uint32{data, data / 10}})
+			send(b, now)
+		}
+		cls(1, 1, 0)
+		cls(1, 2, 100)
+		if s, ok := a.classes.Take(now); !ok || s.FullData != 100 || s.FullLost != 10 {
+			t.Fatalf("-k %v: the client's controller got %+v, %v", withK, s, ok)
+		}
+		p.c.remoteInstance.Store(p.s.instance ^ 0xFF) // the hub restarts
+		cls(2, 1, 500)
+		cls(1, 3, 900)
+		cls(2, 2, 520)
+		if s, ok := a.classes.Take(now); !ok || s.FullData != 20 {
+			t.Fatalf("-k %v: after a restart %+v, %v", withK, s, ok)
+		}
+		// Up: a data packet makes the client report.
+		up.packets = nil
+		send(pipeWire(1, -1)[0], now)
+		x.rw.flush()
+		if len(up.packets) != 2 {
+			t.Fatalf("-k %v: %d packets sent, want a class report and a report", withK, len(up.packets))
+		}
+		for i, w := range up.packets {
+			n := p.s.openWire(w, len(w), p.cAddr, now)
+			if i == 0 && (!isClassReport(w, n) || readClassReport(w).K != 20 || readClassReport(w).Seq != 1) || i == 1 && !isReport(w, n) {
+				t.Fatalf("-k %v: packet %d: %x", withK, i, w[:max(0, n)])
+			}
+		}
 	}
 }

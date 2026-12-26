@@ -787,7 +787,7 @@ func (s *stream) traceClasses(kind byte, r *fm.ClassReport, x fm.Mix, at int64) 
 	if s == nil {
 		return
 	}
-	for _, rec := range tf.PutClasses(kind, r.K, r.Gen, r.Seq, r.C, [3]uint16{x.Full, x.Short, x.NoPar}) {
+	for _, rec := range tf.PutClasses(kind, r.K, r.Gen, r.Seq, r.C, [4]uint16{x.Full, x.Short, x.NoPar, uint16(x.Up)<<8 | uint16(x.Down)}) {
 		s.rec(&rec, at)
 	}
 }

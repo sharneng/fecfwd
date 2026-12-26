@@ -34,7 +34,6 @@ func TestCtlReplayMatchesAdapt(t *testing.T) {
 		rng := rand.New(rand.NewSource(tc.seed))
 		bk, lo, hi := tc.fec[0], tc.fec[1], tc.fec[2]
 		a := newAdapt(bk, lo, hi, defaultTarget)
-		a.minpar = tc.minpar
 		cr := fm.ClassReport{K: bk, Gen: 1}
 		split := 0
 		a.setShortEps(tc.eps)
@@ -91,7 +90,7 @@ func TestCtlReplayMatchesAdapt(t *testing.T) {
 					cr.C[j] += uint32(n)
 					cr.C[j+1] += uint32(rng.Intn(1 + n/20))
 				}
-				a.countMix(1+rng.Intn(bk), rng.Intn(9), rng.Intn(3) == 0, now)
+				a.countMix(fm.SentBlock{K: 1 + rng.Intn(bk), M: rng.Intn(9), Full: rng.Intn(3) == 0, Alone: rng.Intn(50) == 0, Floor: rng.Intn(9), Max: 1 + rng.Intn(8)}, now)
 				cb := make([]byte, reportCLen)
 				putClassReport(cb, &cr)
 				x := a.sentMix()

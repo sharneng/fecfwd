@@ -33,35 +33,60 @@ type ClassReport struct {
 type Mix struct {
 	Full  uint16 // full blocks' share of the data sent with parity
 	Short uint16 // short blocks' share of the blocks sent with parity
-	NoPar uint16 // the share of all data sent without parity
+	NoPar uint16 // the share of all data sent as single packets without parity
+	// Of the short blocks and those single packets, in 1/255: how many a larger correction could
+	// give more parity (they have less than max), and how many a smaller one less (they have more
+	// than they get without the -shorteps bound).
+	Up, Down uint8
 }
 
-// noParMin: with this share of the data sent without parity, blocks of unknown size are taken to
-// be that data. They look alike, and with parity few blocks lose all of it.
-const noParMin = 65535 / 100
+const (
+	// With noParMin of the data sent as single packets without parity, blocks of unknown size are
+	// taken to be those. They look alike, and with parity few blocks lose all of it.
+	noParMin = 65535 / 100
+	// moveMin is the share of short blocks that a correction must reach to be worth moving.
+	moveMin = 255 / 20
+)
+
+// SentBlock is a block as the sender closed it.
+type SentBlock struct {
+	K, M  int
+	Full  bool
+	Alone bool // a single packet, because the block opened with no parity to give
+	Floor int  // short blocks: the parity without the -shorteps bound
+	Max   int
+}
 
 // MixCount keeps the Mix, from the blocks sent.
 type MixCount struct {
-	fullData, data, short, blocks, noPar float64
-	last                                 time.Time
+	fullData, data, short, blocks float64
+	noPar, alone, up, down        float64
+	last                          time.Time
 }
 
 const mixEvery = 100 * time.Millisecond
 
-// Add counts a block of k data and m parity packets. It returns the Mix when it is due (every
+// Add counts a closed block. It returns the Mix when it is due (every
 // mixEvery), else ok false.
-func (c *MixCount) Add(k, m int, full bool, now time.Time) (x Mix, ok bool) {
-	switch {
-	case m == 0:
-		c.noPar += float64(k)
-	case full:
-		c.fullData += float64(k)
-		fallthrough
-	default:
-		c.data += float64(k)
+func (c *MixCount) Add(b SentBlock, now time.Time) (x Mix, ok bool) {
+	if b.Alone {
+		c.noPar += float64(b.K)
+		c.alone++
+	} else {
+		c.data += float64(b.K)
 		c.blocks++
-		if !full {
+	}
+	if b.Full {
+		c.fullData += float64(b.K)
+	} else {
+		if !b.Alone {
 			c.short++
+		}
+		if b.M < b.Max {
+			c.up++
+		}
+		if b.M > b.Floor {
+			c.down++
 		}
 	}
 	dt := now.Sub(c.last)
@@ -74,10 +99,11 @@ func (c *MixCount) Add(k, m int, full bool, now time.Time) (x Mix, ok bool) {
 		}
 		return uint16(math.Round(65535 * a / b))
 	}
-	x = Mix{share(c.fullData, c.data), share(c.short, c.blocks), share(c.noPar, c.noPar+c.data)}
+	part := func(a float64) uint8 { return uint8(math.Round(255 * a / max(1e-9, c.short+c.alone))) }
+	x = Mix{share(c.fullData, c.data), share(c.short, c.blocks), share(c.noPar, c.noPar+c.data), part(c.up), part(c.down)}
 	if !c.last.IsZero() {
 		w := math.Exp(-float64(dt) / float64(shareTau))
-		for _, p := range []*float64{&c.fullData, &c.data, &c.short, &c.blocks, &c.noPar} {
+		for _, p := range []*float64{&c.fullData, &c.data, &c.short, &c.blocks, &c.noPar, &c.alone, &c.up, &c.down} {
 			*p *= w
 		}
 	}
@@ -93,15 +119,27 @@ type Classes struct {
 	c        [NClass]uint32
 	last     time.Time
 
+	// Another generation takes over with its second report in order, so that a stray packet can't
+	// end the present one; those it replaced can't return.
+	cand, candSeq uint32
+	haveCand      bool
+	retired       [4]uint32
+	nRetired      int
+
 	add ClassSample
 }
 
 // ClassSample is what class reports accounted: data in full blocks and short blocks, and of each
-// how many were lost or failed.
-type ClassSample struct{ FullData, FullLost, ShortBlocks, ShortFailed float64 }
+// how many were lost or failed. Up and Down say whether short blocks sent lately could get more or
+// less parity from their correction (Mix.Up, Mix.Down).
+type ClassSample struct {
+	FullData, FullLost, ShortBlocks, ShortFailed float64
+	Up, Down                                     bool
+}
 
 // Report takes a class report received at now by a sender whose full blocks have k data packets.
-// The first one, one of another Gen, and one after ReportsLost without any only set a baseline.
+// The first one, one that takes over from another Gen, and one after ReportsLost without any only
+// set a baseline, and drop what was added before and not taken.
 func (c *Classes) Report(r ClassReport, k int, x Mix, now time.Time) {
 	if r.K != k {
 		return // classified for another block size
@@ -109,19 +147,38 @@ func (c *Classes) Report(r ClassReport, k int, x Mix, now time.Time) {
 	if c.have && r.Gen == c.gen && int32(r.Seq-c.seq) <= 0 {
 		return // reordered or duplicate
 	}
-	base := !c.have || r.Gen != c.gen || now.Sub(c.last) > ReportsLost
+	base := !c.have || now.Sub(c.last) > ReportsLost
+	if c.isRetired(r.Gen) {
+		return
+	}
+	if c.have && r.Gen != c.gen {
+		if !c.haveCand || r.Gen != c.cand || int32(r.Seq-c.candSeq) <= 0 {
+			if !c.haveCand || r.Gen != c.cand {
+				c.cand, c.candSeq, c.haveCand = r.Gen, r.Seq, true
+			}
+			return
+		}
+		c.retire()
+		base = true
+	}
 	// Lost and failed may go down: a late packet takes back what its block was charged.
 	var d [NClass]float64
 	for i := range d {
 		d[i] = float64(int32(r.C[i] - c.c[i]))
 	}
 	c.have, c.gen, c.seq, c.c, c.last = true, r.Gen, r.Seq, r.C, now
-	if base || d[FullData] < 0 || d[ShortBlocks] < 0 || d[UnkBlocks] < 0 || d[UnkData] < 0 {
+	c.add.Up, c.add.Down = x.Up >= moveMin, x.Down >= moveMin
+	if base {
+		c.add = ClassSample{Up: c.add.Up, Down: c.add.Down}
+		return
+	}
+	if d[FullData] < 0 || d[ShortBlocks] < 0 || d[UnkBlocks] < 0 || d[UnkData] < 0 {
 		return
 	}
 	full, short := float64(x.Full)/65535, float64(x.Short)/65535
 	if x.NoPar >= noParMin {
-		full, short = 1, 0
+		// Such a packet is data for -target, and a short block, of one packet, for -shorteps.
+		full, short = 1, 1
 	}
 	c.add.FullData += d[FullData] + full*d[UnkData]
 	c.add.FullLost += d[FullLost] + full*d[UnkLost]
@@ -132,9 +189,30 @@ func (c *Classes) Report(r ClassReport, k int, x Mix, now time.Time) {
 // Take returns what was added since the last call. ok is false without a class report lately: the
 // peer doesn't send them, or they are lost.
 func (c *Classes) Take(now time.Time) (s ClassSample, ok bool) {
-	s, c.add = c.add, ClassSample{}
+	s, c.add = c.add, ClassSample{Up: c.add.Up, Down: c.add.Down}
 	return s, c.have && now.Sub(c.last) <= ReportsLost
 }
+
+func (c *Classes) isRetired(gen uint32) bool {
+	for _, g := range c.retired[:min(c.nRetired, len(c.retired))] {
+		if g == gen {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Classes) retire() {
+	if c.have {
+		c.retired[c.nRetired%len(c.retired)] = c.gen
+		c.nRetired++
+	}
+	c.have, c.haveCand, c.add = false, false, ClassSample{}
+}
+
+// Restart is for a new process at the peer: the next report sets a baseline, and the reports of
+// the one before don't count any more.
+func (c *Classes) Restart() { c.retire() }
 
 // ShortSteer corrects the short blocks' parity by the result, as Steer does the full blocks': it
 // scales the loss the -shorteps table is read at, so that all block sizes move together, until
@@ -152,13 +230,12 @@ const (
 // Loss is the loss to read the table at, for loss estimate est.
 func (s *ShortSteer) Loss(est float64) float64 { return min(est*math.Exp(s.Z), 0.99) }
 
-// Next takes the short blocks accounted and failed since the last call. m is the bound for the
-// largest short block at Loss of the present estimate, floor the parity that block gets without
-// one. Z doesn't rise with m at max, nor fall with m at the floor: neither would change what is
-// sent, only delay the way back.
-func (s *ShortSteer) Next(blocks, failed float64, m, floor, max int) {
-	d := shortGain * (failed - s.Goal*blocks)
-	if d > 0 && m >= max || d < 0 && m <= floor {
+// Next takes the short blocks accounted and failed since the last call (c). Z doesn't rise with
+// nearly all of them at max, nor fall with nearly none above what they get without the bound:
+// neither would change what is sent, only delay the way back.
+func (s *ShortSteer) Next(c ClassSample) {
+	d := shortGain * (c.ShortFailed - s.Goal*c.ShortBlocks)
+	if d > 0 && !c.Up || d < 0 && !c.Down {
 		return
 	}
 	s.Z = math.Max(-shortMax, math.Min(shortMax, s.Z+d))

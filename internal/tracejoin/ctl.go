@@ -107,6 +107,7 @@ type Ctl struct {
 	uAcc, dAcc float64
 	short      *[256]uint8 // the -shorteps bound per short block size; nil: no valid estimate
 	shortAt    int64
+	shortOwn   bool // adapt's shortTable.own
 }
 
 // NewCtl is the controller as fecfwd starts it: at the parity halfway between min and max,
@@ -216,11 +217,11 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 	}
 	cur := a.Cur
 	p := a.fb.Est
-	if c, ok := a.classes.Take(now); ok && a.steer != nil && a.cfg.Eps > 0 {
+	c, own := a.classes.Take(now)
+	own = own && a.steer != nil && a.cfg.Eps > 0
+	if own {
 		a.Cur = a.steer.Next(a.pick(p), c.FullData, c.FullLost, now)
-		n := a.cfg.BK - 1
-		a.shortSteer.Next(c.ShortBlocks, c.ShortFailed, a.tbl.Min(n, a.shortSteer.Loss(p)),
-			ParityCount(a.Cur, n, a.cfg.BK, a.cfg.MinPar, a.cfg.Max), a.cfg.Max)
+		a.shortSteer.Next(c)
 		p = a.shortSteer.Loss(p)
 	} else if a.steer != nil {
 		a.Cur = a.steer.Next(a.pick(a.fb.Est), fm.Data(de, rp.Share, a.cfg.BK, cur), float64(du), now)
@@ -233,7 +234,7 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 		for k := 1; k < a.cfg.BK; k++ {
 			m[k] = uint8(a.tbl.Min(k, p))
 		}
-		a.short, a.shortAt = &m, t
+		a.short, a.shortAt, a.shortOwn = &m, t, own
 	}
 	s.New, s.EstAfter = a.Cur, a.fb.Est
 	return s
@@ -294,6 +295,7 @@ type CtlRun struct {
 	bound   [][256]uint8 // published tables
 	bIdx    []int32      // per report: index into bound, -1: none
 	bAt     []int64      // per report: when the table in force was last published or confirmed
+	bOwn    []bool       // per report: whether it applies at target 0 too (adapt.shortAlone)
 }
 
 // RunCtl replays the controller with setting c over r's reports. With seed < 0 it starts as
@@ -320,6 +322,7 @@ func RunCtl(r *Result, c CtlConfig, seed int) *CtlRun {
 			run.bIdx = append(run.bIdx, int32(len(run.bound)-1))
 		}
 		run.bAt = append(run.bAt, a.shortAt)
+		run.bOwn = append(run.bOwn, a.shortOwn)
 	}
 	return run
 }
@@ -352,7 +355,8 @@ func (c *CtlRun) TargetAt(open, close int64) int {
 }
 
 // Block is the m the controller gives a block of k data packets opened at open and closed at
-// close, as fecfwd's encoder does it: no parity if the target was 0 when it opened; else
+// close, as fecfwd's encoder does it: no parity if the target was 0 when it opened (for a
+// short block: and class reports don't give it its own); else
 // parityCount at the target read at close (stale by the open time), and for a short block at
 // least the -shorteps bound fresh at close. ok is false before the first report.
 func (c *CtlRun) Block(k int, open, close int64) (m, bound int, noPar, ok bool) {
@@ -367,16 +371,25 @@ func (c *CtlRun) Block(k int, open, close int64) (m, bound int, noPar, ok bool) 
 		}
 		return int(c.cur[i])
 	}
-	if tAt(io, open) == 0 {
+	boundAt := func(i, k int, t int64) int {
+		if b := c.bIdx[i]; b >= 0 && t-c.bAt[i] <= lost && k >= 1 {
+			return int(c.bound[b][k])
+		}
+		return 0
+	}
+	alone := func(i int, t int64) bool { return c.bOwn[i] && boundAt(i, c.Cfg.BK-1, t) > 0 }
+	zero := tAt(io, open) == 0
+	if zero && !alone(io, open) {
 		return 0, 0, true, true
 	}
 	t := tAt(ic, open)
 	m = ParityCount(t, k, c.Cfg.BK, c.Cfg.MinPar, c.Cfg.Max)
 	if t > 0 && k < c.Cfg.BK && c.Cfg.Eps > 0 {
-		if b := c.bIdx[ic]; b >= 0 && close-c.bAt[ic] <= lost && k >= 1 {
-			bound = int(c.bound[b][k])
-			m = max(m, bound)
-		}
+		bound = boundAt(ic, k, close)
+		m = max(m, bound)
+	} else if k < c.Cfg.BK && (zero || alone(ic, close)) {
+		bound = boundAt(ic, k, close)
+		m = max(1, min(c.Cfg.MinPar, c.Cfg.Max), bound)
 	}
 	return m, bound, false, true
 }

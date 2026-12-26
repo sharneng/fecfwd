@@ -1323,7 +1323,6 @@ func adaptFor(k, mmin, mmax int) *adapt {
 		return nil
 	}
 	a := newAdapt(k, mmin, mmax, *fTarget/100)
-	a.minpar = *fMinPar
 	a.useShortTable(*fShortEps/100, shortTbl)
 	if *fSteer {
 		a.setSteer()
