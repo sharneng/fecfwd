@@ -58,6 +58,7 @@ var actr struct{ pkts, msum, atMin, atMax atomic.Uint64 }
 // count() on the encode goroutine.
 type adapt struct {
 	k, min, max int
+	minpar      int       // -minpar, as the encoder applies it
 	goal        float64   // the one target: at most this share of data lost after repair
 	pmax        []float64 // pmax[m]: the highest random loss at which k:m meets target
 
@@ -67,6 +68,9 @@ type adapt struct {
 	// reader never sees one without the other.
 	sent                 atomic.Uint64
 	sentData, sentShards uint32 // encode goroutine only
+
+	mix      atomic.Uint64 // fm.Mix, packed: what was sent lately
+	mixCount fm.MixCount   // encode goroutine only
 
 	last atomic.Int64 // unix nanoseconds of the last report: the peer is there
 
@@ -78,10 +82,13 @@ type adapt struct {
 	tr    *stream                    // -trace: adapt records when m changes (nil: off)
 
 	// decode goroutine only
-	fb         *fm.Feedback // the report counters and the loss estimate
-	steer      *fm.Steer    // -steer: corrects the model's m by the result, instead of floor (nil: off)
-	share      fm.Share
-	shareQ     uint16 // the data share the next report is judged at (takeShare); 0: unknown
+	fb     *fm.Feedback // the report counters and the loss estimate
+	steer  *fm.Steer    // -steer: corrects the model's m by the result, instead of floor (nil: off)
+	share  fm.Share
+	shareQ uint16 // the data share the next report is judged at (takeShare); 0: unknown
+	// With class reports (classes.go), -steer corrects full blocks and short ones separately.
+	classes    fm.Classes
+	shortSteer fm.ShortSteer
 	floor      int
 	floorAt    time.Time
 	uAcc, dAcc float64 // unrecovered and data packets in the current window
@@ -106,7 +113,10 @@ func newAdapt(k, min, max int, target float64) *adapt {
 }
 
 // setSteer turns on -steer. Call before the adapt is in use.
-func (a *adapt) setSteer() { a.steer = &fm.Steer{Goal: a.goal, Min: a.min, Max: a.max} }
+func (a *adapt) setSteer() {
+	a.steer = &fm.Steer{Goal: a.goal, Min: a.min, Max: a.max}
+	a.shortSteer.Goal = a.eps
+}
 
 func maxLoss(k, m int, target float64) float64 {
 	return fm.MaxLoss(func(p float64) float64 { return fm.Residual(k, m, p) }, target)
@@ -137,6 +147,7 @@ func (a *adapt) useShortTable(eps float64, t fm.ShortTable) {
 	if eps > 0 {
 		a.eps, a.pfail = eps, t
 	}
+	a.shortSteer.Goal = a.eps
 }
 
 // shortMin is mε(k): the fewest parity packets for a block of k data packets to fail at most eps
@@ -153,11 +164,11 @@ func (a *adapt) shortBound(k int, now time.Time) int {
 	return int(s.m[k])
 }
 
-// publishShort publishes the bound for every short block size at the loss estimate, as of now.
-func (a *adapt) publishShort(now time.Time) {
+// publishShort publishes the bound for every short block size at loss p, as of now.
+func (a *adapt) publishShort(p float64, now time.Time) {
 	s := &shortTable{at: now.UnixNano()}
 	for k := 1; k < a.k; k++ {
-		s.m[k] = uint8(a.shortMin(k, a.fb.Est))
+		s.m[k] = uint8(a.shortMin(k, p))
 	}
 	a.short.Store(s)
 }
@@ -209,6 +220,7 @@ func (a *adapt) restartPeer() {
 	a.last.Store(0)
 	a.short.Store(nil)
 	a.uAcc, a.dAcc = 0, 0
+	a.classes = fm.Classes{}
 }
 
 // takeShare brings the data share up to now, for the next report, and returns it for the trace's
@@ -252,16 +264,26 @@ func (a *adapt) report(b []byte, now time.Time) {
 	}
 	cur := int(a.cur.Load())
 	var m int
-	if a.steer != nil {
+	p := a.fb.Est // what the short blocks' bound is for
+	if s, ok := a.classes.Take(now); ok && a.steer != nil && a.eps > 0 {
+		m = a.steer.Next(a.pick(a.fb.Est), s.FullData, s.FullLost, now)
+		n := a.k - 1
+		a.shortSteer.Next(s.ShortBlocks, s.ShortFailed, a.shortMin(n, a.shortSteer.Loss(p)), parityCount(m, n, a.k, a.minpar, a.max), a.max)
+		p = a.shortSteer.Loss(p)
+	} else if a.steer != nil {
 		m = a.steer.Next(a.pick(a.fb.Est), fm.Data(de, a.shareQ, a.k, cur), float64(du), now)
 	} else {
 		// The data share of the shards, roughly.
 		a.judgeFloor(cur, float64(de)*float64(a.k)/float64(a.k+cur), float64(du), now)
 		m = max(a.pick(a.fb.Est), a.floor)
 	}
+	if a.steer != nil {
+		steerZ.full.Store(int64(1000 * a.steer.Z))
+		steerZ.short.Store(int64(1000 * a.shortSteer.Z))
+	}
 	a.cur.Store(int32(m))
 	if a.eps > 0 {
-		a.publishShort(now)
+		a.publishShort(p, now)
 	}
 	if a.tr != nil && m != cur {
 		a.tr.rec(&tf.Record{Kind: tf.KAdapt, H0: byte(cur), H1: byte(m)}, trc.now())

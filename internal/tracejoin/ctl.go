@@ -100,6 +100,8 @@ type Ctl struct {
 	last       int64 // last report; 0: none yet
 	fb         *fm.Feedback
 	steer      *fm.Steer // nil: the burst floor
+	classes    fm.Classes
+	shortSteer fm.ShortSteer
 	floor      int
 	floorAt    int64
 	uAcc, dAcc float64
@@ -116,6 +118,7 @@ func NewCtl(c CtlConfig) *Ctl {
 	}
 	if c.Eps > 0 {
 		a.tbl = fm.NewShortTable(c.BK, c.Max, c.Eps)
+		a.shortSteer.Goal = c.Eps
 	}
 	mid := (c.Min + c.Max + 1) / 2
 	a.Cur = mid
@@ -191,6 +194,9 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 	t := rp.At
 	now := time.UnixMicro(t)
 	a.last = t
+	for _, c := range rp.Classes {
+		a.classes.Report(c.R, a.cfg.BK, c.Mix, time.UnixMicro(c.At))
+	}
 	s := Sample{At: t, EstBefore: a.fb.Est, Old: a.Cur, New: a.Cur}
 	de, du, sample := a.fb.Report(rp.E, rp.L, rp.U, now)
 	if a.cfg.Eps > 0 && !a.fb.Valid() {
@@ -209,7 +215,14 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 		s.Rose = true
 	}
 	cur := a.Cur
-	if a.steer != nil {
+	p := a.fb.Est
+	if c, ok := a.classes.Take(now); ok && a.steer != nil && a.cfg.Eps > 0 {
+		a.Cur = a.steer.Next(a.pick(p), c.FullData, c.FullLost, now)
+		n := a.cfg.BK - 1
+		a.shortSteer.Next(c.ShortBlocks, c.ShortFailed, a.tbl.Min(n, a.shortSteer.Loss(p)),
+			ParityCount(a.Cur, n, a.cfg.BK, a.cfg.MinPar, a.cfg.Max), a.cfg.Max)
+		p = a.shortSteer.Loss(p)
+	} else if a.steer != nil {
 		a.Cur = a.steer.Next(a.pick(a.fb.Est), fm.Data(de, rp.Share, a.cfg.BK, cur), float64(du), now)
 	} else {
 		a.judgeFloor(cur, float64(de)*float64(a.cfg.BK)/float64(a.cfg.BK+cur), float64(du), t)
@@ -218,7 +231,7 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 	if a.cfg.Eps > 0 {
 		var m [256]uint8
 		for k := 1; k < a.cfg.BK; k++ {
-			m[k] = uint8(a.tbl.Min(k, a.fb.Est))
+			m[k] = uint8(a.tbl.Min(k, p))
 		}
 		a.short, a.shortAt = &m, t
 	}

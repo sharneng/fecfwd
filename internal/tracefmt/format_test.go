@@ -62,3 +62,31 @@ func TestFileRoundTrip(t *testing.T) {
 		t.Fatalf("empty file: want EOF, got %v", err)
 	}
 }
+
+func TestClassRecords(t *testing.T) {
+	c := [8]uint32{1, 2, 3, 4, 5, 6, 1 << 31, 1<<32 - 1}
+	mix := [3]uint16{65535, 300, 7}
+	rs := PutClasses(KClassRx, 200, 9, 10, c, mix)
+	var cr ClassReader
+	add := func(i int) bool {
+		var b [RecordLen]byte
+		rs[i].Put(b[:])
+		r := Get(b[:])
+		return cr.Add(&r)
+	}
+	for _, order := range [][]int{{2, 3, 4}, {0, 1, 3, 4}, {0, 1, 2, 0}} { // records missing
+		for _, i := range order {
+			if add(i) {
+				t.Fatalf("%v: complete", order)
+			}
+		}
+	}
+	for i := range rs {
+		if done := add(i); done != (i == ClassParts-1) {
+			t.Fatalf("record %d: complete %v", i, done)
+		}
+	}
+	if cr.C != c || cr.Mix != mix || cr.K != 200 || cr.Gen != 9 || cr.Seq != 10 {
+		t.Fatalf("read back %+v", cr)
+	}
+}

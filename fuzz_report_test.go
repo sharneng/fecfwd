@@ -517,3 +517,43 @@ func FuzzObfsUnwrap(f *testing.F) {
 		}
 	})
 }
+
+// FuzzClassReport feeds class reports (issue #82), valid or not, mixed with loss reports, to a
+// controller with -steer and -shorteps. m, the bounds and the estimate stay within their limits,
+// and so do both corrections, whatever the counters say.
+func FuzzClassReport(f *testing.F) {
+	one := func(c ...byte) []byte { return append([]byte{0, 20, 1, 1}, c...) }
+	f.Add(append(one(0, 1, 2, 3, 4, 5, 6, 7), one(9, 9, 9, 9, 9, 9, 9, 9)...))
+	f.Add(append([]byte{1, 20, 1, 0xff, 0xff, 0, 0xff, 0xff}, one(0xff, 0xff, 0xff, 0, 0, 0, 0, 0)...))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		r := &fuzzIn{b: data}
+		a := newAdapt(20, 0, 10, defaultTarget)
+		a.useShortTable(0.01, fuzzShortTable(20, 10))
+		a.setSteer()
+		now := time.Unix(1_800_000_000, 0)
+		b := make([]byte, reportCLen)
+		var e, l, u int
+		for i := 0; r.more() && i < 400; i++ {
+			op := r.byte()
+			now = now.Add(time.Duration(op>>4) * 100 * time.Millisecond)
+			b[0], b[1] = tReportC, r.byte()
+			b[5], b[9] = r.byte(), r.byte()
+			for j := 10; j < reportCLen; j += 4 {
+				b[j+int(op)%4] = r.byte()
+			}
+			a.countMix(int(b[10])%21, int(b[11])%11, b[12]&1 == 0, now)
+			a.classReport(b, now, nil, 0)
+			if op&1 == 0 {
+				e, l, u = e+int(b[13]), l+int(b[13])/8, u+int(b[13])/16
+				a.report(reportOf(e, l, u), now)
+			}
+			fuzzAdaptInvariants(t, a, now)
+			if z := a.shortSteer.Z; !(math.Abs(z) < 2) {
+				t.Fatalf("short blocks' correction %v", z)
+			}
+			if z := a.steer.Z; !(math.Abs(z) <= 10) {
+				t.Fatalf("full blocks' correction %v", z)
+			}
+		}
+	})
+}

@@ -1,0 +1,372 @@
+package main
+
+import (
+	"encoding/binary"
+	"math"
+	"math/rand/v2"
+	"testing"
+	"time"
+
+	fm "github.com/sharneng/fecfwd/internal/fecmodel"
+)
+
+// classLoop runs encoder, lossy channel, decoder, reports and controller over blocks of the given
+// sizes, and counts what became of each block from what was really sent.
+type classLoop struct {
+	size  func() int           // data packets of the next block (k: closed by count, else by timeout)
+	gap   func() time.Duration // time to the next block
+	ch    channel
+	steer bool
+	cls   int // -report-classes at the receiver
+	warm  time.Duration
+	dur   time.Duration
+}
+
+type classResult struct {
+	fullLost, shortFailed, lost float64 // shares: data in full blocks lost, short blocks failed, all data lost
+	parity, shortData, unk      float64 // parity per data packet, short blocks' data share, blocks of unknown size
+	fullM, z, zs                float64
+	builds                      float64 // codecs built per second
+	noPar                       float64 // share of data sent without parity
+}
+
+func (l classLoop) run(t *testing.T, goal, eps float64) (r classResult) {
+	const k, hi, minpar = 20, 25, 2
+	defer func(s bool, g float64, c, mp int) { *fSteer, *fTarget, *fReportClasses, *fMinPar = s, g, c, mp }(*fSteer, *fTarget, *fReportClasses, *fMinPar)
+	*fSteer, *fTarget, *fReportClasses, *fMinPar = l.steer, 100*goal, l.cls, minpar
+	c := &clock{time.Unix(1e9, 0)}
+	ep, dp := &pool{}, &pool{}
+	a := adaptFor(k, 0, hi)
+	a.setShortEps(eps)
+	e := newEncoder(k, hi, 7, ep, a)
+	e.now, e.minpar = c.now, minpar
+	d := newDecoder(dp)
+	// Simulated minutes take seconds, and codecs are built within a budget per second: lift it, and
+	// count what is built.
+	d.cs.build = newWorkBudget(1e9, 1<<61)
+	d.cs.build.updated = time.Now().Add(24 * time.Hour) // no refill: what is spent is what was built
+	credit := d.cs.build.credit
+	type block struct{ k, m, got int }
+	var blocks []block
+	var wire [][]byte
+	emit := func(b []byte) {
+		if b[0] == tParity {
+			blocks[len(blocks)-1].m++
+		}
+		wire = append(wire, append([]byte(nil), b...))
+	}
+	type report struct {
+		at  time.Time
+		cls bool
+		b   []byte
+	}
+	var reports []report
+	out := func(p []byte) { blocks[binary.BigEndian.Uint32(p)].got++ }
+	start, last := c.now().Add(l.warm), c.now()
+	first := -1
+	var u0 classTotals
+	for c.now().Before(start.Add(l.dur)) {
+		if first < 0 && !c.now().Before(start) {
+			first, u0 = len(blocks), d.cls.n
+		}
+		n := l.size()
+		for i := 0; i < n; i++ {
+			if e.n == 0 {
+				blocks = append(blocks, block{})
+			}
+			blocks[len(blocks)-1].k++
+			b := ep.get()
+			binary.BigEndian.PutUint32(b[hdrLen:], uint32(len(blocks)-1))
+			e.add(b, 100, emit)
+		}
+		if e.n > 0 {
+			e.flush(emit)
+		}
+		ep.release()
+		for _, w := range wire {
+			if l.ch(0) {
+				continue
+			}
+			x := dp.get()
+			copy(x, w)
+			if !d.packet(x, len(w), out) {
+				dp.put(x)
+			}
+			dp.release()
+		}
+		wire = wire[:0]
+		c.step(l.gap())
+		if c.now().Sub(last) >= reportEvery {
+			last = c.now()
+			cb, rb := make([]byte, reportCLen), make([]byte, reportMax)
+			if l.cls > 0 {
+				d.buildClasses(cb, nil, 0)
+				if rand.Float64() >= 0.15 { // the report path loses too
+					reports = append(reports, report{last.Add(230 * time.Millisecond), true, cb})
+				}
+			}
+			d.encodeReport(rb)
+			if rand.Float64() >= 0.15 {
+				reports = append(reports, report{last.Add(230 * time.Millisecond), false, rb})
+			}
+		}
+		for len(reports) > 0 && !reports[0].at.After(c.now()) {
+			if x := reports[0]; x.cls {
+				a.classReport(x.b, c.now(), nil, 0)
+			} else {
+				a.takeShare(c.now())
+				a.report(x.b, c.now())
+			}
+			reports = reports[1:]
+		}
+	}
+	var data, par, full, fl, short, sb, sf, fullB float64
+	for _, b := range blocks[first:max(first, len(blocks)-2*holdBlocks)] {
+		lost := float64(b.k - b.got)
+		data += float64(b.k)
+		par += float64(b.m)
+		r.lost += lost
+		if b.k == k || b.m == 0 { // a packet sent without parity is -target's too
+			full += float64(b.k)
+			if b.m == 0 {
+				r.noPar += float64(b.k)
+			}
+			fl += lost
+			fullB++
+			r.fullM += float64(b.m)
+		} else {
+			short += float64(b.k)
+			sb++
+			if lost > 0 {
+				sf++
+			}
+		}
+	}
+	div := func(a, b float64) float64 { return a / max(1, b) }
+	n := d.cls.n
+	r.fullLost, r.shortFailed, r.lost, r.parity, r.shortData = div(fl, full), div(sf, sb), div(r.lost, data), div(par, data), div(short, data)
+	r.fullM, r.noPar = div(r.fullM, fullB), div(r.noPar, data)
+	r.unk = div(float64(n[4]-u0[4]), float64(len(blocks)-first))
+	r.builds = float64((credit-d.cs.build.credit)/time.Duration(codecWork(1, 1))) / (l.warm + l.dur).Seconds()
+	if d.codecLimited > 0 {
+		t.Errorf("%d repairs skipped for want of a codec", d.codecLimited)
+	}
+	r.z, r.zs = a.steer0(), a.shortSteer.Z
+	return r
+}
+
+func (a *adapt) steer0() float64 {
+	if a.steer == nil {
+		return 0
+	}
+	return a.steer.Z
+}
+
+// Block sizes as recorded on a link of about 3,000 packets/s at -timeout 4ms (#82): at full load,
+// a fifth to two fifths of the data in full blocks, most of the rest in blocks of 13 to 19.
+func bulkSizes() int {
+	switch x := rand.IntN(100); {
+	case x < 27:
+		return 20
+	case x < 87:
+		return 13 + rand.IntN(7)
+	default:
+		return 4 + rand.IntN(9)
+	}
+}
+
+func quietSizes() int { return 1 + rand.IntN(1+rand.IntN(4)) }
+
+// withRuns adds a run of 40 to 400 lost packets, about every 10,000.
+func withRuns(ch channel) channel {
+	left := 0
+	return func(o float64) bool {
+		if left > 0 {
+			left--
+			return true
+		}
+		if rand.IntN(10000) == 0 {
+			left = 40 + rand.IntN(360)
+		}
+		return ch(o)
+	}
+}
+
+// With class reports (issue #82), -steer holds full blocks to -target and short blocks to
+// -shorteps, each measured on the blocks really sent.
+func TestSteerClasses(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	bulk := func() time.Duration { return 5 * time.Millisecond }
+	quiet := func() time.Duration { return time.Duration(rand.IntN(20)) * time.Millisecond }
+	random := func(p float64) func() channel { return func() channel { return randomLoss(p) } }
+	for _, c := range []struct {
+		name      string
+		size      func() int
+		gap       func() time.Duration
+		ch        func() channel
+		goal, eps float64
+		tol       float64 // over the goal
+	}{
+		{"bulk, random 15%", bulkSizes, bulk, random(0.15), 0.02, 0.02, 1.25},
+		{"bulk, random 15%", bulkSizes, bulk, random(0.15), 0.02, 0.01, 1.25},
+		{"bulk, random 8%", bulkSizes, bulk, random(0.08), 0.01, 0.01, 1.25},
+		{"bulk, uneven 13%", bulkSizes, bulk, func() channel { return uneven(0.13) }, 0.02, 0.02, 1.25},
+		{"bulk, 10%, long runs", bulkSizes, bulk, func() channel { return withRuns(randomLoss(0.1)) }, 0.03, 0.03, 1.5},
+		{"quiet, random 15%", quietSizes, quiet, random(0.15), 0.02, 0.02, 1.25},
+		{"quiet, uneven 13%", quietSizes, quiet, func() channel { return uneven(0.13) }, 0.02, 0.02, 1.25},
+	} { // long runs are lost whatever the parity, and few make up most of the loss: less exact
+		t.Run(c.name, func(t *testing.T) {
+			var off classResult
+			for _, mode := range []string{"off", "steer", "classes"} {
+				l := classLoop{size: c.size, gap: c.gap, ch: c.ch(), steer: mode != "off", warm: time.Minute, dur: 5 * time.Minute, cls: 20}
+				if mode != "classes" {
+					l.cls = 0
+				}
+				r := l.run(t, c.goal, c.eps)
+				t.Logf("%-20s goals %.0f/%.0f%% %-7s full lost %.2f%%, short failed %.2f%% | all lost %.2f%%, parity %.0f%%, full m %.1f, Z %.1f, x%.2f | short data %.0f%%, unknown blocks %.2f%%, no parity %.2f%%, codecs built %.1f/s",
+					c.name, 100*c.goal, 100*c.eps, mode, 100*r.fullLost, 100*r.shortFailed, 100*r.lost, 100*r.parity, r.fullM, r.z, math.Exp(r.zs), 100*r.shortData, 100*r.unk, 100*r.noPar, r.builds)
+				if mode == "off" {
+					off = r
+				}
+				if mode != "classes" {
+					continue
+				}
+				near := func(what string, got, goal, lo float64) {
+					if got > c.tol*goal || got < lo*goal {
+						t.Errorf("%s: %.2f%%, goal %.1f%%", what, 100*got, 100*goal)
+					}
+				}
+				if r.shortData < 1 {
+					near("data lost in full blocks", r.fullLost, c.goal, 0.75)
+					near("short blocks failed", r.shortFailed, c.eps, 0.7)
+				} else { // no full block tells what those would need: a short one keeps at least its share of the model's m
+					near("short blocks failed", r.shortFailed, c.eps, 0)
+				}
+				if r.parity >= off.parity {
+					t.Errorf("parity %.0f%%, not steered %.0f%%", 100*r.parity, 100*off.parity)
+				}
+				if r.noPar > 0 {
+					t.Errorf("%.2f%% of the data sent without parity", 100*r.noPar)
+				}
+			}
+		})
+	}
+}
+
+// A receiver's class counters: by size, what can't be told apart, and packets that arrive late.
+func TestClassCount(t *testing.T) {
+	defer func(n int) { *fReportClasses = n }(*fReportClasses)
+	*fReportClasses = 4
+	p := &pool{}
+	d := newDecoder(p)
+	send := func(typ byte, seq uint32, idx, k, m int) {
+		b := p.get()
+		b[0], b[5] = typ, byte(idx)
+		binary.BigEndian.PutUint32(b[1:5], seq)
+		if typ == tData {
+			binary.BigEndian.PutUint16(b[6:8], 10)
+		} else {
+			b[6], b[7] = byte(k), byte(m)
+		}
+		if n := hdrLen + 10 + 2*int(b2i(typ == tParity)); !d.packet(b, n, func([]byte) {}) {
+			p.put(b)
+		}
+	}
+	block := func(seq uint32, k, m int, got ...int) {
+		for _, i := range got {
+			if i < k {
+				send(tData, seq, i, 0, 0)
+			} else {
+				send(tParity, seq, i, k, m)
+			}
+		}
+	}
+	block(0, 4, 2, 0, 1, 2, 3, 4, 5) // full, whole
+	block(1, 4, 2, 0, 1, 4)          // full, 2 lost
+	block(2, 3, 2, 0, 3)             // short, failed
+	block(3, 3, 2, 0, 1, 2, 3)       // short, whole
+	block(4, 4, 2, 0, 3)             // no parity, but its last packet: full, 2 lost
+	block(5, 4, 2, 0, 2)             // no parity: 3 packets as far as one can tell, 1 lost
+	// 6: lost whole, sized like 5
+	block(7, 4, 0, 0)
+	for s := uint32(8); s < 8+holdBlocks; s++ {
+		block(s, 4, 0, 0)
+	}
+	want := func(w [fm.NClass]uint32) {
+		t.Helper()
+		if d.cls.c != w {
+			t.Fatalf("counters %v, want %v", d.cls.c, w)
+		}
+	}
+	want([fm.NClass]uint32{12, 4, 2, 1, 3, 2, 7, 4})
+	block(1, 4, 2, 2) // late: one of two
+	block(2, 3, 2, 1)
+	want([fm.NClass]uint32{12, 3, 2, 1, 3, 2, 7, 4})
+	block(2, 3, 2, 2) // now whole
+	block(5, 4, 2, 1)
+	block(2, 3, 2, 2) // a duplicate changes nothing
+	want([fm.NClass]uint32{12, 3, 2, 0, 3, 1, 7, 3})
+	if d.unrecovered-d.lateData != 3+3 {
+		t.Fatalf("unrecovered %d late %d", d.unrecovered, d.lateData)
+	}
+
+	r := fm.ClassReport{K: 20, Gen: 0x01020304, Seq: 7, C: [fm.NClass]uint32{1, 2, 3, 4, 5, 6, 1 << 31, 1<<32 - 1}}
+	b := make([]byte, reportCLen)
+	putClassReport(b, &r)
+	if got := readClassReport(b); got != r || !isClassReport(b, len(b)) || isReport(b, len(b)) {
+		t.Fatalf("read back %+v, want %+v", got, r)
+	}
+	// What a peer without -report-classes does with it: bad, and nothing else.
+	bad := d.bad
+	if validFrame(b, len(b)) || d.packet(b, len(b), func([]byte) { t.Fatal("delivered") }) || d.bad != bad+1 {
+		t.Fatal("a class report passed as a data or parity packet")
+	}
+}
+
+func b2i(b bool) byte {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// Without class reports, or for another block size, or once they stop, -steer does what it did.
+func TestClassesFallback(t *testing.T) {
+	for _, tc := range []string{"other k", "stopped", "no -shorteps"} {
+		t.Run(tc, func(t *testing.T) {
+			eps := 0.02
+			if tc == "no -shorteps" {
+				eps = 0
+			}
+			mk := func() *adapt {
+				a := newAdapt(20, 0, 25, 0.02)
+				a.setShortEps(eps)
+				a.setSteer()
+				return a
+			}
+			a, ref := mk(), mk()
+			now := time.Unix(1e9, 0)
+			b := make([]byte, reportCLen)
+			var e, l, u int
+			for i := 0; i < 600; i++ {
+				now = now.Add(reportEvery)
+				e, l, u = e+300, l+30, u+rand.IntN(6)
+				k := 20
+				if tc == "other k" {
+					k = 10
+				}
+				if tc != "stopped" {
+					putClassReport(b, &fm.ClassReport{K: k, Gen: 1, Seq: uint32(i + 1), C: [fm.NClass]uint32{uint32(100 * i), uint32(9 * i), uint32(7 * i), uint32(i)}})
+					a.classReport(b, now, nil, 0)
+				}
+				a.report(reportOf(e, l, u), now)
+				ref.report(reportOf(e, l, u), now)
+				if a.cur.Load() != ref.cur.Load() || a.steer.Z != ref.steer.Z || a.shortBound(15, now) != ref.shortBound(15, now) {
+					t.Fatalf("report %d: m %d, without class reports %d", i, a.cur.Load(), ref.cur.Load())
+				}
+			}
+		})
+	}
+}

@@ -297,6 +297,7 @@ func (e *encoder) flush(emit func([]byte)) {
 	stc.mSum.Add(uint64(k * m))
 	if e.a != nil {
 		e.a.countSent(k, m)
+		e.a.countMix(k, m, k == e.k, e.opened)
 	}
 	if m > 0 {
 		stc.parityPkts.Add(uint64(m))
@@ -372,7 +373,9 @@ type block struct {
 	acct    bool // accounted for loss: indices < acctN were charged as lost unless seen,
 	acctN   int  // data indices < acctK as unrecovered unless seen or done
 	acctK   int
-	k, m    int // known once a parity packet arrives
+	class   byte // the class it was accounted in (classes.go)
+	left    int  // its data packets still charged as lost
+	k, m    int  // known once a parity packet arrives
 	size    int
 	got     int
 	seen    [4]uint64    // indices received, by the header's 1-byte index
@@ -410,6 +413,7 @@ type decoder struct {
 	expected, lost, unrecovered, late uint64
 	lateData                          uint64 // late data packets of blocks not rebuilt: unrecovered, net
 	runs                              runTracker
+	cls                               classCount // -report-classes
 }
 
 // dcount is a snapshot of decoder counters, summed over a server's sessions.
@@ -419,10 +423,11 @@ type dcount struct {
 	rxEvict, rxSkip                      uint64
 	expected, lost, unrecovered, late    uint64
 	runs                                 lossRuns
+	cls                                  classTotals
 }
 
 func (d *decoder) counts() dcount {
-	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad, d.codecLimited, d.rxEvict, d.rxSkip, d.expected, d.lost, d.unrecovered, d.late, d.runs.lossRuns}
+	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad, d.codecLimited, d.rxEvict, d.rxSkip, d.expected, d.lost, d.unrecovered, d.late, d.runs.lossRuns, d.cls.totals()}
 }
 
 // rxLimited is the blocks that lost their repair to the receive buffer limit.
@@ -442,6 +447,7 @@ func (a *dcount) add(b dcount) {
 	a.unrecovered += b.unrecovered
 	a.late += b.late
 	a.runs.add(b.runs)
+	a.cls.add(b.cls)
 }
 
 func newDecoder(p *pool) *decoder {
@@ -449,7 +455,7 @@ func newDecoder(p *pool) *decoder {
 	if p.src != nil {
 		p.src.maxFree = p.maxFree // set before the receive pipeline starts
 	}
-	return &decoder{cs: newReceiveCodecs(p.codecBudget), p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1,
+	return &decoder{cs: newReceiveCodecs(p.codecBudget), p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1, cls: newClassCount(*fReportClasses),
 		bufferLimit: min(holdBlocks*maxShards, receiveBufferBytes/bufSize)}
 }
 
@@ -488,11 +494,14 @@ func (d *decoder) account(b *block) {
 	}
 	d.expected += uint64(n)
 	d.lost += uint64(n - got)
+	unrec := 0
 	for i := 0; i < k; i++ {
 		if !b.delivered(i) {
-			d.unrecovered++
+			unrec++
 		}
 	}
+	d.unrecovered += uint64(unrec)
+	d.cls.account(b, k, unrec)
 	d.runs.block(b, n, got)
 	d.lastN, d.lastK = n, k
 	b.acct, b.acctN, b.acctK = true, n, k
@@ -673,6 +682,7 @@ func (d *decoder) packetValid(buf []byte, n int, out func([]byte)) bool {
 			d.late++
 			if typ == tData && idx < b.acctK && !b.delivered(idx) {
 				d.lateData++
+				d.cls.late(b)
 			}
 		} else {
 			d.expected++

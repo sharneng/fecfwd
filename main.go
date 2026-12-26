@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -712,7 +713,7 @@ func client(k, mmin, mmax int, configuredPeer *net.UDPAddr) {
 	go encodeLoop(local, remote, toPeer, k, mmax, a, acceptSrc, txs, nil)
 
 	// decode: server -> local WireGuard
-	x := &rxPath{rxs: rxs, txs: txs, a: a, rw: newWriter(remote, ob), rb: make([]byte, reportMax), ra: ra, server: server}
+	x := &rxPath{rxs: rxs, txs: txs, a: a, rw: newWriter(remote, ob), rb: make([]byte, reportMax), cb: make([]byte, reportCLen), ra: ra, server: server}
 	p := &pool{}
 	var sp *spool
 	if pipeMode > 1 {
@@ -790,7 +791,7 @@ type rxPath struct {
 	rxs, txs    *stream
 	a           *adapt
 	rw          *writer // reports back to the server
-	rb          []byte
+	rb, cb      []byte  // report buffers
 	lastRep     time.Time
 	tunInstance uint64
 	ra          *net.UDPAddr
@@ -847,6 +848,10 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 			peerT.report(bufs[i], ln, now)
 			continue
 		}
+		if isClassReport(bufs[i], ln) {
+			x.a.classReport(bufs[i], now, x.txs, tnow)
+			continue
+		}
 		ctr.in.Add(1)
 		got = true
 		var rec tf.Record
@@ -864,6 +869,9 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 		}
 	}
 	if got && now.Sub(x.lastRep) >= reportEvery {
+		if *fReportClasses > 0 {
+			x.rw.add(x.cb[:d.buildClasses(x.cb, rxs, tnow)], x.ra) // first: the report it goes with acts on it
+		}
 		x.rw.add(x.rb[:buildReport(d, x.rb, time.Now())], x.ra) // the target as of now, not the batch's read
 		rxs.traceReport(tf.KReportTx, x.rb, 0, tnow)
 		x.lastRep = now
@@ -1009,7 +1017,7 @@ func server(k, mmin, mmax int) {
 	} // shared receive budgets
 	r := newReader(pub, 0)
 	rw := newWriter(pub, ob) // reports back to the clients
-	rb := make([]byte, reportMax)
+	rb, cb := make([]byte, reportMax), make([]byte, reportCLen)
 	// mu guards sessions and their decoders (the reaper and the stats line read them);
 	// the read loop holds it for each batch, uncontended but for those two.
 	var mu sync.Mutex
@@ -1069,6 +1077,12 @@ func server(k, mmin, mmax int) {
 				}
 				continue // never opens a session
 			}
+			if isClassReport(r.bufs[i], ln) {
+				if s != nil {
+					s.a.classReport(r.bufs[i], tnow, s.tx, ttr)
+				}
+				continue
+			}
 			ctr.in.Add(1)
 			if s == nil {
 				s, err = sessions.admit(ap, r.bufs[i], ln, time.Now(), func() (*session, error) {
@@ -1118,9 +1132,12 @@ func server(k, mmin, mmax int) {
 		}
 		for _, s := range reporting {
 			if tnow.Sub(s.lastRep) >= reportEvery {
+				if *fReportClasses > 0 {
+					rw.add(cb[:s.d.buildClasses(cb, s.rx, ttr)], s.peer) // first: the report it goes with acts on it
+				}
 				rw.add(rb[:buildReport(s.d, rb, time.Now())], s.peer) // the target as of now, not the batch's read
 				s.rx.traceReport(tf.KReportTx, rb, 0, ttr)
-				rw.flush() // rb is reused: one report per send (without -k, add keeps a reference)
+				rw.flush() // rb and cb are reused: one session's reports per send (without -k, add keeps a reference)
 				s.lastRep = tnow
 			}
 			s.got = false
@@ -1196,6 +1213,7 @@ func stats(dec func() (dcount, int)) {
 		s += decLine(c)
 		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d peer-target accepted %d pending %d rejected %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load(), peerT.accepted.Load(), peerT.pending.Load(), peerT.rejected.Load())
 		s += c.runs.String()
+		s += c.cls.String()
 		if n >= 0 {
 			s += fmt.Sprintf(" sessions %d session-limited %d session-rate-limited %d", n, ctr.sessionLimited.Load(), ctr.sessionRateLimited.Load())
 		} else if *fTun == "" {
@@ -1218,6 +1236,9 @@ func stats(dec func() (dcount, int)) {
 			pk, ms, mn, mx := actr.pkts.Load(), actr.msum.Load(), actr.atMin.Load(), actr.atMax.Load()
 			if d := pk - pk0; d > 0 {
 				s += fmt.Sprintf(" | fec m %.1f at-min %d%% at-max %d%%", float64(ms-ms0)/float64(d), 100*(mn-mn0)/d, 100*(mx-mx0)/d)
+				if *fSteer {
+					s += fmt.Sprintf(" steer full %+.1f short x%.2f", float64(steerZ.full.Load())/1000, math.Exp(float64(steerZ.short.Load())/1000))
+				}
 			} else {
 				s += " | fec idle"
 			}
@@ -1302,6 +1323,7 @@ func adaptFor(k, mmin, mmax int) *adapt {
 		return nil
 	}
 	a := newAdapt(k, mmin, mmax, *fTarget/100)
+	a.minpar = *fMinPar
 	a.useShortTable(*fShortEps/100, shortTbl)
 	if *fSteer {
 		a.setSteer()
@@ -1393,6 +1415,9 @@ func main() {
 	}
 	if *fSteer && !adaptive {
 		log.Fatalf("-steer needs adaptive FEC (-f k:min:max with min < max)")
+	}
+	if *fReportClasses != 0 && (*fReportClasses < 2 || *fReportClasses >= maxShards) {
+		log.Fatalf("-report-classes %d: want the peer's data packets per full block (its -f k), 2..%d, or 0 for off", *fReportClasses, maxShards-1)
 	}
 	if *fShortEps > 0 && !adaptive {
 		log.Fatalf("-shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss")
