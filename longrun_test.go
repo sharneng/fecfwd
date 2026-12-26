@@ -28,10 +28,11 @@ func checkLossReport(t *testing.T, d *decoder) {
 	if u := l.unrecovered + l.out.data + l.data; u != d.unrecovered {
 		t.Fatalf("unrecovered %d, decoder %d: %d", u, d.unrecovered, l.out)
 	}
-	if l.late > l.lost || l.lateData > l.unrecovered || l.lateShards > l.shards || l.lateSaved > l.data ||
-		l.late+l.lateShards > d.late || l.lateData+l.lateSaved > d.lateData {
-		t.Fatalf("late: %d of %d lost, %d of %d data, open %d of %d, %d of %d; decoder %d, %d", l.late, l.lost,
-			l.lateData, l.unrecovered, l.lateShards, l.shards, l.lateSaved, l.data, d.late, d.lateData)
+	if l.late > l.lost || l.lateData > l.unrecovered || l.late1 > l.shards ||
+		l.short.late > l.short.data || l.long.late > l.long.data || l.short.data > l.data || l.long.data > l.short.data && l.short.beside ||
+		l.late+l.late1 > d.late || l.lateData+max(l.short.late, l.long.late) > d.lateData {
+		t.Fatalf("late: %d of %d lost, %d of %d data, open %d of %d, %+v or %+v of %d; decoder %d, %d", l.late, l.lost,
+			l.lateData, l.unrecovered, l.late1, l.shards, l.short, l.long, l.data, d.late, d.lateData)
 	}
 }
 
@@ -115,12 +116,20 @@ func TestLongRuns(t *testing.T) {
 			s.block(20, 25, all)
 			s.block(20, 25, to(3)) // 3, repaired: its data isn't unrecovered
 		}, longRuns{1, 53, 20}, 0, 0},
-		{"from the data part: the size before the cut block counts", 25, func(s *lossSim) {
-			s.block(20, 25, from(10)) // no parity seen: charged as 10 shards, none lost
-			s.block(20, 25, all)      // charged like it, 10, but 45 for the length
+		// Cut in its data part, the block before the gap shows only 10 shards, and that is all the
+		// blocks after it count as.
+		{"from the data part, short by what shows", 25, func(s *lossSim) {
+			s.block(20, 25, from(10))
+			s.block(20, 25, all)
 			s.block(20, 25, all)
 			s.block(20, 25, to(3))
-		}, longRuns{1, 23, 20}, 0, 0},
+		}, longRuns{}, 23, 20},
+		{"from the data part, long by what shows", 25, func(s *lossSim) {
+			s.block(20, 25, from(10))
+			for range 6 {
+				s.block(20, 25, all)
+			}
+		}, longRuns{1, 60, 60}, 0, 0},
 		{"a hole of 1600", 25, func(s *lossSim) {
 			for range 36 {
 				s.block(20, 25, all)
@@ -149,14 +158,32 @@ func TestLongRuns(t *testing.T) {
 			s.block(1, 0, all)
 			s.block(1, 0, all)
 		}, longRuns{1, 90, 40}, 0, 0},
-		{"a loss beside the run counts, its block's data doesn't", 25, func(s *lossSim) {
+		{"a loss beside the run, in a block with one parity shard seen", 25, func(s *lossSim) {
 			s.block(20, 25, func(i int) bool { return i == 2 || i == 5 || i >= 21 })
 			s.block(20, 25, all)
 			s.block(20, 25, to(1))
 		}, longRuns{1, 24 + 45 + 1, 2 + 20}, 2, 0},
-		{"two runs in a block", 10, func(s *lossSim) {
+		{"a loss beside the run, repairable without it", 10, func(s *lossSim) {
 			s.block(40, 10, func(i int) bool { return i < 21 || i >= 22 && i < 26 })
 		}, longRuns{1, 21, 25}, 4, 0},
+		{"a loss beside the run, not repairable", 10, func(s *lossSim) {
+			s.block(40, 3, func(i int) bool { return i < 21 || i >= 22 && i < 26 })
+		}, longRuns{1, 21, 21}, 4, 4},
+		{"the same before a run to the next block", 10, func(s *lossSim) {
+			s.block(40, 3, func(i int) bool { return i >= 2 && i < 6 || i >= 41 })
+			s.block(20, 10, all)
+			s.block(20, 10, to(2))
+		}, longRuns{1, 2 + 43 + 2, 40}, 4, 4},
+		{"repairable before a run to the next block", 10, func(s *lossSim) {
+			s.block(40, 6, func(i int) bool { return i >= 2 && i < 6 || i >= 41 })
+			s.block(20, 10, all)
+		}, longRuns{1, 5 + 46, 4 + 40}, 4, 0},
+		// The sender went to smaller blocks before the gap (PR #80 review).
+		{"small block without parity before the gap", 25, func(s *lossSim) {
+			s.block(1, 0, nil)
+			s.block(1, 0, all)
+			s.block(1, 0, all)
+		}, longRuns{}, 2, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newLossSim(t, tc.peerMax)
@@ -216,10 +243,24 @@ func TestLongRunsLate(t *testing.T) {
 		t.Fatalf("late in the run left out: decoder %d, report %d, %d", s.d.late, l.late, l.lateData)
 	}
 
+	// Beside a run left out, whose block it would have broken too.
+	s = newLossSim(t, 10)
+	s.blocks(3, 20, 10)
+	a := s.seq
+	s.block(40, 3, func(i int) bool { return i < 21 || i >= 22 && i < 26 })
+	s.settle(20, 10)
+	l = &s.d.rep
+	s.send(a, 40, 3, 5)
+	s.send(a, 40, 3, 23)
+	checkLossReport(t, s.d)
+	if l.lost != 4 || l.late != 1 || l.unrecovered != 4 || l.lateData != 1 || s.d.lateData != 2 {
+		t.Fatalf("beside the run: lost %d late %d unrecovered %d late data %d", l.lost, l.late, l.unrecovered, l.lateData)
+	}
+
 	// In a run still open, then counted.
 	s = newLossSim(t, 25)
 	s.blocks(3, 20, 25)
-	a := s.seq
+	a = s.seq
 	s.block(20, 25, all)
 	s.blocks(holdBlocks-1, 20, 25) // a is accounted next, and the block after it not yet
 	s.seq++                        // the block that accounts it is lost too, or comes later
@@ -237,14 +278,80 @@ func TestLongRunsLate(t *testing.T) {
 			s.send(a, 20, 25, 7)
 			s.send(a, 20, 25, 30)
 			checkLossReport(t, s.d)
-			if l.lateShards != 2 || l.lateSaved != 1 || l.late != 0 {
-				t.Fatalf("late in the open run: %d, %d; reported %d", l.lateShards, l.lateSaved, l.late)
+			if l.late1 != 2 || l.short.late != 1 || l.late != 0 {
+				t.Fatalf("late in the open run: %d, %d; reported %d", l.late1, l.short.late, l.late)
 			}
 		}
 	}
 	s.settle(20, 25)
 	if l.lost != 45 || l.late != 2 || l.unrecovered != 20 || l.lateData != 1 {
 		t.Fatalf("counted: lost %d late %d unrecovered %d late data %d", l.lost, l.late, l.unrecovered, l.lateData)
+	}
+}
+
+// Whatever is lost, once all of it has arrived late, the reports' loss is back to zero: every shard
+// and data packet a report counted is taken back once, and nothing else is.
+func TestLongRunsAllLate(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	type block struct {
+		k, m int
+		lost []int
+	}
+	runs, counted, saved, open := uint64(0), uint64(0), uint64(0), 0
+	for range 150 {
+		s := newLossSim(t, 3+r.IntN(8))
+		sent := map[uint32]block{}
+		late := func(seq uint32) {
+			b := sent[seq]
+			for _, i := range b.lost {
+				if s.d.rep.open {
+					open++
+				}
+				s.send(seq, b.k, b.m, i)
+				checkLossReport(t, s.d)
+			}
+			delete(sent, seq)
+		}
+		// One size: a missing block guessed larger than it was has shards that can't arrive.
+		k, m := 1+r.IntN(20), 1+r.IntN(7)
+		left, first := 0, s.seq
+		for n := range 120 {
+			b := block{k: k, m: m}
+			s.block(b.k, b.m, func(i int) bool {
+				if left == 0 && r.IntN(60) == 0 {
+					left = 1 + r.IntN(60)
+				}
+				lost := left > 0 || r.IntN(12) == 0
+				left = max(left-1, 0)
+				if n < 2 {
+					lost = false
+				}
+				if lost {
+					b.lost = append(b.lost, i)
+				}
+				return lost
+			})
+			sent[s.seq-1] = b
+			if n >= holdBlocks {
+				late(s.seq - 1 - holdBlocks)
+			}
+		}
+		for i := range holdBlocks + 2 {
+			s.block(k, m, nil)
+			if q := first + 120 + uint32(i) - holdBlocks; len(sent[q].lost) > 0 {
+				late(q)
+			}
+		}
+		l := &s.d.rep
+		if l.open || l.lost != l.late || l.unrecovered != l.lateData {
+			t.Fatalf("open %v lost %d late %d unrecovered %d late data %d", l.open, l.lost, l.late, l.unrecovered, l.lateData)
+		}
+		runs += l.out.runs
+		counted += l.lost
+		saved += l.lateData
+	}
+	if runs < 100 || counted < 1000 || saved < 1000 || open < 100 {
+		t.Fatalf("%d runs left out, %d counted, %d data taken back, %d arrivals with a run open", runs, counted, saved, open)
 	}
 }
 

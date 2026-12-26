@@ -64,11 +64,15 @@ func Load(paths []string) ([]*Set, error) {
 	for _, s := range by {
 		sort.Slice(s.Parts, func(i, j int) bool { return s.Parts[i].Header.Part < s.Parts[j].Header.Part })
 		s.Header = s.Parts[0].Header
-		// Wire sizes are computed per part: parts of one stream must agree on them.
+		// Wire sizes are computed per part: parts of one stream must agree on them. And one
+		// receiver sent all its reports with one -peer-max.
 		for _, f := range s.Parts[1:] {
 			if h := &f.Header; h.FixedWireOverhead != s.Header.FixedWireOverhead || h.Obfs != s.Header.Obfs {
 				return nil, fmt.Errorf("%s: part %d has fixed_wire_overhead %d, obfs %v; part %d has %d, %v",
 					f.Path, h.Part, h.FixedWireOverhead, h.Obfs, s.Header.Part, s.Header.FixedWireOverhead, s.Header.Obfs)
+			}
+			if h := &f.Header; h.PeerMax != s.Header.PeerMax {
+				return nil, fmt.Errorf("%s: part %d has peer_max %d; part %d has %d", f.Path, h.Part, h.PeerMax, s.Header.Part, s.Header.PeerMax)
 			}
 		}
 		sets = append(sets, s)

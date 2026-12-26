@@ -497,7 +497,7 @@ func (d *decoder) account(b *block) {
 	}
 	d.unrecovered += uint64(unrec)
 	d.runs.block(b, n, got)
-	d.rep.block(b, n, got, unrec)
+	d.rep.block(b, n, got, k)
 	d.lastN, d.lastK = n, k
 	b.acct, b.acctN, b.acctK = true, n, k
 }
