@@ -192,6 +192,7 @@ func (t *tracer) newStream(role, kind, local, remote string, session uint64) *st
 		FEC: *fFEC, Target: fmt.Sprint(*fTarget), Obfs: ob != nil, FixedWireOverhead: tunWireOverhead(),
 		Local: local, Remote: remote, Session: session,
 	}}
+	s.hdr.Steer = *fSteer
 	if *fShortEps > 0 {
 		s.hdr.ShortEps = fmt.Sprint(*fShortEps)
 	}

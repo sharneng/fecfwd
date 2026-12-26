@@ -73,6 +73,7 @@ type adapt struct {
 
 	// decode goroutine only
 	fb         *fm.Feedback // the report counters and the loss estimate
+	steer      *fm.Steer    // -steer: corrects the model's m by the result, instead of floor (nil: off)
 	floor      int
 	floorAt    time.Time
 	uAcc, dAcc float64 // unrecovered and data packets in the current window
@@ -80,7 +81,8 @@ type adapt struct {
 
 // newAdapt: m in [min, max] for blocks of k, aiming at target (share of data lost after
 // repair). m is picked from the measured loss with a random-loss model, no margin; measured
-// unrecovered loss above target (bursts) raises a floor.
+// unrecovered loss above target (bursts) raises a floor. With setSteer, the measured unrecovered
+// loss corrects m both ways instead.
 func newAdapt(k, min, max int, target float64) *adapt {
 	a := &adapt{k: k, min: min, max: max, goal: target, pmax: make([]float64, max+1), floor: min}
 	for m := 0; m <= max; m++ {
@@ -94,6 +96,9 @@ func newAdapt(k, min, max int, target float64) *adapt {
 	a.fb = fm.NewFeedback(a.pmax[mid])
 	return a
 }
+
+// setSteer turns on -steer. Call before the adapt is in use.
+func (a *adapt) setSteer() { a.steer = &fm.Steer{Goal: a.goal, Min: a.min, Max: a.max} }
 
 func maxLoss(k, m int, target float64) float64 {
 	return fm.MaxLoss(func(p float64) float64 { return fm.Residual(k, m, p) }, target)
@@ -190,7 +195,7 @@ func (a *adapt) count(m, n int) {
 }
 
 // restartPeer forgets the previous process's cumulative report baseline while
-// preserving the loss estimate and floor for this path. Decode goroutine only.
+// preserving the loss estimate and the floor (or -steer's correction) for this path. Decode goroutine only.
 func (a *adapt) restartPeer() {
 	a.fb = fm.NewFeedback(a.fb.Est)
 	a.last.Store(0)
@@ -216,8 +221,28 @@ func (a *adapt) report(b []byte, now time.Time) {
 		return
 	}
 	cur := int(a.cur.Load())
-	a.dAcc += float64(de) * float64(a.k) / float64(a.k+cur) // data share of the shards, roughly
-	a.uAcc += float64(du)
+	data := float64(de) * float64(a.k) / float64(a.k+cur) // data share of the shards, roughly
+	var m int
+	if a.steer != nil {
+		m = a.steer.Next(a.pick(a.fb.Est), cur, data, float64(du))
+	} else {
+		a.judgeFloor(cur, data, float64(du), now)
+		m = max(a.pick(a.fb.Est), a.floor)
+	}
+	a.cur.Store(int32(m))
+	if a.eps > 0 {
+		a.publishShort(now)
+	}
+	if a.tr != nil && m != cur {
+		a.tr.rec(&tf.Record{Kind: tf.KAdapt, H0: byte(cur), H1: byte(m)}, trc.now())
+	}
+}
+
+// judgeFloor adds a report's data packets, accounted and unrecovered, to the current window, and
+// moves the burst floor when the window is judged. Without -steer only.
+func (a *adapt) judgeFloor(cur int, data, unrec float64, now time.Time) {
+	a.dAcc += data
+	a.uAcc += unrec
 	if a.uAcc > a.goal*a.dAcc && (a.dAcc >= floorWindow || a.uAcc >= floorEvidence) {
 		// Lost more than the model expected (bursts): one more parity packet for a while.
 		a.floor = min(max(a.floor, cur+1), a.max)
@@ -229,13 +254,5 @@ func (a *adapt) report(b []byte, now time.Time) {
 			a.floor--
 			a.floorAt = now
 		}
-	}
-	m := max(a.pick(a.fb.Est), a.floor)
-	a.cur.Store(int32(m))
-	if a.eps > 0 {
-		a.publishShort(now)
-	}
-	if a.tr != nil && m != cur {
-		a.tr.rec(&tf.Record{Kind: tf.KAdapt, H0: byte(cur), H1: byte(m)}, trc.now())
 	}
 }

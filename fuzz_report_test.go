@@ -97,7 +97,7 @@ func FuzzReport(f *testing.F) {
 		return []byte{frReport, typ, n, byte(e >> 8), byte(e), byte(l >> 8), byte(l), byte(u >> 8), byte(u), t, k, mx, gen, seq}
 	}
 	cat := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
-	// config: k, min, max, flags (bit0 -shorteps, bit1 TUN), then with TUN the instance
+	// config: k, min, max, flags (bit0 -shorteps, bit1 TUN, bit2 -steer), then with TUN the instance
 	f.Add([]byte{18, 0, 10, 0})
 	// counters that grow, with loss: m climbs, the floor rises
 	f.Add(cat([]byte{18, 0, 10, 0},
@@ -105,6 +105,11 @@ func FuzzReport(f *testing.F) {
 		rep(0, 0, 200, 30, 10, 0, 0, 0, 0, 0), []byte{frTime, 50},
 		rep(0, 0, 400, 90, 40, 0, 0, 0, 0, 0), []byte{frTime, 50},
 		rep(0, 0, 65000, 9000, 4000, 0, 0, 0, 0, 0)))
+	// -steer: loss that raises the correction, then none
+	f.Add(cat([]byte{18, 0, 10, 4},
+		rep(0, 0, 100, 0, 0, 0, 0, 0, 0, 0), []byte{frTime, 50},
+		rep(0, 0, 400, 90, 40, 0, 0, 0, 0, 0), []byte{frTime, 50},
+		rep(0, 0, 30000, 90, 40, 0, 0, 0, 0, 0)))
 	// -shorteps, counters that wrap, a restart, reports lost (target max)
 	f.Add(cat([]byte{20, 1, 10, 1},
 		rep(0, 0, 65500, 10, 0, 0, 0, 0, 0, 0), []byte{frTime, 50},
@@ -141,6 +146,9 @@ func FuzzReport(f *testing.F) {
 			mn = min(mn, mx)
 			a = newAdapt(k, mn, mx, defaultTarget)
 			a.useShortTable(0.01, fuzzShortTable(k, mx))
+		}
+		if flags&4 != 0 {
+			a.setSteer()
 		}
 		p := &peerTarget{}
 		if flags&2 != 0 {
@@ -308,12 +316,17 @@ type adaptSnap struct {
 	floor      int
 	floorAt    time.Time
 	uAcc, dAcc float64
+	z          float64
 	fb         fm.Feedback
 	short      *shortTable
 }
 
 func snapAdapt(a *adapt) adaptSnap {
-	return adaptSnap{cur: a.cur.Load(), last: a.last.Load(), floor: a.floor, floorAt: a.floorAt,
+	z := 0.0
+	if a.steer != nil {
+		z = a.steer.Z
+	}
+	return adaptSnap{z: z, cur: a.cur.Load(), last: a.last.Load(), floor: a.floor, floorAt: a.floorAt,
 		uAcc: a.uAcc, dAcc: a.dAcc, fb: *a.fb, short: a.short.Load()}
 }
 
@@ -326,6 +339,9 @@ func fuzzAdaptInvariants(t *testing.T, a *adapt, now time.Time) {
 	in("m", int(a.cur.Load()))
 	in("floor", a.floor)
 	in("target", a.target(now))
+	if s := a.steer; s != nil && !(s.Z >= float64(a.min-a.max) && s.Z <= float64(a.max-a.min)) {
+		t.Fatalf("correction %v outside ±%d", s.Z, a.max-a.min)
+	}
 	if e := a.fb.Est; math.IsNaN(e) || e < 0 || e > 1 {
 		t.Fatalf("loss estimate %v", e)
 	}

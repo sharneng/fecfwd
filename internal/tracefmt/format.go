@@ -338,6 +338,7 @@ type Header struct {
 	FEC               string `json:"fec"`                           // -f
 	Target            string `json:"target"`                        // -target, %
 	ShortEps          string `json:"short_eps,omitempty"`           // -shorteps, % (issue #31); empty: off
+	Steer             bool   `json:"steer,omitempty"`               // -steer (issue #82)
 	FixedWireOverhead int    `json:"fixed_wire_overhead,omitempty"` // TUN protection overhead
 	Obfs              bool   `json:"obfs"`                          // -k in use
 	Local             string `json:"local"`                         // this end's socket address
