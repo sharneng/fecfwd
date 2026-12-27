@@ -97,7 +97,7 @@ func FuzzReport(f *testing.F) {
 		return []byte{frReport, typ, n, byte(e >> 8), byte(e), byte(l >> 8), byte(l), byte(u >> 8), byte(u), t, k, mx, gen, seq}
 	}
 	cat := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
-	// config: k, min, max, flags (bit0 -shorteps, bit1 TUN), then with TUN the instance
+	// config: k, min, max, flags (bit0 -shorteps, bit1 TUN, bit2 -steer), then with TUN the instance
 	f.Add([]byte{18, 0, 10, 0})
 	// counters that grow, with loss: m climbs, the floor rises
 	f.Add(cat([]byte{18, 0, 10, 0},
@@ -105,6 +105,11 @@ func FuzzReport(f *testing.F) {
 		rep(0, 0, 200, 30, 10, 0, 0, 0, 0, 0), []byte{frTime, 50},
 		rep(0, 0, 400, 90, 40, 0, 0, 0, 0, 0), []byte{frTime, 50},
 		rep(0, 0, 65000, 9000, 4000, 0, 0, 0, 0, 0)))
+	// -steer: loss that raises the correction, then none
+	f.Add(cat([]byte{18, 0, 10, 4},
+		rep(0, 0, 100, 0, 0, 0, 0, 0, 0, 0), []byte{frTime, 50},
+		rep(0, 0, 400, 90, 40, 0, 0, 0, 0, 0), []byte{frTime, 50},
+		rep(0, 0, 30000, 90, 40, 0, 0, 0, 0, 0)))
 	// -shorteps, counters that wrap, a restart, reports lost (target max)
 	f.Add(cat([]byte{20, 1, 10, 1},
 		rep(0, 0, 65500, 10, 0, 0, 0, 0, 0, 0), []byte{frTime, 50},
@@ -141,6 +146,9 @@ func FuzzReport(f *testing.F) {
 			mn = min(mn, mx)
 			a = newAdapt(k, mn, mx, defaultTarget)
 			a.useShortTable(0.01, fuzzShortTable(k, mx))
+		}
+		if flags&4 != 0 {
+			a.setSteer()
 		}
 		p := &peerTarget{}
 		if flags&2 != 0 {
@@ -308,12 +316,17 @@ type adaptSnap struct {
 	floor      int
 	floorAt    time.Time
 	uAcc, dAcc float64
+	z          float64
 	fb         fm.Feedback
 	short      *shortTable
 }
 
 func snapAdapt(a *adapt) adaptSnap {
-	return adaptSnap{cur: a.cur.Load(), last: a.last.Load(), floor: a.floor, floorAt: a.floorAt,
+	z := 0.0
+	if a.steer != nil {
+		z = a.steer.Z
+	}
+	return adaptSnap{z: z, cur: a.cur.Load(), last: a.last.Load(), floor: a.floor, floorAt: a.floorAt,
 		uAcc: a.uAcc, dAcc: a.dAcc, fb: *a.fb, short: a.short.Load()}
 }
 
@@ -326,6 +339,9 @@ func fuzzAdaptInvariants(t *testing.T, a *adapt, now time.Time) {
 	in("m", int(a.cur.Load()))
 	in("floor", a.floor)
 	in("target", a.target(now))
+	if s := a.steer; s != nil && !(s.Z >= float64(a.min-a.max) && s.Z <= float64(a.max-a.min)) {
+		t.Fatalf("correction %v outside ±%d", s.Z, a.max-a.min)
+	}
 	if e := a.fb.Est; math.IsNaN(e) || e < 0 || e > 1 {
 		t.Fatalf("loss estimate %v", e)
 	}
@@ -498,6 +514,46 @@ func FuzzObfsUnwrap(f *testing.F) {
 		ours := len(inner) >= reportLen && (inner[0] == tData || inner[0] == tParity || inner[0] == tReport || inner[0] == tReportT)
 		if ours && (got != len(inner) || !bytes.Equal(b[:got], inner)) || !ours && got != -1 {
 			t.Fatalf("inner %d (type %#x), padding %d: unwrap gave %d", len(inner), inner[0:min(1, len(inner))], pad, got)
+		}
+	})
+}
+
+// FuzzClassReport feeds class reports (issue #82), valid or not, mixed with loss reports, to a
+// controller with -steer and -shorteps. m, the bounds and the estimate stay within their limits,
+// and so do both corrections, whatever the counters say.
+func FuzzClassReport(f *testing.F) {
+	one := func(c ...byte) []byte { return append([]byte{0, 20, 1, 1}, c...) }
+	f.Add(append(one(0, 1, 2, 3, 4, 5, 6, 7), one(9, 9, 9, 9, 9, 9, 9, 9)...))
+	f.Add(append([]byte{1, 20, 1, 0xff, 0xff, 0, 0xff, 0xff}, one(0xff, 0xff, 0xff, 0, 0, 0, 0, 0)...))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		r := &fuzzIn{b: data}
+		a := newAdapt(20, 0, 10, defaultTarget)
+		a.useShortTable(0.01, fuzzShortTable(20, 10))
+		a.setSteer()
+		now := time.Unix(1_800_000_000, 0)
+		b := make([]byte, reportCLen)
+		var e, l, u int
+		for i := 0; r.more() && i < 400; i++ {
+			op := r.byte()
+			now = now.Add(time.Duration(op>>4) * 100 * time.Millisecond)
+			b[0], b[1] = tReportC, r.byte()
+			b[5], b[9] = r.byte(), r.byte()
+			for j := 10; j < reportCLen; j += 4 {
+				b[j+int(op)%4] = r.byte()
+			}
+			a.countMix(fm.SentBlock{K: int(b[10]) % 21, M: int(b[11]) % 11, Full: b[12]&1 == 0, Alone: b[12]&2 != 0, Floor: int(b[13]) % 11, Max: 10}, now)
+			a.classReport(b, now, nil, 0)
+			if op&1 == 0 {
+				e, l, u = e+int(b[13]), l+int(b[13])/8, u+int(b[13])/16
+				a.report(reportOf(e, l, u), now)
+			}
+			fuzzAdaptInvariants(t, a, now)
+			if z := a.shortSteer.Z; !(math.Abs(z) < 2) {
+				t.Fatalf("short blocks' correction %v", z)
+			}
+			if z := a.steer.Z; !(math.Abs(z) <= 10) {
+				t.Fatalf("full blocks' correction %v", z)
+			}
 		}
 	})
 }

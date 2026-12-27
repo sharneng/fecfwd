@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/binary"
+	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 // decoder's own counters.
 func checkLossReport(t *testing.T, d *decoder) {
 	t.Helper()
+	checkClassCount(t, d)
 	l := &d.rep
 	if l.limit == 0 {
 		return
@@ -33,6 +36,30 @@ func checkLossReport(t *testing.T, d *decoder) {
 		l.late+l.late1 > d.late || l.lateData+max(l.short.late, l.long.late) > d.lateData {
 		t.Fatalf("late: %d of %d lost, %d of %d data, open %d of %d, %+v or %+v of %d; decoder %d, %d", l.late, l.lost,
 			l.lateData, l.unrecovered, l.late1, l.shards, l.short, l.long, l.data, d.late, d.lateData)
+	}
+}
+
+// checkClassCount: the class counters never go below zero, nor above what they are a part of, in
+// what is reported and in what waits for the open run to end.
+func checkClassCount(t *testing.T, d *decoder) {
+	t.Helper()
+	c := &d.cls
+	if c.k == 0 {
+		return
+	}
+	for _, x := range []classTotals{c.n, c.held} {
+		if x[fm.FullLost] > x[fm.FullData] || x[fm.ShortFailed] > x[fm.ShortBlocks] || x[fm.UnkFailed] > x[fm.UnkBlocks] ||
+			x[fm.UnkLost] > x[fm.UnkData] || x[fm.UnkFailed] > x[fm.UnkLost] || x[fm.FullLost]+x[fm.UnkLost] > d.unrecovered {
+			t.Fatalf("class counters %d", x)
+		}
+	}
+	if !d.rep.open && c.held != (classTotals{}) {
+		t.Fatalf("held without an open run: %d", c.held)
+	}
+	for i, v := range c.c {
+		if v != uint32(c.n[i]) {
+			t.Fatalf("counter %d: %d in reports, %d in stats", i, v, c.n[i])
+		}
 	}
 }
 
@@ -297,10 +324,11 @@ func TestLongRunsAllLate(t *testing.T) {
 		k, m int
 		lost []int
 	}
-	runs, counted, saved, open := uint64(0), uint64(0), uint64(0), 0
+	runs, counted, saved, cut, open := uint64(0), uint64(0), uint64(0), uint64(0), 0
 	for range 150 {
 		s := newLossSim(t, 3+r.IntN(8))
 		sent := map[uint32]block{}
+		s.d.cls = newClassCount(20)
 		late := func(seq uint32) {
 			b := sent[seq]
 			for _, i := range b.lost {
@@ -346,11 +374,20 @@ func TestLongRunsAllLate(t *testing.T) {
 		if l.open || l.lost != l.late || l.unrecovered != l.lateData {
 			t.Fatalf("open %v lost %d late %d unrecovered %d late data %d", l.open, l.lost, l.late, l.unrecovered, l.lateData)
 		}
+		// So are the class report's failures, and every block is in it once or left out.
+		c := &s.d.cls.n
+		if c[fm.FullLost]+c[fm.ShortFailed]+c[fm.UnkFailed]+c[fm.UnkLost] != 0 {
+			t.Fatalf("class counters after all arrived: %d", c)
+		}
+		if n := c[fm.FullData]/20 + c[fm.ShortBlocks] + c[fm.UnkBlocks] + c[fm.NClass]; n != 120+2 {
+			t.Fatalf("%d blocks accounted, of %d: %d", n, 122, c)
+		}
+		cut += c[fm.NClass]
 		runs += l.out.runs
 		counted += l.lost
 		saved += l.lateData
 	}
-	if runs < 100 || counted < 1000 || saved < 1000 || open < 100 {
+	if runs < 100 || cut < runs || counted < 1000 || saved < 1000 || open < 100 {
 		t.Fatalf("%d runs left out, %d counted, %d data taken back, %d arrivals with a run open", runs, counted, saved, open)
 	}
 }
@@ -488,6 +525,11 @@ func TestLongRunsLine(t *testing.T) {
 	if s := (longRuns{2, 300, 120}).String(); s != " | long-runs over 50 unreported 2 packets 300 unrecovered 120" {
 		t.Fatalf("%q", s)
 	}
+	defer func(n int) { *fReportClasses = n }(*fReportClasses)
+	*fReportClasses = 20
+	if s := (classTotals{1, 2, 3, 4, 5, 6, 7, 8, 9}).String(); !strings.HasSuffix(s, " unknown-blocks n 5 failed 6 data 7 unrec 8 left-out-blocks n 9") {
+		t.Fatalf("%q", s)
+	}
 	if d := newDecoder(&pool{}); d.rep.limit != 50 || !strings.Contains(d.counts().long.String(), "unreported 0") {
 		t.Fatalf("limit %d", d.rep.limit)
 	}
@@ -516,4 +558,189 @@ func TestLongRunsTraceHeader(t *testing.T) {
 	if len(want) != 0 {
 		t.Errorf("no files for %v", want)
 	}
+}
+
+// The class report leaves out every block that a left-out run cuts, whole, and nothing else.
+func TestLongRunsClasses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		f    func(s *lossSim)
+		// Full blocks and data lost in them, short blocks and those failed, unknown likewise with
+		// their data; without the full, whole blocks around. Then the blocks left out.
+		want [fm.NClass]int
+		out  uint64
+	}{
+		{"short run, full block", func(s *lossSim) { s.block(20, 10, func(i int) bool { return i >= 5 && i < 25 }) },
+			[fm.NClass]int{20, 15}, 0},
+		{"long run, full block", func(s *lossSim) { s.block(20, 10, func(i int) bool { return i >= 5 && i < 26 }) },
+			[fm.NClass]int{}, 1},
+		{"long run over three", func(s *lossSim) {
+			s.block(20, 10, from(29))
+			s.block(20, 10, all)
+			s.block(20, 10, to(1))
+		}, [fm.NClass]int{}, 3},
+		{"short run over three", func(s *lossSim) {
+			s.block(5, 10, from(14))
+			s.block(5, 10, all) // sized like the one before
+			s.block(5, 10, to(1))
+		}, [fm.NClass]int{0, 0, 2, 0, 1, 1, 5, 5}, 0},
+		// Other losses would have broken it too, but how a cut block fares says little: out.
+		{"beside a long run", func(s *lossSim) {
+			s.block(40, 3, func(i int) bool { return i < 21 || i >= 22 && i < 26 })
+		}, [fm.NClass]int{}, 1},
+		// The first run is left out, the second one counts, but reaches into the cut block.
+		{"a long and a short run in a block", func(s *lossSim) {
+			s.block(20, 10, func(i int) bool { return i < 21 || i >= 28 })
+			s.block(20, 10, to(12))
+		}, [fm.NClass]int{20, 12}, 1},
+		{"a short and a long run in a block", func(s *lossSim) {
+			s.block(15, 10, from(23))
+			s.block(20, 10, func(i int) bool { return i < 2 || i >= 5 && i < 28 })
+		}, [fm.NClass]int{0, 0, 1, 0}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newLossSim(t, 10)
+			s.d.cls = newClassCount(20)
+			s.blocks(3, 20, 10)
+			s.settle(20, 10)
+			from := s.seq
+			tc.f(s)
+			n := int(s.seq - from)
+			s.settle(20, 10)
+			got := s.d.cls.n
+			whole := (int(s.seq-from) - n) + 4 // full blocks around, less the last holdBlocks
+			want := classTotals{fm.NClass: tc.out}
+			for i, v := range tc.want {
+				want[i] = uint64(v)
+			}
+			want[fm.FullData] += uint64(20 * whole)
+			if got != want {
+				t.Fatalf("counters %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+// Late packets of a run still open: they count if it does, and not if it is left out.
+func TestLongRunsClassesOpen(t *testing.T) {
+	for _, long := range []bool{false, true} {
+		s := newLossSim(t, 25)
+		s.d.cls = newClassCount(20)
+		s.blocks(3, 20, 25)
+		a := s.seq
+		n := 1
+		if long {
+			n = 2
+		}
+		for range n {
+			s.block(20, 25, all)
+		}
+		s.blocks(holdBlocks-1, 20, 25)
+		s.seq++
+		s.send(s.seq-1, 20, 25, 0)
+		before := s.d.cls.n
+		if c := s.d.cls.held; !s.d.rep.open || c[fm.NClass] != uint64(n) || before[fm.UnkBlocks] != 0 {
+			t.Fatalf("long %v: held %d, reported %d", long, c, before)
+		}
+		s.send(a, 20, 25, 7)
+		checkLossReport(t, s.d)
+		if s.d.cls.held[fm.UnkLost] != uint64(20*n-1) || s.d.cls.n != before {
+			t.Fatalf("long %v: held %d after one arrived", long, s.d.cls.held)
+		}
+		for i := 1; i < 45; i++ {
+			s.send(s.seq-1, 20, 25, i)
+		}
+		s.settle(20, 25)
+		c := s.d.cls.n
+		want := []uint64{1, 1, 20, 19, 0}
+		if long {
+			want = []uint64{0, 0, 0, 0, 2}
+		}
+		if got := c[fm.UnkBlocks:]; !slices.Equal(got, want) {
+			t.Fatalf("long %v: %v, want %v", long, got, want)
+		}
+		s.send(a, 20, 25, 8) // after it ended
+		if d := c[fm.UnkLost] - s.d.cls.n[fm.UnkLost]; d != uint64(2-n) {
+			t.Fatalf("long %v: %d taken back", long, d)
+		}
+	}
+}
+
+func TestLongRunsClassesRestart(t *testing.T) {
+	s := newLossSim(t, 10)
+	s.d.cls = newClassCount(20)
+	s.blocks(3, 20, 10)
+	for range 5 {
+		s.block(20, 10, all)
+	}
+	s.blocks(holdBlocks-1, 20, 10)
+	if s.d.cls.held[fm.UnkBlocks] == 0 {
+		t.Fatal("nothing held")
+	}
+	s.seq += 1 << 20
+	s.blocks(1, 20, 10)
+	if c := s.d.cls; c.held != (classTotals{}) || c.n[fm.UnkBlocks] == 0 || c.n[fm.NClass] != 0 {
+		t.Fatalf("after restart: held %d, counted %d", c.held, c.n)
+	}
+}
+
+// With -peer-max both corrections of -steer ignore an overflow: the parity is that of the line
+// without it, and the blocks that no run cut meet their goals.
+func TestSteerClassesLongRuns(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	run := func(every, lo, hi, peerMax int) classResult {
+		l := classLoop{size: bulkSizes, gap: func() time.Duration { return 5 * time.Millisecond }, ch: randomLoss(0.1),
+			steer: true, cls: 20, peerMax: peerMax, warm: time.Minute, dur: 5 * time.Minute}
+		nr := 0
+		if every > 0 {
+			l.ch, l.inRun = longRunsOn(l.ch, every, lo, hi, &nr)
+		}
+		r := l.run(t, 0.02, 0.02)
+		t.Logf("runs %d-%d, %d, -peer-max %2d: outside runs full lost %.2f%%, short failed %.2f%% | all lost %.2f%%, parity %.0f%%, full m %.1f, Z %.1f, x%.2f (at most %.2f)",
+			lo, hi, nr, peerMax, 100*r.fullLost, 100*r.shortFailed, 100*r.lost, 100*r.parity, r.fullM, r.z, math.Exp(r.zs), math.Exp(r.zsMax))
+		return r
+	}
+	clean, without := run(0, 0, 0, 0), run(5000, 150, 500, 0)
+	if without.parity < 1.5*clean.parity {
+		t.Errorf("without -peer-max the runs don't raise parity: %.0f%%, %.0f%%", 100*without.parity, 100*clean.parity)
+	}
+	long := run(20000, 600, 1500, 25)
+	if math.Abs(long.parity-clean.parity) > 0.08*clean.parity {
+		t.Errorf("parity %.1f%% with long runs and -peer-max, %.1f%% without runs", 100*long.parity, 100*clean.parity)
+	}
+	for _, x := range []float64{long.fullLost, long.shortFailed} {
+		if x < 0.75*0.02 || x > 1.25*0.02 {
+			t.Errorf("outside the long runs: %.2f%%, goal 2%%", 100*x)
+		}
+	}
+	// Of the shorter ones, some begin or end in a small block, or one that showed little, and are
+	// judged too short to leave out (lossReport.end). They still raise parity a little.
+	mid := run(5000, 150, 500, 25)
+	if mid.parity > 1.3*clean.parity {
+		t.Errorf("parity %.1f%% with shorter runs and -peer-max, %.1f%% without runs", 100*mid.parity, 100*clean.parity)
+	}
+	for _, x := range []float64{mid.fullLost, mid.shortFailed} {
+		if x > 1.25*0.02 {
+			t.Errorf("outside the shorter runs: %.2f%%, goal 2%%", 100*x)
+		}
+	}
+}
+
+// longRunsOn adds a run of lo to hi lost packets, about every so many, as an overflow does, and
+// counts them in n. The second function tells whether the last packet was in one.
+func longRunsOn(ch channel, every, lo, hi int, n *int) (channel, func() bool) {
+	left, in := 0, false
+	return func(o float64) bool {
+		if left == 0 && rand.IntN(every) == 0 {
+			left = lo + rand.IntN(hi-lo)
+			*n++
+		}
+		if in = left > 0; in {
+			left--
+			return true
+		}
+		return ch(o)
+	}, func() bool { return in }
 }

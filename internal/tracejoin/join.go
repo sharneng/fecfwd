@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	fm "github.com/sharneng/fecfwd/internal/fecmodel"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
@@ -73,6 +74,12 @@ func Load(paths []string) ([]*Set, error) {
 			}
 			if h := &f.Header; h.PeerMax != s.Header.PeerMax {
 				return nil, fmt.Errorf("%s: part %d has peer_max %d; part %d has %d", f.Path, h.Part, h.PeerMax, s.Header.Part, s.Header.PeerMax)
+			}
+		}
+		// The replay runs one controller over all of a sender's parts.
+		for _, f := range s.Parts[1:] {
+			if h := &f.Header; h.Steer != s.Header.Steer {
+				return nil, fmt.Errorf("%s: part %d has steer %v; part %d has %v", f.Path, h.Part, h.Steer, s.Header.Part, s.Header.Steer)
 			}
 		}
 		sets = append(sets, s)
@@ -429,6 +436,13 @@ type BlockClose struct {
 	K, M, Bound byte
 }
 
+// ClassRx is one received class report, and the sender's mix it was read by.
+type ClassRx struct {
+	At  int64
+	R   fm.ClassReport
+	Mix fm.Mix
+}
+
 // ReportRx is a loss report as the sender received it: when (µs), and its counters (shards
 // expected, lost net of late arrivals, data unrecovered; cumulative, mod 2^16). With a receiver's
 // -peer-max (Result.PeerMax) they leave out its long loss runs, so they are what the controller
@@ -436,6 +450,8 @@ type BlockClose struct {
 type ReportRx struct {
 	At      int64
 	E, L, U uint16
+	Classes []ClassRx // class reports received since the last one, which it acts on (issue #82)
+	Share   uint16    // with -steer: the data share it was judged at, in 1/65535 (0: unknown)
 }
 
 // PeerMax is the receiver's -peer-max while it recorded (issue #22), 0 if off.
@@ -478,6 +494,8 @@ func Join(p Pair, grace int64) *Result {
 	// TX packets, block sizes
 	type bk struct{ k, m int }
 	blocks := map[uint32]bk{}
+	var cr tf.ClassReader
+	var classes []ClassRx
 	fixedK0 := strings.HasSuffix(p.TX.Header.FEC, ":0") && strings.Count(p.TX.Header.FEC, ":") == 1
 	for _, f := range p.TX.Parts {
 		for _, r := range f.Records {
@@ -497,7 +515,12 @@ func Join(p Pair, grace int64) *Result {
 				res.ReportsRx++
 				b := r.Report()
 				res.ReportLog = append(res.ReportLog, ReportRx{At: wall(f, r.Time),
-					E: uint16(b[0])<<8 | uint16(b[1]), L: uint16(b[2])<<8 | uint16(b[3]), U: uint16(b[4])<<8 | uint16(b[5])})
+					E: uint16(b[0])<<8 | uint16(b[1]), L: uint16(b[2])<<8 | uint16(b[3]), U: uint16(b[4])<<8 | uint16(b[5]), Share: r.Len, Classes: classes})
+				classes = nil
+			case tf.KClassRx:
+				if cr.Add(&r) {
+					classes = append(classes, ClassRx{At: wall(f, r.Time), R: fm.ClassReport{K: cr.K, Gen: cr.Gen, Seq: cr.Seq, C: cr.C}, Mix: fm.Mix{Full: cr.Mix[0], Short: cr.Mix[1], NoPar: cr.Mix[2], Up: uint8(cr.Mix[3] >> 8), Down: uint8(cr.Mix[3])}})
+				}
 			case tf.KAdapt:
 				res.Adapts++
 				res.AdaptLog = append(res.AdaptLog, AdaptRx{At: wall(f, r.Time), Old: r.H0, New: r.H1})

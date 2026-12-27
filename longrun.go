@@ -14,6 +14,9 @@ package main
 // format and the sender don't change. The stats line's counters stay complete.
 //
 // A run's shards are held back until a received shard ends it. Until then they are in no report.
+//
+// The class report (classes.go) leaves out every block that such a run cuts, whole: what was lost
+// in the rest of it says little about blocks that nothing cut. The blocks of an open run wait.
 
 import (
 	"flag"
@@ -83,8 +86,26 @@ func newLossReport(peerMax int) lossReport {
 	return lossReport{limit: 2 * peerMax, marks: make([]lossMark, ringSize)}
 }
 
-// block takes an accounted block: n shards charged, got of them seen, and k data packets.
-func (l *lossReport) block(b *block, n, got, k int) {
+// What became of the run open before a block.
+type runEnd byte
+
+const (
+	runCounted runEnd = iota // it ended and counts, or none was open
+	runLeftOut               // it ended and is left out
+	runOpen                  // it goes on
+)
+
+// cut says that an unreported run took shards of accounted block b.
+func (l *lossReport) cut(b *block) bool {
+	return l.limit > 0 && l.marks[b.seq%ringSize].shards != [4]uint64{}
+}
+
+// holds says that accounted block b is in the open run.
+func (l *lossReport) holds(b *block) bool { return l.open && int32(b.seq-l.seq) >= 0 }
+
+// block takes an accounted block: n shards charged, got of them seen, and k data packets. It
+// returns what became of the run open before it.
+func (l *lossReport) block(b *block, n, got, k int) (before runEnd) {
 	if l.limit == 0 {
 		return
 	}
@@ -103,7 +124,7 @@ func (l *lossReport) block(b *block, n, got, k int) {
 		l.shards += uint64(n)
 		l.data += uint64(k)
 		l.short.data += uint64(k)
-		return
+		return runOpen
 	}
 	// Lost shards of b, and those of them that are unrecovered data: beside long runs, and in the
 	// run open at its end. In cut, the data that long runs took.
@@ -122,7 +143,11 @@ func (l *lossReport) block(b *block, n, got, k int) {
 		if l.open {
 			l.n += tail
 			l.shards += uint64(tail)
+			first := l.seq != b.seq
 			if l.end(b, i, size) {
+				if first {
+					before = runLeftOut
+				}
 				cut = cut || tail > 0
 				cutData += tailData
 			} else {
@@ -148,7 +173,7 @@ func (l *lossReport) block(b *block, n, got, k int) {
 		}
 		l.unrecovered += all
 		l.out.data += uint64(cutData)
-		return
+		return before
 	}
 	l.n += tail
 	l.shards += uint64(tail)
@@ -161,6 +186,7 @@ func (l *lossReport) block(b *block, n, got, k int) {
 	if l.long.beside = breaks(beside); l.long.beside {
 		l.long.data = uint64(besideData)
 	}
+	return before
 }
 
 func (l *lossReport) start(seq uint32, idx int) {

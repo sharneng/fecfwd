@@ -32,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	fm "github.com/sharneng/fecfwd/internal/fecmodel"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
@@ -192,6 +193,7 @@ func (t *tracer) newStream(role, kind, local, remote string, session uint64) *st
 		FEC: *fFEC, Target: fmt.Sprint(*fTarget), Obfs: ob != nil, FixedWireOverhead: tunWireOverhead(),
 		Local: local, Remote: remote, Session: session,
 	}}
+	s.hdr.Steer = *fSteer
 	if *fShortEps > 0 {
 		s.hdr.ShortEps = fmt.Sprint(*fShortEps)
 	}
@@ -771,13 +773,26 @@ func (s *stream) traceRx(buf []byte, inner, wireLen int, code byte, at int64) {
 	s.rec(&r, at)
 }
 
-// traceReport records a report packet rep (either type: its six counter bytes) sent (tf.KReportTx) or received.
-func (s *stream) traceReport(kind byte, rep []byte, at int64) {
+// traceReport records a report packet rep (either type: its six counter bytes) sent (tf.KReportTx) or received,
+// with -steer's data share at a received one (adapt.takeShare).
+func (s *stream) traceReport(kind byte, rep []byte, share uint16, at int64) {
 	if s == nil {
 		return
 	}
 	r := tf.PutReport(kind, rep, 0)
+	r.Len = share
 	s.rec(&r, at)
+}
+
+// traceClasses records a class report sent (tf.KClassTx) or received (tf.KClassRx, with the mix it
+// was read by).
+func (s *stream) traceClasses(kind byte, r *fm.ClassReport, x fm.Mix, at int64) {
+	if s == nil {
+		return
+	}
+	for _, rec := range tf.PutClasses(kind, r.K, r.Gen, r.Seq, r.C, [4]uint16{x.Full, x.Short, x.NoPar, uint16(x.Up)<<8 | uint16(x.Down)}) {
+		s.rec(&rec, at)
+	}
 }
 
 // rxCode classifies a decoder.packet call by the counters it moved.

@@ -115,7 +115,7 @@ func (o *obfs) unwrap(buf []byte, n int) int {
 	if inner < 0 {
 		return -1
 	}
-	if t := buf[0]; t != tData && t != tParity && t != tReport && t != tReportT {
+	if t := buf[0]; t != tData && t != tParity && t != tReport && t != tReportT && t != tReportC {
 		return -1 // wrong key, or not ours
 	}
 	return inner

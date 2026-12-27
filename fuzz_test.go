@@ -111,6 +111,7 @@ func FuzzDecoder(f *testing.F) {
 		if cfg&0x20 != 0 {
 			d.rep = newLossReport(1 + int(cache%8)) // -peer-max
 		}
+		d.cls = newClassCount(2 + int(cache%16)) // -report-classes
 		d.cs.maxEntries = int(cache % 5)
 		d.cs.limit = 5000 + int(cache)*300
 		d.cs.build = newWorkBudget(1<<16, 1<<18)

@@ -45,6 +45,7 @@ func joinCtl(files, explicit []string, grace time.Duration, minpar int, warm, qu
 			fmt.Printf("skip %s %s: %v\n", h.Leg, h.Dir, err)
 			continue
 		}
+		cfg.Steer = h.Steer
 		r := tracejoin.Join(p, grace.Microseconds())
 		l := &legRun{h: h, r: r, cfg: cfg, seed: -1, opens: tracejoin.Opens(r)}
 		w := int64(-1)
@@ -78,7 +79,7 @@ func printCheck(l *legRun) {
 			start = fmt.Sprintf("seeded at m %d; NEVER in step for %v", l.seed, time.Duration(c.Quiet)*time.Microsecond)
 		}
 	}
-	fmt.Printf("   controller replay (-f %s -target %s%% -minpar %d -shorteps %s; %s):\n", l.h.FEC, l.h.Target, l.cfg.MinPar, orDash(l.h.ShortEps), start)
+	fmt.Printf("   controller replay (-f %s -target %s%% -minpar %d -shorteps %s%s; %s):\n", l.h.FEC, l.h.Target, l.cfg.MinPar, orDash(l.h.ShortEps), map[bool]string{true: " -steer"}[l.cfg.Steer], start)
 	fmt.Print(peerMaxNote(l.r.PeerMax()))
 	ok := "VALIDATED"
 	if !c.Validated(validShare) {
@@ -132,6 +133,9 @@ const (
 	gateAllX      = 1.5
 	fixedFeedNote = "fixed-feedback estimates: the recorded reports drive the controller, so better repair can't change later unrecovered counts or the burst floor"
 )
+
+// steerNote: why cap and target don't replay other settings on a leg sent with -steer.
+const steerNote = "sent with -steer, which sets parity by the loss left after repair: under the recorded loss another setting's parity would run to a limit"
 
 func pctF(a, b float64) string {
 	if b == 0 {
@@ -332,6 +336,10 @@ func capReplay(files, explicit []string, grace time.Duration, minpar int, warm, 
 		forced := valid(o.forced, 0)
 		forcedReplay(lb, o.episodes, forced)
 
+		if l.cfg.Steer {
+			fmt.Println("   2b skipped: " + steerNote)
+			continue
+		}
 		caps := valid(o.caps, l.cfg.Min)
 		hasCtl := false
 		for _, mx := range caps {

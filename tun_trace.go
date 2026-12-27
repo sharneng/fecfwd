@@ -120,7 +120,7 @@ func (t *tunWireTrace) record(event string, start, end int64, id, seq uint64, in
 	var shard byte
 	switch {
 	case len(inner) == 0:
-	case isReport(inner, len(inner)):
+	case isReport(inner, len(inner)), isClassReport(inner, len(inner)):
 		kind = "report"
 	case len(inner) >= hdrLen && (inner[0] == tData || inner[0] == tParity):
 		kind = "data"

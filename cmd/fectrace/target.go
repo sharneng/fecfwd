@@ -53,6 +53,10 @@ func targetReplay(files, explicit []string, grace time.Duration, minpar int, war
 		if !lb.ok {
 			continue
 		}
+		if l.cfg.Steer {
+			fmt.Println("   skipped: " + steerNote)
+			continue
+		}
 		if err := sweepLeg(lb, o, targets, maxes, tie); err != nil {
 			return fmt.Errorf("%s: %v", l.name(), err)
 		}
