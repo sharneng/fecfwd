@@ -54,6 +54,8 @@ func TestHeaderValidation(t *testing.T) {
 		want string
 	}{
 		{func(h *Header) { h.FixedWireOverhead = -1 }, "fixed_wire_overhead -1"},
+		{func(h *Header) { h.PeerMax = -1 }, "peer_max -1"},
+		{func(h *Header) { h.PeerMax = 255 }, "peer_max 255"},
 		{func(h *Header) { h.FixedWireOverhead = TunWireOverhead + 1 }, "fixed_wire_overhead 41"},
 		{func(h *Header) { h.Dir = "=cmd|' /C calc'!A0" }, "direction"},
 		{func(h *Header) { h.Dir = "up,down" }, "direction"},

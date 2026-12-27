@@ -1212,7 +1212,7 @@ func stats(dec func() (dcount, int)) {
 		c, n := dec()
 		s += decLine(c)
 		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d peer-target accepted %d pending %d rejected %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load(), peerT.accepted.Load(), peerT.pending.Load(), peerT.rejected.Load())
-		s += c.runs.String()
+		s += c.runs.String() + c.long.String()
 		s += c.cls.String()
 		if n >= 0 {
 			s += fmt.Sprintf(" sessions %d session-limited %d session-rate-limited %d", n, ctr.sessionLimited.Load(), ctr.sessionRateLimited.Load())
@@ -1424,6 +1424,9 @@ func main() {
 	if *fShortEps > 0 {
 		// Up to about a second for the largest blocks: here, not in a session's first packet.
 		shortTbl = fm.NewShortTable(k, mmax, *fShortEps/100)
+	}
+	if *fPeerMax < 0 || *fPeerMax >= maxShards {
+		log.Fatalf("-peer-max %d: want 0..%d", *fPeerMax, maxShards-1)
 	}
 	if *fMinPar < -1 || *fMinPar > maxShards {
 		log.Fatalf("-minpar %d: want 0..%d, or -1 for the default", *fMinPar, maxShards)

@@ -20,35 +20,43 @@ type classLoop struct {
 	ch    channel
 	steer bool
 	cls   int // -report-classes at the receiver
-	warm  time.Duration
-	dur   time.Duration
+	// -peer-max there, and whether the last packet was lost in a long run: blocks with such a
+	// packet are left out of fullLost and shortFailed
+	peerMax int
+	inRun   func() bool
+	warm    time.Duration
+	dur     time.Duration
 }
 
 type classResult struct {
 	fullLost, shortFailed, lost float64 // shares: data in full blocks lost, short blocks failed, all data lost
 	parity, shortData, unk      float64 // parity per data packet, short blocks' data share, blocks of unknown size
-	fullM, z, zs                float64
+	fullM, z, zs, zsMax         float64
 	builds                      float64 // codecs built per second
 	noPar                       float64 // share of data sent in short blocks without parity
 }
 
 func (l classLoop) run(t *testing.T, goal, eps float64) (r classResult) {
-	const k, hi, minpar = 20, 25, 2
+	const k, hi, minpar, seq0 = 20, 25, 2, 7
 	defer func(s bool, g float64, c, mp int) { *fSteer, *fTarget, *fReportClasses, *fMinPar = s, g, c, mp }(*fSteer, *fTarget, *fReportClasses, *fMinPar)
 	*fSteer, *fTarget, *fReportClasses, *fMinPar = l.steer, 100*goal, l.cls, minpar
 	c := &clock{time.Unix(1e9, 0)}
 	ep, dp := &pool{}, &pool{}
 	a := adaptFor(k, 0, hi)
 	a.setShortEps(eps)
-	e := newEncoder(k, hi, 7, ep, a)
+	e := newEncoder(k, hi, seq0, ep, a)
 	e.now, e.minpar = c.now, minpar
 	d := newDecoder(dp)
+	d.rep = newLossReport(l.peerMax)
 	// Simulated minutes take seconds, and codecs are built within a budget per second: lift it, and
 	// count what is built.
 	d.cs.build = newWorkBudget(1e9, 1<<61)
 	d.cs.build.updated = time.Now().Add(24 * time.Hour) // no refill: what is spent is what was built
 	credit := d.cs.build.credit
-	type block struct{ k, m, got int }
+	type block struct {
+		k, m, got int
+		cut       bool
+	}
 	var blocks []block
 	var wire [][]byte
 	emit := func(b []byte) {
@@ -87,6 +95,9 @@ func (l classLoop) run(t *testing.T, goal, eps float64) (r classResult) {
 		ep.release()
 		for _, w := range wire {
 			if l.ch(0) {
+				if l.inRun != nil && l.inRun() {
+					blocks[binary.BigEndian.Uint32(w[1:])-seq0].cut = true
+				}
 				continue
 			}
 			x := dp.get()
@@ -118,6 +129,7 @@ func (l classLoop) run(t *testing.T, goal, eps float64) (r classResult) {
 			} else {
 				a.takeShare(c.now())
 				a.report(x.b, c.now())
+				r.zsMax = max(r.zsMax, a.shortSteer.Z)
 			}
 			reports = reports[1:]
 		}
@@ -130,6 +142,9 @@ func (l classLoop) run(t *testing.T, goal, eps float64) (r classResult) {
 		r.lost += lost
 		if b.m == 0 && b.k < k {
 			r.noPar += float64(b.k)
+		}
+		if b.cut {
+			continue
 		}
 		if b.k == k {
 			full += float64(b.k)

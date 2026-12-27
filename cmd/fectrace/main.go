@@ -297,6 +297,30 @@ func dump(files []string) error {
 	return nil
 }
 
+// peerMaxNote says that the recorded reports leave out loss (-peer-max, issue #22): the loss
+// fectrace shows comes from the packets and is complete. Empty if they don't.
+func peerMaxNote(pm int) string {
+	if pm == 0 {
+		return ""
+	}
+	return fmt.Sprintf("   the receiver ran with -peer-max %d: its reports, and so the controller, leave out loss runs over %d packets; loss from packets is complete\n", pm, 2*pm)
+}
+
+// peerMaxOther says which of the maxima to replay the recorded reports don't fit: a receiver set
+// for them would have left out other runs. Empty if none.
+func peerMaxOther(pm int, maxes []int) string {
+	var o []string
+	for _, m := range maxes {
+		if pm != 0 && m != pm {
+			o = append(o, strconv.Itoa(m))
+		}
+	}
+	if o == nil {
+		return ""
+	}
+	return fmt.Sprintf("   NOTE: reports recorded with -peer-max %d; for max %s the receiver would leave out other loss runs, so those replays are approximate\n", pm, strings.Join(o, ", "))
+}
+
 func pct(a, b int) string {
 	if b == 0 {
 		return "-"
@@ -455,6 +479,7 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 			float64(r.MinDelay)/1000, r.DriftPPM, q(0.5), q(0.99), q(0.999), q(1), grace)
 		fmt.Printf("   reports sent %d, received by sender %d, m changes %d; gaps tx %d rx %d\n",
 			r.Reports, r.ReportsRx, r.Adapts, r.TXGaps, r.RXGaps)
+		fmt.Print(peerMaxNote(r.PeerMax()))
 		if stats {
 			fmt.Printf("   %-26s %9s %9s %9s %9s %10s %10s %6s\n", "window (UTC)", "sent", "lost", "unknown", "late", "loss", "unrecov", "run")
 			ws, err := r.Windows(window.Microseconds())

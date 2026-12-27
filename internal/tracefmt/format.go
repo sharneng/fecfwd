@@ -221,6 +221,9 @@ func (h *Header) Validate() error {
 	if h.FixedWireOverhead != 0 && h.FixedWireOverhead != TunWireOverhead {
 		return fmt.Errorf("fixed_wire_overhead %d: want 0 (UDP) or %d (authenticated TUN)", h.FixedWireOverhead, TunWireOverhead)
 	}
+	if h.PeerMax < 0 || h.PeerMax > 254 {
+		return fmt.Errorf("peer_max %d: want 0..254", h.PeerMax)
+	}
 	return nil
 }
 
@@ -390,6 +393,7 @@ type Header struct {
 	Steer             bool   `json:"steer,omitempty"`               // -steer (issue #82)
 	FixedWireOverhead int    `json:"fixed_wire_overhead,omitempty"` // TUN protection overhead
 	Obfs              bool   `json:"obfs"`                          // -k in use
+	PeerMax           int    `json:"peer_max,omitempty"`            // rx: -peer-max (issue #22): the reports sent leave out loss runs over twice this; 0: off
 	Local             string `json:"local"`                         // this end's socket address
 	Remote            string `json:"remote"`                        // the other end: the server (client), or the client addr:port as seen (server)
 	Session           uint64 `json:"session,omitempty"`             // server: session number, unique within the process

@@ -50,64 +50,95 @@ type classCount struct {
 	gen, seq uint32
 	c        [fm.NClass]uint32
 	n        classTotals // the same, for the stats line
+	held     classTotals // of the blocks in an open loss run, with -peer-max (longrun.go); in no report yet
 }
 
-type classTotals [fm.NClass]uint64
+// classTotals is the eight counters, and the blocks that -peer-max left out of them.
+type classTotals [fm.NClass + 1]uint64
 
 func newClassCount(k int) classCount { return classCount{k: k, gen: rand.Uint32()} }
 
-func (c *classCount) count(i int, n int) {
+func (c *classCount) count(i, n int, hold bool) {
+	if hold {
+		c.held[i] += uint64(int64(n))
+		return
+	}
 	c.c[i] += uint32(n)
 	c.n[i] += uint64(int64(n))
 }
 
 // account counts b, just accounted with k data packets, unrec of them lost. A block is full if it
 // had k packets, or its last one arrived; without any parity a smaller one can't be told from a
-// full one that lost its end, nor from a packet sent without parity.
-func (c *classCount) account(b *block, k, unrec int) {
+// full one that lost its end, nor from a packet sent without parity. With -peer-max, hold says that
+// b is in the open loss run, and cut that a run left out took part of it: then it doesn't count.
+func (c *classCount) account(b *block, k, unrec int, hold, cut bool) {
+	b.class = clsNone
 	if c.k == 0 {
 		return
+	}
+	if cut {
+		c.n[fm.NClass]++
+		return
+	}
+	if hold {
+		c.held[fm.NClass]++
 	}
 	fail := min(unrec, 1)
 	b.left = unrec
 	switch {
 	case b.k == c.k || b.k == 0 && b.has(c.k-1) && k == c.k:
 		b.class = clsFull
-		c.count(fm.FullData, k)
-		c.count(fm.FullLost, unrec)
+		c.count(fm.FullData, k, hold)
+		c.count(fm.FullLost, unrec, hold)
 	case b.k > 0 && b.k < c.k:
 		b.class = clsShort
-		c.count(fm.ShortBlocks, 1)
-		c.count(fm.ShortFailed, fail)
+		c.count(fm.ShortBlocks, 1, hold)
+		c.count(fm.ShortFailed, fail, hold)
 	default:
 		b.class = clsUnk
-		c.count(fm.UnkBlocks, 1)
-		c.count(fm.UnkFailed, fail)
-		c.count(fm.UnkData, k)
-		c.count(fm.UnkLost, unrec)
+		c.count(fm.UnkBlocks, 1, hold)
+		c.count(fm.UnkFailed, fail, hold)
+		c.count(fm.UnkData, k, hold)
+		c.count(fm.UnkLost, unrec, hold)
 	}
 }
 
 // late takes back one data packet of b that was charged as lost and arrived after all. The block
-// keeps its class; it no longer counts as failed once all it was charged arrived.
-func (c *classCount) late(b *block) {
-	if b.class == clsNone || b.left == 0 {
+// keeps its class; it no longer counts as failed once all it was charged arrived. hold and cut are
+// as in account, as of now.
+func (c *classCount) late(b *block, hold, cut bool) {
+	if b.class == clsNone || b.left == 0 || cut {
 		return
 	}
 	b.left--
 	switch b.class {
 	case clsFull:
-		c.count(fm.FullLost, -1)
+		c.count(fm.FullLost, -1, hold)
 	case clsShort:
 		if b.left == 0 {
-			c.count(fm.ShortFailed, -1)
+			c.count(fm.ShortFailed, -1, hold)
 		}
 	case clsUnk:
-		c.count(fm.UnkLost, -1)
+		c.count(fm.UnkLost, -1, hold)
 		if b.left == 0 {
-			c.count(fm.UnkFailed, -1)
+			c.count(fm.UnkFailed, -1, hold)
 		}
 	}
+}
+
+// settle takes what became of the loss run whose blocks are held.
+func (c *classCount) settle(e runEnd) {
+	if e == runOpen || c.held[fm.NClass] == 0 {
+		return
+	}
+	if e == runLeftOut {
+		c.n[fm.NClass] += c.held[fm.NClass]
+	} else {
+		for i := range c.c {
+			c.count(i, int(c.held[i]), false)
+		}
+	}
+	c.held = classTotals{}
 }
 
 func (c *classCount) totals() classTotals { return c.n }
@@ -122,8 +153,12 @@ func (t classTotals) String() string {
 	if *fReportClasses == 0 {
 		return ""
 	}
-	return fmt.Sprintf(" | full-blocks data %d unrec %d short-blocks n %d failed %d unknown-blocks n %d failed %d data %d unrec %d",
+	s := fmt.Sprintf(" | full-blocks data %d unrec %d short-blocks n %d failed %d unknown-blocks n %d failed %d data %d unrec %d",
 		t[fm.FullData], t[fm.FullLost], t[fm.ShortBlocks], t[fm.ShortFailed], t[fm.UnkBlocks], t[fm.UnkFailed], t[fm.UnkData], t[fm.UnkLost])
+	if *fPeerMax > 0 {
+		s += fmt.Sprintf(" left-out-blocks n %d", t[fm.NClass])
+	}
+	return s
 }
 
 // buildClasses writes the decoder's next class report into b, records it in rx's trace, and returns its length.

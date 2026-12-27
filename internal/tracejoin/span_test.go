@@ -228,7 +228,11 @@ func TestLoadInconsistentParts(t *testing.T) {
 	if _, err := Load([]string{p0, write("p1b", h)}); err == nil || !strings.Contains(err.Error(), "fixed_wire_overhead") {
 		t.Fatalf("mixed overhead: %v", err)
 	}
-	h.FixedWireOverhead, h.Obfs = 0, true
+	h.FixedWireOverhead, h.PeerMax = 0, 25 // one receiver, one -peer-max (issue #22)
+	if _, err := Load([]string{p0, write("p1d", h)}); err == nil || !strings.Contains(err.Error(), "peer_max 25") {
+		t.Fatalf("peer_max: %v", err)
+	}
+	h.PeerMax, h.Obfs = 0, true
 	if _, err := Load([]string{p0, write("p1c", h)}); err == nil {
 		t.Fatal("mixed -k accepted")
 	}
