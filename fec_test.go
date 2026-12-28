@@ -193,6 +193,32 @@ func TestLateAfterEviction(t *testing.T) {
 	}
 }
 
+// TestShardsOutsideBlock: data shards with an index past the block's end, seen before its parity, are not
+// among the shards received of it. Two of them for one lost shard once took the loss counter below zero.
+func TestShardsOutsideBlock(t *testing.T) {
+	defer func(n int) { *fPeerMax = n }(*fPeerMax)
+	for _, peerMax := range []int{0, 1} {
+		*fPeerMax = peerMax
+		d := newDecoder(&pool{})
+		send := func(fr []byte) {
+			buf := d.p.get()
+			if !d.packet(buf, copy(buf, fr), func([]byte) {}) {
+				d.p.put(buf)
+			}
+			checkLossReport(t, d)
+		}
+		send(dataOf(100, 5, []byte("x")))
+		send(dataOf(100, 6, []byte("x")))
+		send(parityOf(100, 1, 1, 1, []byte{0, 1, 2})) // data shard 0 is lost
+		for s := uint32(101); s <= 100+holdBlocks; s++ {
+			send(dataOf(s, 0, []byte("x")))
+		}
+		if d.expected != 2 || d.lost != 1 {
+			t.Errorf("-peer-max %d: expected %d lost %d, want 2 and 1", peerMax, d.expected, d.lost)
+		}
+	}
+}
+
 // A shard rebuilt with length 0 is refused like an oversized one (issue #70): the decoder never
 // delivers a payload validFrame would refuse. With k=1, m=1 the parity shard is the data shard.
 func TestRebuildEmptyPayload(t *testing.T) {

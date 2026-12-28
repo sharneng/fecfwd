@@ -501,7 +501,16 @@ func (d *decoder) account(b *block) {
 	n, k := b.k+b.m, b.k
 	if got == 0 {
 		n, k = d.lastN, d.lastK // a gap: a whole block lost, sized like the last one
-	} else if k == 0 {
+	} else if k > 0 {
+		// Only shards of the block count as received. A data shard that came before the parity may
+		// have an index past its end, though not from a fecfwd sender.
+		got = 0
+		for i := range n {
+			if b.has(i) {
+				got++
+			}
+		}
+	} else {
 		for i := 3; i >= 0; i-- {
 			if b.seen[i] != 0 {
 				n = i*64 + bits.Len64(b.seen[i])
