@@ -140,6 +140,8 @@ On SIGHUP fecfwd reads the config file and the key files again and takes the cha
 
 **Write a new file and rename it over the old one** (`mv new.conf fecfwd.conf`). If an editor writes in place, fecfwd could read half of the file, and can't always tell. `fecfwd -check` with the same arguments checks the new file first, but doesn't know what needs a restart.
 
+**With systemd,** the service's user must be able to read the config file at every reload, not only at the start. So don't pass the config file as a credential (`LoadCredential=`): that is normally a copy made at the start, and a reload wouldn't see your edits. Key files can be credentials, because a changed key needs a restart anyway.
+
 When the changes apply:
 
 - **`fec`, `target`, `short-target`, `short-min`, `block-timeout`:** from each sender's next block. The measured loss is kept. What adaptive parity has learned to correct is kept within the new limits, but starts again with a new `target`. From fixed to adaptive, parity starts halfway between MIN and MAX.
