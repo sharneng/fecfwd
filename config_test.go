@@ -390,6 +390,12 @@ func TestConfigFile(t *testing.T) {
 	if fmt.Sprint(keys) != fmt.Sprint(want) {
 		t.Errorf("got %v, want %v", keys, want)
 	}
+	for file, want := range map[string]string{"obfs = off  # why": "off", "obfs = file:/x # why": "file:/x", "# why\nobfs = my#key": "my#key", "psk = x # why": "x"} {
+		keys, err := parseConfig("x.conf", []byte(file))
+		if err != nil || keys["obfs"].text+keys["psk"].text != want {
+			t.Errorf("%q: %v, %v", file, keys, err)
+		}
+	}
 	for _, c := range []struct{ file, want string }{
 		{"fec", "want KEY = VALUE"},
 		{"= 1", "unknown key"},
@@ -397,6 +403,9 @@ func TestConfigFile(t *testing.T) {
 		{"fecx = 1", "unknown key"},
 		{"fec =", "fec: the value is empty"},
 		{"fec = # none", "fec: the value is empty"},
+		{"obfs = # none", "obfs: the value is empty"},
+		{"obfs = my #key", "obfs: a key can't have a comment behind it; if the # is part of the key, use file:PATH"},
+		{"\nobfs = key\t# why", "obfs: a key can't have a comment behind it; if the # is part of the key, use file:PATH"},
 		{"\nfec = 20:1\n\nfec = 20:1", "fec is already set in line 2"},
 		{"LOCAL = udp:1", "not a key of the config file: LOCAL is the first argument of the command line"},
 		{"wire = a:1", "not a key of the config file: WIRE is the second argument of the command line"},
@@ -583,7 +592,7 @@ func TestConfigShowsNoSecret(t *testing.T) {
 		var cases [][]string // the file's text, then the arguments
 		ends := []string{"udp::1", "a:2"}
 		add := func(file string, args ...string) { cases = append(cases, append([]string{file}, args...)) }
-		for _, f := range []string{m, m + " = 1", "= " + m, "fec " + m, "-k = " + m, "wire = " + m, "fec = 2:1\nfec = " + m, "psk = " + m, "obfs = " + m + "\nobfs = " + m, "psk = file:" + m, "psk = file:/" + m, "obfs = file:" + m, "drop = " + m} {
+		for _, f := range []string{m, m + " = 1", "= " + m, "fec " + m, "-k = " + m, "wire = " + m, "fec = 2:1\nfec = " + m, "psk = " + m, "obfs = " + m + "\nobfs = " + m, "psk = file:" + m, "psk = file:/" + m, "obfs = file:" + m, "obfs = " + m + " #" + m, "drop = " + m} {
 			add(f, append(ends, "-config", conf)...)
 			add(f, append(tun, "-config", conf)...)
 		}
