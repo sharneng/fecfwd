@@ -528,7 +528,9 @@ func (l *loader) tunnel() {
 	}
 	public, err := ecdh.X25519().NewPublicKey(peer)
 	if err == nil {
-		_, err = private.ECDH(public) // refuses a peer key that gives all zeros
+		var shared []byte
+		shared, err = private.ECDH(public) // refuses a peer key that gives all zeros
+		clear(shared)
 	}
 	own := private.PublicKey().Bytes()
 	switch {
