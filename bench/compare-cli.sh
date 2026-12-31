@@ -187,7 +187,8 @@ CASES
 wait
 # -status's temporary file, the DNS server that was asked, and the options ignored since issue #93
 norm() { sed 's/\/\.x\.[0-9][0-9]*/\/.x.N/; s/\(lookup [^ ]*\) on [^ ]*: /\1: /
-	/^  -\(peer-max\|report-classes\|report-target\)/{n;d;}; /: ignored, the loss reports/d' "$1"; }
+	/^  -peer-max/{n;d;}; /^  -report-classes/{n;d;}; /^  -report-target/{n;d;}
+	/: ignored, the loss reports/d' "$1"; }
 bad=0
 check() { # WANT GOT: compare two results
 	for f in code out err files; do
