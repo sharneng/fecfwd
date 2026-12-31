@@ -48,8 +48,6 @@ type plainOptions struct {
 	peerMax         int
 	reportClasses   int
 	reportTarget    bool
-	gso, wireGSO    bool // as asked for; gsoOn says whether the kernel can
-	gsoLimit        int
 	pipeProf        bool
 	paceObs         bool
 	status          string
@@ -72,6 +70,8 @@ type rawOptions struct {
 	key, keyFile                string
 	maxPkt, minPar              int
 	pipeline, pipelineTx        string
+	gso, wireGSO                bool
+	gsoLimit                    int
 	pace                        string
 	paceDelay                   time.Duration
 	paceBurst, paceMax          int
@@ -90,6 +90,7 @@ type settings struct {
 	size           sizes        // from -maxpkt and, with -tun, -tun-path-mtu
 	pipeline       int          // stages of the decode direction, 1: off
 	pipelineTx     int          // stages of the encode direction, 1: off
+	gsoTx, gsoRx   int          // most packets per GSO group to the wire and to local WireGuard, 1: off; gsoOn: the kernel can
 	pace           *pace.Config // nil: off
 	key            string       // the obfuscation key itself, from -k, -kfile or the preshared key; "": off
 	tunAllow       []netip.Prefix
@@ -237,6 +238,12 @@ func (o *rawOptions) validate() (*settings, error) {
 	}
 	if (o.gso || o.wireGSO) && (o.gsoLimit < 2 || o.gsoLimit > 64) {
 		return nil, fmt.Errorf("-gso-limit %d: want 2..64", o.gsoLimit)
+	}
+	if s.gsoTx, s.gsoRx = 1, 1; o.wireGSO {
+		s.gsoTx = o.gsoLimit
+	}
+	if o.gso {
+		s.gsoRx = o.gsoLimit
 	}
 	if s.pipeline > 1 && !o.client && o.tun == "" {
 		return nil, fmt.Errorf("-pipeline %s: client only (-c) for now", o.pipeline)

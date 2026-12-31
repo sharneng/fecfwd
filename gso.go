@@ -38,11 +38,11 @@ var gctr struct {
 // startGSO asks the kernel whether it has what -gso or -wire-gso needs. -gso fails without it;
 // -wire-gso then does ordinary sends.
 func startGSO() error {
-	if !conf.gso && !conf.wireGSO {
+	if conf.gsoRx == 1 && conf.gsoTx == 1 {
 		return nil
 	}
 	if err := gsoProbe(); err != nil {
-		if conf.gso {
+		if conf.gsoRx > 1 {
 			return fmt.Errorf("-gso: %v", err)
 		}
 		log.Printf("-wire-gso unavailable: %v; using ordinary UDP sends", err)
@@ -55,8 +55,8 @@ func startGSO() error {
 // newLocalWriter is the writer towards local WireGuard: with -gso, through a gsoWriter.
 func newLocalWriter(s sock) *writer {
 	w := newWriter(s, nil)
-	if conf.gso && gsoOn && w.mmsg {
-		w.bw = newGSOWriter(w.bw, conf.gsoLimit)
+	if conf.gsoRx > 1 && gsoOn && w.mmsg {
+		w.bw = newGSOWriter(w.bw, conf.gsoRx)
 	}
 	return w
 }

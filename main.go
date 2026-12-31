@@ -415,16 +415,16 @@ func (w *writer) drop() {
 // wireGSO sets up -wire-gso on an encode loop's wire writer: its sends go through a gsoWriter
 // and, with -k, its padding is chosen per run (issue #52).
 func wireGSO(w *writer) {
-	if !conf.wireGSO || !gsoOn || !w.mmsg {
+	if conf.gsoTx == 1 || !gsoOn || !w.mmsg {
 		return
 	}
 	if w.obfuscates() {
-		w.run = newPadRun(conf.gsoLimit, w.authOvh)
+		w.run = newPadRun(conf.gsoTx, w.authOvh)
 	}
 	if aw, ok := w.bw.(*tunWireWriter); ok {
-		aw.bw = newGSOWriter(aw.bw, conf.gsoLimit)
+		aw.bw = newGSOWriter(aw.bw, conf.gsoTx)
 	} else {
-		w.bw = newGSOWriter(w.bw, conf.gsoLimit)
+		w.bw = newGSOWriter(w.bw, conf.gsoTx)
 	}
 }
 
