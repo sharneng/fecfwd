@@ -1402,7 +1402,7 @@ func (c *config) bothEnds() string {
 	if obfs == "derived" {
 		obfs = "derived from psk"
 	}
-	return fmt.Sprintf("the same at both ends: mtu %s, %sobfs %s", c.shown("mtu"), cipher, obfs)
+	return fmt.Sprintf("must match at both ends: mtu %s, %sobfs %s", c.shown("mtu"), cipher, obfs)
 }
 
 // logStart logs what runs. WIRE is shown as the address in use, because the command line may only

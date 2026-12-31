@@ -555,7 +555,7 @@ func TestConfigBothEnds(t *testing.T) {
 		cfg, err := loadLine(dir, c.args, c.file)
 		if err != nil {
 			t.Errorf("%s: %v", c.args, err)
-		} else if got := cfg.bothEnds(); got != "the same at both ends: "+c.want {
+		} else if got := cfg.bothEnds(); got != "must match at both ends: "+c.want {
 			t.Errorf("%s %q: %q", c.args, c.file, got)
 		}
 	}
