@@ -218,7 +218,7 @@ func TestTunObfsNoFixedBytes(t *testing.T) {
 // packet opens. The trace's wire length formula and the pacer's charge cover the real size.
 func TestTunObfsWriterGSO(t *testing.T) {
 	defer func(a *tunTransport, o *obfs, on bool) { tunAuth, ob, gsoOn = a, o, on }(tunAuth, ob, gsoOn)
-	t.Cleanup(setConf(func(s *settings) { s.wireGSO = true }))
+	t.Cleanup(setConf(func(s *settings) { s.gsoTx = 64 }))
 	p := newTunObfsPeers(t, tunGCM)
 	p.handshake(t)
 	tunAuth, ob = p.c, p.c.ob

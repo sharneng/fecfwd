@@ -13,7 +13,7 @@ import (
 // session's socket to WireGuard).
 func TestGSOLoopback(t *testing.T) {
 	defer func(on bool) { gsoOn = on }(gsoOn)
-	t.Cleanup(setConf(func(s *settings) { s.gso = true }))
+	t.Cleanup(setConf(func(s *settings) { s.gsoRx = 64 }))
 	if err := startGSO(); err != nil {
 		t.Skipf("no UDP_SEGMENT here: %v", err)
 	}

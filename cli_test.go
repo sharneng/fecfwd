@@ -46,7 +46,7 @@ func runMain(t *testing.T, args ...string) (code int, stdout, stderr string) {
 }
 
 // tunTestKeys writes both ends' keys into dir: c.private, c.public, s.private, s.public, psk.
-func tunTestKeys(t *testing.T, dir string) {
+func tunTestKeys(t testing.TB, dir string) {
 	t.Helper()
 	write := func(name string, b []byte) {
 		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {

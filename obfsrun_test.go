@@ -219,16 +219,17 @@ func TestWireGSOSetup(t *testing.T) {
 	o := newObfs("test key")
 	for _, c := range []struct {
 		name          string
-		flag, on      bool
+		gsoTx         int
+		on            bool
 		ob            *obfs
 		run, grouping bool
 	}{
-		{"-k -wire-gso", true, true, o, true, true},
-		{"-wire-gso", true, true, nil, false, true},
-		{"-k, probe failed", true, false, o, false, false},
-		{"-k", false, true, o, false, false},
+		{"-k -wire-gso", 64, true, o, true, true},
+		{"-wire-gso", 64, true, nil, false, true},
+		{"-k, probe failed", 64, false, o, false, false},
+		{"-k", 1, true, o, false, false},
 	} {
-		setConf(func(s *settings) { s.wireGSO = c.flag })
+		setConf(func(s *settings) { s.gsoTx = c.gsoTx })
 		gsoOn = c.on
 		w := newWriter(sock{}, c.ob)
 		w.mmsg = true
