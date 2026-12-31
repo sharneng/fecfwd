@@ -378,7 +378,7 @@ func TestReportTClientPath(t *testing.T) {
 		}
 		freshPeer(t)
 		a := newAdapt(20, 0, 20, defaultTarget)
-		x := &rxPath{d: newDecoder(&pool{}), a: a, rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), ra: from, server: unmapped(from)}
+		x := &rxPath{d: newDecoder(&pool{}), c: controlOf(a), rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), ra: from, server: unmapped(from)}
 		x.rw.bw = discard{}
 		send := func(rep []byte, now time.Time) {
 			buf := make([]byte, bufSize)
@@ -417,13 +417,13 @@ func TestReportTClientPath(t *testing.T) {
 // offers the target to the process-wide peer target.
 func TestReportTServerPath(t *testing.T) {
 	freshPeer(t)
-	s := &session{a: newAdapt(20, 0, 20, defaultTarget), d: newDecoder(&pool{})}
+	s := &session{c: controlOf(newAdapt(20, 0, 20, defaultTarget)), d: newDecoder(&pool{})}
 	t0 := time.Unix(2e9, 0)
 	for i, rep := range [][]byte{reportOf(10, 0, 0), metaReport(20, 0, 0, 2, 20, 20, 9, 1), metaReport(30, 0, 0, 2, 20, 20, 9, 2)} {
 		now := t0.Add(time.Duration(i) * reportEvery)
 		s.active.Store(0)
 		s.takeReport(rep, len(rep), now, 0)
-		if s.a.last.Load() != now.UnixNano() || s.active.Load() == 0 {
+		if s.c.a.last.Load() != now.UnixNano() || s.active.Load() == 0 {
 			t.Fatalf("report %d not applied", i)
 		}
 	}
@@ -447,7 +447,7 @@ func TestReportTTunPath(t *testing.T) {
 			t.Fatal("client does not know the hub's instance")
 		}
 		a := newAdapt(20, 0, 20, defaultTarget)
-		x := &rxPath{d: newDecoder(&pool{}), a: a, rw: newWriter(sock{}, nil), rb: make([]byte, reportMax)}
+		x := &rxPath{d: newDecoder(&pool{}), c: controlOf(a), rw: newWriter(sock{}, nil), rb: make([]byte, reportMax)}
 		x.rw.bw = discard{}
 		send := func(rep []byte, now time.Time) {
 			cap := &tunBatchCapture{limit: 1}
@@ -536,7 +536,7 @@ func TestReportSmallMaxpkt(t *testing.T) {
 		}
 		freshPeer(t)
 		a := newAdapt(20, 0, 20, defaultTarget)
-		x := &rxPath{d: newDecoder(&pool{}), a: a, rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), ra: from, server: unmapped(from)}
+		x := &rxPath{d: newDecoder(&pool{}), c: controlOf(a), rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), ra: from, server: unmapped(from)}
 		x.rw.bw = discard{}
 		wire := func(p []byte) ([]byte, int) {
 			buf := make([]byte, bufSize)
@@ -592,10 +592,10 @@ func TestPeerTargetZeroIdentity(t *testing.T) {
 	peerT.follow(0xA)
 	recv(0xA, 0, 1, t0)
 	wantHidden(t, "TUN sequence 0")
-	s := &session{a: newAdapt(20, 0, 20, defaultTarget), d: newDecoder(&pool{})}
+	s := &session{c: controlOf(newAdapt(20, 0, 20, defaultTarget)), d: newDecoder(&pool{})}
 	b := metaReport(10, 0, 0, 1, 20, 20, 0, 0)
 	s.takeReport(b, len(b), t0, 0)
-	if s.a.last.Load() != t0.UnixNano() {
+	if s.c.a.last.Load() != t0.UnixNano() {
 		t.Fatal("counters of a report with invalid identity not applied")
 	}
 }

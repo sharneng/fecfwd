@@ -71,16 +71,21 @@ type config struct {
 	debug       map[string]value
 	warnings    []string
 	secretFile  string // the config file, if a secret is in it
+	cmd         *command
+	file        map[string]value // the config file's keys, also those that the command line overrides
 }
 
 // loader validates a command. The first error stays in err, and the ones after it don't count.
 type loader struct {
 	*config
-	cmd *command
-	err error
+	prev *config // a reload: the configuration before it
+	err  error
 }
 
-func (c *command) load() (*config, error) {
+func (c *command) load() (*config, error) { return c.reload(nil) }
+
+// reload is load for a process that runs with prev already: the address in WIRE's file stays.
+func (c *command) reload(prev *config) (*config, error) {
 	var file map[string]value
 	if c.configFile.text != "" {
 		var err error
@@ -88,12 +93,12 @@ func (c *command) load() (*config, error) {
 			return nil, err
 		}
 	}
-	return c.with(file)
+	return c.with(file, prev)
 }
 
 // with validates the command together with the config file's keys.
-func (c *command) with(file map[string]value) (*config, error) {
-	l := &loader{cmd: c, config: &config{settings: &settings{}, local: c.local, wire: c.wire, keys: map[string]value{}, debug: c.debug}}
+func (c *command) with(file map[string]value, prev *config) (*config, error) {
+	l := &loader{prev: prev, config: &config{settings: &settings{}, local: c.local, wire: c.wire, keys: map[string]value{}, debug: c.debug, cmd: c, file: file}}
 	for k, v := range file {
 		l.keys[k] = v
 		if keyNamed(k).literal(v.text) {
@@ -176,7 +181,9 @@ func (l *loader) ends() {
 
 	l.wireAddr = l.wire.text
 	what := "want HOST:PORT, with an IPv4 address or a name and a port number"
-	if path, ok := strings.CutPrefix(l.wire.text, "file:"); ok {
+	if path, ok := strings.CutPrefix(l.wire.text, "file:"); ok && l.prev != nil {
+		l.wireAddr = l.prev.wireAddr
+	} else if ok {
 		switch {
 		case s.server:
 			wire("file: is only for a client: a server's address doesn't change")
@@ -748,5 +755,7 @@ func (l *loader) limits() {
 	s.maxSessions, s.maxSessionsIP = total, per
 	s.sessionRate, s.sessionBurst = defaultSessionRate, total
 	// Packets held for repair: 1 MiB for each session, and enough for a few busy ones.
-	s.serverRXBytes = max(total, 32) << 20
+	s.serverRXBytes = repairBytes(total)
 }
+
+func repairBytes(sessions int) int { return max(sessions, 32) << 20 }

@@ -415,7 +415,7 @@ func TestClassReportTun(t *testing.T) {
 		a.setShortEps(0.02)
 		a.setSteer()
 		up := &tunBatchCapture{limit: 1 << 30}
-		x := &rxPath{d: newDecoder(&pool{}), a: a, rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), cb: make([]byte, reportCLen), ra: p.cAddr}
+		x := &rxPath{d: newDecoder(&pool{}), c: controlOf(a), rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), cb: make([]byte, reportCLen), ra: p.cAddr}
 		x.rw.bw = &tunWireWriter{t: p.c, bw: up, ob: p.c.ob}
 		send := func(b []byte, now time.Time) {
 			cap := &tunBatchCapture{limit: 1}

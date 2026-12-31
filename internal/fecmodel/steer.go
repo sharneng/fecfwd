@@ -53,7 +53,20 @@ func (s *Steer) Next(model int, data, unrec float64, now time.Time) int {
 	if float64(model) >= s.avg+steerRise {
 		z = max(z, 0)
 	}
-	return max(s.Min, min(s.Max, int(math.Floor(float64(model)+z+0.5))))
+	return clampM(s, float64(model)+z)
+}
+
+// Limit changes m's limits, with the correction kept within them, and returns m for model, what the
+// loss model picks within the new ones.
+func (s *Steer) Limit(min, max, model int) int {
+	s.Min, s.Max = min, max
+	s.Z = math.Max(float64(min-model), math.Min(s.Z, float64(max-model)))
+	s.avg = math.Max(float64(min), math.Min(s.avg, float64(max)))
+	return clampM(s, float64(model)+s.Z)
+}
+
+func clampM(s *Steer, m float64) int {
+	return max(s.Min, min(s.Max, int(math.Floor(m+0.5))))
 }
 
 // Share is the data packets' share of the shards sent lately (over about shareTau), which turns a

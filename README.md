@@ -126,7 +126,29 @@ For WireGuard over `udp:`, its own MTU can be at most 32 less than the payload. 
 
 **What the start fixes and what it doesn't.** Every wrong setting stops fecfwd with exit status 1 and a message. These don't stop it: a kernel without segmentation offload (`gso` is logged, and packets go out one by one), a socket buffer that Linux capped, and a status file that can't be written.
 
-**Signals.** SIGHUP and SIGUSR1 are only logged, as "not supported yet". SIGTERM and SIGINT end fecfwd.
+**Signals.** SIGHUP reloads the config file, see below. SIGTERM and SIGINT end fecfwd. SIGUSR1 is only logged, as "not supported yet".
+
+### Live reload: SIGHUP
+
+On SIGHUP fecfwd reads the config file and the key files again and takes the changes while traffic goes on (issue #95). Sessions stay.
+
+- **Live:** `fec` MIN and MAX, also between fixed and adaptive; `target`, `short-target`, `short-min`, `block-timeout`, `log-interval`, `tun-allow`, `pace` and `max-sessions`.
+- **Only with a restart:** K in `fec` and every other key, also when only the content of a key file changed.
+- **All or nothing.** If something is wrong, or a change needs a restart, nothing changes and the log says why. Otherwise one line lists each change, e.g. `reload: fec 20:0:20 -> 20:0:25`.
+- **The command line still wins.** The line warns about a changed key that has no effect because of it.
+- `LOCAL`, `WIRE` and `-s` stay, and a `WIRE` file isn't read again. Both ends can be reloaded in any order: no live key must match at the other end.
+
+**Write a new file and rename it over the old one** (`mv new.conf fecfwd.conf`). If an editor writes in place, fecfwd could read half of the file, and can't always tell. `fecfwd -check` with the same arguments checks the new file first, but doesn't know what needs a restart.
+
+**With systemd,** the service's user must be able to read the config file at every reload, not only at the start. So don't pass the config file as a credential (`LoadCredential=`): that is normally a copy made at the start, and a reload wouldn't see your edits. Key files can be credentials, because a changed key needs a restart anyway.
+
+When the changes apply:
+
+- **`fec`, `target`, `short-target`, `short-min`, `block-timeout`:** from each sender's next block. The measured loss is kept. What adaptive parity has learned to correct is kept within the new limits, but starts again with a new `target`. From fixed to adaptive, parity starts halfway between MIN and MAX.
+- **`pace`:** before the next send. Queued packets stay in order, and those over the new limits go out at once; with `off`, that is the whole queue.
+- **`max-sessions`:** a lower limit closes no session. New clients wait until enough are gone.
+- **`tun-allow`:** from the next batch of received packets.
+- **A trace** goes on in new files if a setting in its header changed, see [Packet traces](#packet-traces-trace--legdir). If those can't be created, the reload is refused.
 
 **Debug switches** can change or go away in any version:
 
@@ -456,6 +478,7 @@ For measuring a path's loss and replaying it against other FEC settings (issue #
 
 - LEG labels the leg on both ends' files so they can be paired; give both ends the same name. It can't contain a `:`.
 - Recording never blocks forwarding: records go into a process-wide buffer (`trace-buf`, default 2 MiB) written out by one goroutine every 2 s. If the buffer is full, records are dropped and a `gap` event says how many and for how long. Below `trace-min-free` (default 1 GiB) free in DIR, tracing suspends and later resumes (`suspend`/`resume` events). Gap and resume events carry the interval they cover, even across the hourly file change. A file proves recording only up to its `close` or `part-end` record, or up to the next file's start when the writer vouches in that file's header that it wrote every record of the previous one (`prev_records`, the count) and the previous file still holds exactly that many whole records (a truncated copy gets no such credit). A file the writer failed to write (create or write error) is abandoned with neither, so it proves nothing past its last record on disk, and the stream moves on to a new file. `join` never judges a packet outside the proven coverage. SIGTERM and SIGINT flush and close the files.
+- A [reload](#live-reload-sighup) that changes `fec`, `target`, `short-target` or (with `-debug pace-obs`) `pace` starts a new **series** of each stream, because `fectrace` replays a stream with one set of settings. `ls` shows it as a stream of its own, with `/r1`, `/r2`, ... after its ID. A packet is in the series that its block was made with, also if it waited in the pacer, and block numbers go on. The receiving end changes series on its own reloads only, so one TX series can pair with several RX series. The replays treat a later series like a trace that starts mid-session. Pacer observations go on once the pacer is idle with full credit.
 - Cost: no allocations; one clock read per send call or receive batch, not per packet. Per record, ~9 ns sent / ~12 ns received on an M-series Mac, ~81 / ~135 ns on a GL-MT5000 (Cortex-A53). End to end on the MT5000 at 100 Mbit/s (~14k packets/s each way), tracing adds about 1 point of a core to each end (encoder 44.5 → 45.7 %, decoder 31.7 → 32.5 %). Off (no `trace`): nothing measurable.
 
 `fectrace` (`go install github.com/sharneng/fecfwd/cmd/fectrace@latest`) reads them:

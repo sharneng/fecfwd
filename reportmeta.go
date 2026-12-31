@@ -62,26 +62,27 @@ func reportGen() uint64 {
 }
 
 // processTarget is status-file par_target at wall: the highest target across live encode loops
-// (adaptive; max with none), or the fixed m.
-func processTarget(wall time.Time) int {
+// (adaptive; max with none), or the fixed m. It is within g's limits, also for a sender that
+// hasn't taken g yet.
+func processTarget(g *generation, wall time.Time) int {
 	senders.Lock()
 	defer senders.Unlock()
-	return parTargetLocked(wall)
+	return parTargetLocked(g, wall)
 }
 
 // parTargetLocked is processTarget with senders held.
-func parTargetLocked(wall time.Time) int {
-	t, any := conf.max, false
-	if !conf.adaptive {
+func parTargetLocked(g *generation, wall time.Time) int {
+	t, any := g.max, false
+	if !g.adaptive {
 		return t
 	}
 	for s := range senders.set {
-		if s.a == nil {
+		if s.c == nil {
 			continue
 		}
 		// The highest across sessions: the status line and the shaper class are per process,
 		// and each server session has its own controller.
-		if v := s.a.target(wall); !any || v > t {
+		if v := s.c.target(g, wall); !any || v > t {
 			t, any = v, true
 		}
 	}
@@ -92,7 +93,8 @@ func parTargetLocked(wall time.Time) int {
 // report is built, not when the batch that triggered it was read.
 func buildReport(d *decoder, b []byte, now time.Time) int {
 	d.encodeReport(b)
-	return putTarget(b, processTarget(now), conf.k, conf.max, reportGen(), rtSend.seq.Add(1))
+	g := live()
+	return putTarget(b, processTarget(g, now), g.k, g.max, reportGen(), rtSend.seq.Add(1))
 }
 
 // putTarget turns the tReport in b[:reportLen] into a tReportT with this metadata.

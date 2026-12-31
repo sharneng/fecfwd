@@ -53,7 +53,7 @@ func loadLine(dir, line, file string) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.with(keys)
+	return c.with(keys, nil)
 }
 
 const (
@@ -555,7 +555,7 @@ func TestConfigBothEnds(t *testing.T) {
 		cfg, err := loadLine(dir, c.args, c.file)
 		if err != nil {
 			t.Errorf("%s: %v", c.args, err)
-		} else if got := cfg.bothEnds(); got != "the same at both ends: "+c.want {
+		} else if got := cfg.bothEnds(); got != "must match at both ends: "+c.want {
 			t.Errorf("%s %q: %q", c.args, c.file, got)
 		}
 	}
@@ -746,7 +746,7 @@ largest UDP payload from the local program: 1444 bytes; if it is WireGuard, its 
 func TestConfigHasNoEffect(t *testing.T) {
 	dir := configDir(t)
 	globals := func() []any {
-		return []any{conf, tunAuth, ob, trc, pm, gsoOn, shortTbl == nil, maxPayload, maxInner, maxRecv, bufSize}
+		return []any{conf, tunAuth, ob, trc, pm, gsoOn, live(), maxPayload, maxInner, maxRecv, bufSize}
 	}
 	before := globals()
 	for _, a := range []string{udpClient, udpServer, tunClient, tunServer} {
@@ -804,7 +804,7 @@ func FuzzConfigFile(f *testing.F) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s, err := c.with(keys)
+			s, err := c.with(keys, nil)
 			if err != nil {
 				checkInputError(t, err)
 				continue

@@ -127,6 +127,31 @@ func New(c Config) *Pacer {
 	return &Pacer{c: c, tokens: c.Burst, lastT: math.MinInt64, q: make([]item, 64)}
 }
 
+// Set changes the setting at now. The queue stays as it is, and the credit is cut to the new burst.
+func (p *Pacer) Set(c Config, now int64) {
+	p.refill(now)
+	p.c = c
+	p.tokens = math.Min(p.tokens, c.Burst)
+}
+
+// Drain takes everything off the queue, for good, and returns how many packets that is.
+func (p *Pacer) Drain(now int64) int {
+	k := p.n
+	for p.n > 0 {
+		p.pop(now)
+	}
+	return k
+}
+
+// Idle says whether the pacer is as New makes it: nothing queued, and full credit at now.
+func (p *Pacer) Idle(now int64) bool {
+	if p.n > 0 {
+		return false
+	}
+	p.refill(now)
+	return p.tokens >= p.c.Burst
+}
+
 // Len is the number of queued packets; Bytes their total size.
 func (p *Pacer) Len() int   { return p.n }
 func (p *Pacer) Bytes() int { return p.bytes }

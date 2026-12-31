@@ -33,7 +33,7 @@ func txRun(t *testing.T, mode, count int, slow bool) [][]byte {
 	sink.SetReadBuffer(16 << 20)
 	done := make(chan struct{})
 	go func() {
-		encodeLoop(newSock(src), newSock(out), func() net.Addr { return sink.LocalAddr() }, 20, 10, nil, nil, nil, nil)
+		encodeLoop(newSock(src), newSock(out), func() net.Addr { return sink.LocalAddr() }, newControl(fixedGen(20, 10, 10), nil), nil, nil)
 		close(done)
 	}()
 	var got [][]byte
@@ -199,7 +199,7 @@ func TestTxPipeReapDropsQueued(t *testing.T) {
 		src.SetReadBuffer(16 << 20)
 		stop, done := make(chan struct{}), make(chan struct{})
 		go func() {
-			encodeLoop(newSock(src), newSock(out), func() net.Addr { return sink.LocalAddr() }, 20, 10, nil, nil, nil, stop)
+			encodeLoop(newSock(src), newSock(out), func() net.Addr { return sink.LocalAddr() }, newControl(fixedGen(20, 10, 10), nil), nil, stop)
 			close(done)
 		}()
 		pkt := bytes.Repeat([]byte{7}, 1000)

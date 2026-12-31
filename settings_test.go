@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"net"
 	"strings"
 	"testing"
@@ -12,8 +13,36 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
-	conf = c.settings
+	useConf(c.settings)
 }
+
+func useConf(s *settings) {
+	conf = s
+	commitMu.Lock()
+	defer commitMu.Unlock()
+	publish(newGeneration(s, live()))
+}
+
+// fixedGen is a generation with the current settings but this parity, which no reload replaces.
+func fixedGen(k, min, max int) *generation {
+	s := *live().settings
+	s.k, s.min, s.max, s.adaptive = k, min, max, min < max
+	g := newGeneration(&s, live())
+	g.n = math.MaxUint64
+	return g
+}
+
+// adaptiveGen is a generation with fec 20:0:20 and what change adds.
+func adaptiveGen(change func(*settings)) *generation {
+	s := *fixedGen(20, 0, 20).settings
+	change(&s)
+	return newGeneration(&s, live())
+}
+
+func adaptFor(k, min, max int) *adapt { return fixedGen(k, min, max).newAdapt() }
+
+// controlOf is the sender's side with controller a (nil: fixed parity).
+func controlOf(a *adapt) *control { return &control{g: live(), a: a} }
 
 // setConf makes a changed copy of the settings current. The function it returns puts the ones
 // before it back: a test passes it to t.Cleanup, a helper that changes settings only while it runs
@@ -22,8 +51,8 @@ func setConf(change func(*settings)) (restore func()) {
 	old := conf
 	c := *old
 	change(&c)
-	conf = &c
-	return func() { conf = old }
+	useConf(&c)
+	return func() { useConf(old) }
 }
 
 // An address without a name is resolved once, by the validation, to what start would get; names

@@ -2,4 +2,6 @@
 
 package main
 
-func ignoreSignals() {}
+import "os"
+
+func signals() <-chan os.Signal { return nil }

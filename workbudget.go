@@ -22,6 +22,12 @@ func newWorkBudget(rate, burst int) workBudget {
 	return workBudget{interval: interval, capacity: capacity, credit: capacity}
 }
 
+// resize changes the burst, and cuts the credit to it.
+func (b *workBudget) resize(burst int) {
+	b.capacity = b.interval * time.Duration(burst)
+	b.credit = min(b.credit, b.capacity)
+}
+
 func (b *workBudget) take(now time.Time, units int) bool {
 	if b.updated.IsZero() {
 		b.updated = now

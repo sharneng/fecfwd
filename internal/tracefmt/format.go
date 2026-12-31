@@ -144,6 +144,10 @@ const (
 	EvPaceClip = 9  // a pace observation (A = its kind) was taken before this file's base: lost, not clamped; analysis stops here
 	EvPaceMark = 10 // the stats line's tick, seen by the encode loop: A = the online late counter (all loops, mod 2^32), B = paced-loop registration generation, H0 = paced loops registered (capped at 255)
 
+	// A reload changed a setting in the header, so the stream's next series goes on (Header.Series):
+	EvReload   = 12 // TX streams: blocks from number A on are in series B. This one goes on until its queued packets are sent
+	EvPaceStop = 13 // -debug pace-obs: no pace observation follows in this series, because the pacer's setting changed or the next series began
+
 	EvPeerMax = 11 // RX streams (issue #93): long loss runs that begin from here on are left out of the reports sent if they are over twice A (0: none is). B counts these events in the stream, from 1: a step over 1 is a change that wasn't recorded
 )
 
@@ -403,7 +407,11 @@ type Header struct {
 	Local             string      `json:"local"`             // this end's socket address
 	Remote            string      `json:"remote"`            // the other end: the server (client), or the client addr:port as seen (server)
 	Session           uint64      `json:"session,omitempty"` // server: session number, unique within the process
-	Part              int         `json:"part"`              // 0, 1, ...: files of one stream, in order
+	// Series is 0 for the stream a session starts with. A reload that changes a setting in this header
+	// ends that and starts the next: a stream of its own, whose file is created before the change. What
+	// it records begins with its open event.
+	Series int `json:"series,omitempty"`
+	Part   int `json:"part"` // 0, 1, ...: files of one stream, in order
 	// PrevRecords, if not 0: the writer wrote every record of part Part-1, this many, before
 	// creating this file. A copy of that part holding exactly this many whole records proves
 	// recording up to this file's base (gaps and suspensions aside) even if its part-end event
@@ -431,7 +439,11 @@ func (h *Header) StreamID() string {
 	if h.Session != 0 {
 		id += fmt.Sprintf("/s%d", h.Session)
 	}
-	return id + "/" + h.Stream
+	id += "/" + h.Stream
+	if h.Series != 0 {
+		id += fmt.Sprintf("/r%d", h.Series)
+	}
+	return id
 }
 
 // EncodeHeader returns the file prefix: magic, length, JSON.
@@ -599,6 +611,10 @@ func EventName(e byte) string {
 		return "pace-mark"
 	case EvPeerMax:
 		return "peer-max"
+	case EvReload:
+		return "reload"
+	case EvPaceStop:
+		return "pace-stop"
 	}
 	return fmt.Sprintf("event-%d", e)
 }

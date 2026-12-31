@@ -206,13 +206,20 @@ func TestRunningClient(t *testing.T) {
 	const failure = " | status-file: can't write"
 	wait("packet at the server", flows)
 	wait("failure in the summary line", func() bool { return strings.Contains(last(), failure) })
-	for sig, text := range map[os.Signal]string{syscall.SIGHUP: "SIGHUP: reading the config file again is not supported yet", testSIGUSR1: "SIGUSR1: moving to another address is not supported yet"} {
+	for sig, text := range map[os.Signal]string{syscall.SIGHUP: "reload: nothing changed", testSIGUSR1: "SIGUSR1: moving to another address is not supported yet"} {
 		if err := cmd.Process.Signal(sig); err != nil {
 			t.Fatal(err)
 		}
 		wait(text, logged(text))
 	}
 	wait("packet after the signals", flows)
+	// The failing status file doesn't stop a reload, and has its values later.
+	if err := replaceFile(conf, "obfs = "+marker+"\nlog-interval = 100ms\nstatus-file = "+statusDir+"/st\nfec = 2:0:3\ntarget = 2\n"); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Process.Signal(syscall.SIGHUP)
+	wait("reload", logged("reload: fec 2:0:1 -> 2:0:3\n"))
+	wait("packet after the reload", flows)
 
 	if err := os.Mkdir(statusDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -220,10 +227,10 @@ func TestRunningClient(t *testing.T) {
 	wait("later success", logged("status-file: writing again"))
 	wait("summary line without the failure", func() bool { l := last(); return strings.HasPrefix(l, "in ") && !strings.Contains(l, failure) })
 	b, err := os.ReadFile(filepath.Join(statusDir, "st"))
-	if err != nil || !strings.Contains(string(b), " wire="+server.LocalAddr().String()) {
+	if err != nil || !strings.Contains(string(b), " wire="+server.LocalAddr().String()) || !strings.Contains(string(b), " par_max=3") {
 		t.Errorf("status %q, %v", b, err)
 	}
-	for _, want := range []string{"client: LOCAL udp:" + local.String() + ", WIRE " + server.LocalAddr().String() + "\n", "the same at both ends: mtu not set, obfs set\n", "fec 2:0:1, target 2% on average, short-target 2%\n"} {
+	for _, want := range []string{"client: LOCAL udp:" + local.String() + ", WIRE " + server.LocalAddr().String() + "\n", "must match at both ends: mtu not set, obfs set\n", "fec 2:0:1, target 2% on average, short-target 2%\n"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("no %q in the log", want)
 		}

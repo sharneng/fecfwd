@@ -228,6 +228,8 @@ type encoder struct {
 	// emitEps, if set, emits the parity packets a block carries only because of short-target
 	// (issue #40), instead of the emit flush is given.
 	emitEps func([]byte)
+	timeout time.Duration // block-timeout, for the encode loop
+	renew   func()        // called before a block opens: takes new settings, if any (nil: never)
 }
 
 func newEncoder(k, m int, seq uint32, p *pool, a *adapt) *encoder {
@@ -241,13 +243,24 @@ func newEncoder(k, m int, seq uint32, p *pool, a *adapt) *encoder {
 	if a != nil {
 		mx = a.max
 	}
-	return &encoder{k: k, m: m, bk: k, a: a, now: time.Now, seq: seq, data: make([][]byte, k), tmp: make([][]byte, k+mx), cs: codecs{}, p: p}
+	return &encoder{k: k, m: m, bk: k, a: a, now: time.Now, seq: seq, data: make([][]byte, k), tmp: make([][]byte, k+mx), cs: codecs{}, p: p, timeout: live().timeout}
+}
+
+// use changes the settings to generation g's, with its controller a. Only between two blocks: the
+// numbers go on.
+func (e *encoder) use(g *generation, a *adapt) {
+	n := newEncoder(g.k, g.max, e.seq, e.p, a)
+	e.k, e.m, e.bk, e.a, e.data, e.tmp = n.k, n.m, n.bk, n.a, n.data, n.tmp
+	e.minpar, e.timeout = g.minPar, g.timeout
 }
 
 // add takes a buffer whose payload (n bytes) sits at buf[hdrLen:], fills in the header,
 // emits the data packet and keeps the buffer for the block's parity.
 func (e *encoder) add(buf []byte, n int, emit func([]byte)) {
 	if e.n == 0 {
+		if e.renew != nil {
+			e.renew()
+		}
 		e.opened = e.now()
 		if e.a != nil {
 			// Adaptive: a block that will get no parity is one packet (see newEncoder).

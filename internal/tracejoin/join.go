@@ -30,11 +30,84 @@ type Set struct {
 	Parts  []*tf.File
 }
 
+// opened is when the set begins to record: with its first file, or for a later series, whose file is
+// created before the reload, with its open event (ok false: never).
+func (s *Set) opened() (at int64, ok bool) {
+	f := s.Parts[0]
+	if f.Header.Series == 0 || f.Header.Part != 0 {
+		return f.Header.BaseWallNS / 1000, true
+	}
+	for _, f := range s.Parts {
+		for i := range f.Records {
+			if r := &f.Records[i]; r.Kind == tf.KEvent && r.Idx == tf.EvOpen {
+				return wall(f, r.Time), true
+			}
+		}
+	}
+	return f.Header.BaseWallNS / 1000, false
+}
+
+// blocks is a TX set's part of its session's block numbers: from from, if first, and before to, if
+// last. Another series has the others.
+type blocks struct {
+	from, to    uint32
+	first, last bool
+}
+
+func (s *Set) blocks() (b blocks) {
+	for _, f := range s.Parts {
+		for i := range f.Records {
+			switch r := &f.Records[i]; {
+			case r.Kind != tf.KEvent:
+			case r.Idx == tf.EvOpen && s.Header.Series > 0:
+				b.from, b.first = r.A(), true
+			case r.Idx == tf.EvReload:
+				b.to, b.last = r.A(), true
+			}
+		}
+	}
+	return
+}
+
+func (b *blocks) has(seq uint32) bool {
+	return !(b.first && int32(seq-b.from) < 0) && !(b.last && int32(seq-b.to) >= 0)
+}
+
+// StreamOf is the ID of set s without its series: what one direction of one session recorded.
+func StreamOf(s *Set) string {
+	h := s.Header
+	h.Series = 0
+	return h.StreamID()
+}
+
+// JoinSeries puts the series of each stream together as one set, for what doesn't depend on the
+// settings that a reload changes.
+func JoinSeries(sets []*Set) []*Set {
+	by := map[string]*Set{}
+	var out []*Set
+	for _, s := range sets {
+		id := StreamOf(s)
+		if by[id] == nil {
+			by[id] = &Set{ID: id}
+			out = append(out, by[id])
+		}
+		by[id].Parts = append(by[id].Parts, s.Parts...)
+	}
+	for _, s := range out {
+		sort.SliceStable(s.Parts, func(i, j int) bool {
+			a, b := &s.Parts[i].Header, &s.Parts[j].Header
+			return a.Series < b.Series || a.Series == b.Series && a.Part < b.Part
+		})
+		s.Header = s.Parts[0].Header
+	}
+	return out
+}
+
 func (s *Set) Kind() string { return s.Header.Stream }
 
 // Span is the wall-clock interval the set covers, µs.
 func (s *Set) Span() (from, to int64) {
-	from = s.Parts[0].Header.BaseWallNS / 1000
+	from, _ = s.opened()
 	to = from
 	for _, iv := range s.Coverage() {
 		to = max(to, iv.To)
@@ -136,6 +209,11 @@ func (s *Set) Coverage() []Interval {
 		}
 		cov = append(cov, Interval{from, to})
 	}
+	if at, ok := s.opened(); !ok {
+		return nil
+	} else if at > s.Parts[0].Header.BaseWallNS/1000 {
+		holes = append(holes, Interval{math.MinInt64, at})
+	}
 	return subtract(merge(cov), merge(holes))
 }
 
@@ -231,13 +309,14 @@ func (k keySet) has(x uint64) bool {
 // coverage is the share of rx's packet records, within tx's span, whose ID is in tk.
 func coverage(rx *Set, tx *Set, tk keySet) float64 {
 	from, to := tx.Span()
+	mine := tx.blocks()
 	n, hit := 0, 0
 	for _, f := range rx.Parts {
 		for _, r := range f.Records {
 			if r.Kind != tf.KRxData && r.Kind != tf.KRxParity {
 				continue
 			}
-			if t := wall(f, r.Time); t < from || t > to+60e6 {
+			if t := wall(f, r.Time); t < from || t > to+60e6 || !mine.has(r.Seq) {
 				continue
 			}
 			n++
@@ -322,7 +401,7 @@ func MakePairs(sets []*Set, explicit []string) ([]Pair, []Problem, error) {
 			continue
 		}
 		var tried, ok []string
-		var best Pair
+		var best []Pair
 		for _, tx := range sets {
 			h, rh := tx.Header, rx.Header
 			if tx.Kind() != "tx" || h.Leg != rh.Leg || h.Dir != rh.Dir || h.Role == rh.Role || !overlap(tx, rx) {
@@ -331,13 +410,17 @@ func MakePairs(sets []*Set, explicit []string) ([]Pair, []Problem, error) {
 			tried = append(tried, tx.ID)
 			if c := coverage(rx, tx, tk(tx)); c >= MinCoverage {
 				ok = append(ok, tx.ID)
-				best = Pair{TX: tx, RX: rx, Coverage: c}
+				best = append(best, Pair{TX: tx, RX: rx, Coverage: c})
 			}
 		}
-		switch len(ok) {
-		case 1:
-			pairs = append(pairs, best)
-		case 0:
+		one := true // one stream sent it, if in several series
+		for _, p := range best {
+			one = one && StreamOf(p.TX) == StreamOf(best[0].TX)
+		}
+		switch {
+		case len(ok) > 0 && one:
+			pairs = append(pairs, best...)
+		case len(ok) == 0:
 			r := "no TX set of the same leg and direction overlaps it"
 			if len(tried) > 0 {
 				r = fmt.Sprintf("no candidate reaches %.0f%% ID coverage", 100*MinCoverage)
@@ -530,6 +613,7 @@ func Join(p Pair, grace int64) *Result {
 
 	// RX packets, in arrival order, with lateness as the decoder would judge it.
 	var rx []rxPkt
+	mine := p.TX.blocks()
 	var top uint32
 	started := false
 	for _, f := range p.RX.Parts {
@@ -550,6 +634,9 @@ func Join(p Pair, grace int64) *Result {
 					top = r.Seq // a sender restart far behind: the decoder follows it
 				} else if d <= -holdBlocks {
 					late = true
+				}
+				if !mine.has(r.Seq) {
+					continue
 				}
 				rx = append(rx, rxPkt{key: key(r.Seq, r.Idx), t: wall(f, r.Time), late: late, stale: stale, ok: true})
 			case tf.KRxOther:

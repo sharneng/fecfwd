@@ -101,10 +101,21 @@ type adapt struct {
 // unrecovered loss above target (bursts) raises a floor. With setSteer, the measured unrecovered
 // loss corrects m both ways instead.
 func newAdapt(k, min, max int, target float64) *adapt {
-	a := &adapt{k: k, min: min, max: max, goal: target, pmax: make([]float64, max+1), floor: min}
-	for m := 0; m <= max; m++ {
-		a.pmax[m] = maxLoss(k, m, target)
+	return newAdaptWith(k, min, max, target, lossTable(k, max, target))
+}
+
+// lossTable is adapt.pmax.
+func lossTable(k, max int, target float64) []float64 {
+	p := make([]float64, max+1)
+	for m := range p {
+		p[m] = maxLoss(k, m, target)
 	}
+	return p
+}
+
+// newAdaptWith is newAdapt with its table, which is read-only: senders share it.
+func newAdaptWith(k, min, max int, target float64, pmax []float64) *adapt {
+	a := &adapt{k: k, min: min, max: max, goal: target, pmax: pmax, floor: min}
 	// Start halfway between min and max (rounded up), as if the loss were what that m is sized
 	// for: from there m rises within a few reports if the path needs more, or decays as before.
 	// Until the first report arrives, target() still sends max (the peer may be an old version).
@@ -112,6 +123,59 @@ func newAdapt(k, min, max int, target float64) *adapt {
 	a.cur.Store(int32(mid))
 	a.fb = fm.NewFeedback(a.pmax[mid])
 	return a
+}
+
+// newAdapt is a sender's controller with these settings; nil: fixed parity.
+func (g *generation) newAdapt() *adapt {
+	if !g.adaptive {
+		return nil
+	}
+	a := newAdaptWith(g.k, g.min, g.max, g.target/100, g.pmax)
+	a.useShortTable(g.shortEps/100, g.short)
+	if g.steer {
+		a.setSteer()
+	}
+	return a
+}
+
+// renew is the controller that goes on from a with g's settings. What a measured stays: the loss
+// estimate, the counters the next reports are compared with, and what was sent lately. The
+// corrections stay too, within the new limits, but begin again with a new target, and the short
+// blocks' also with a new short-target. Encode goroutine only, with control.mu held.
+func (a *adapt) renew(g *generation) *adapt {
+	b := g.newAdapt()
+	if a == nil || b == nil {
+		return b
+	}
+	b.fb, b.classes, b.share, b.shareQ, b.mixCount = a.fb, a.classes, a.share, a.shareQ, a.mixCount
+	b.sentData, b.sentShards = a.sentData, a.sentShards
+	b.sent.Store(a.sent.Load())
+	b.mix.Store(a.mix.Load())
+	b.last.Store(a.last.Load())
+
+	m := b.pick(b.fb.Est)
+	same := a.goal == b.goal && (a.steer == nil) == (b.steer == nil)
+	if same && b.steer != nil {
+		*b.steer = *a.steer
+		m = b.steer.Limit(b.min, b.max, m)
+	} else if same {
+		b.floor, b.floorAt, b.uAcc, b.dAcc = max(b.min, min(b.max, a.floor)), a.floorAt, a.uAcc, a.dAcc
+		m = max(m, b.floor)
+	}
+	b.cur.Store(int32(m))
+	if same && a.eps == b.eps {
+		b.shortSteer.Z = a.shortSteer.Z
+	}
+	if b.eps > 0 && b.fb.Valid() {
+		// As of the last report, which is what it rests on.
+		at := time.Unix(0, b.last.Load())
+		own, p := b.steer != nil && b.classes.Fresh(at), b.fb.Est
+		if own {
+			p = b.shortSteer.Loss(p)
+		}
+		b.publishShort(p, own, at)
+	}
+	return b
 }
 
 // setSteer turns on steering. Call before the adapt is in use.

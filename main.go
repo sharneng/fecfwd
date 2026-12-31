@@ -32,7 +32,6 @@ import (
 
 	"golang.org/x/net/ipv4"
 
-	fm "github.com/sharneng/fecfwd/internal/fecmodel"
 	"github.com/sharneng/fecfwd/internal/pace"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
@@ -429,16 +428,17 @@ func wireGSO(w *writer) {
 // encodeLoop reads plain packets from src, encodes, and writes them to dst towards *to.
 // acceptSrc, if set, checks the source of a valid local payload before it is encoded.
 // The client uses this to authorize or learn WireGuard's local endpoint.
-// tx, if set, records what is sent (trace).
+// c is the sender's controller and trace, for its first generation.
 //
 // stop, if set, is closed by the server's reaper before it closes src: with pipeline tx,
 // nothing more is sent after it, and what is queued is dropped.
-func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, acceptSrc func(net.Addr) bool, tx *stream, stop <-chan struct{}) {
+func encodeLoop(src, dst sock, to func() net.Addr, c *control, acceptSrc func(net.Addr) bool, stop <-chan struct{}) {
 	p := &pool{}
 	seq := rand.Uint32()
-	e := newEncoder(k, m, seq, p, a)
+	tx := c.tx // only this goroutine changes it
+	e := newEncoder(c.g.k, c.g.max, seq, p, c.a)
+	e.use(c.g, c.a)
 	e.tr = tx
-	e.minpar = conf.minPar
 	tx.event(tf.EvOpen, seq, 0)
 	w := newWriter(dst, ob)
 	wireGSO(w)
@@ -450,18 +450,31 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, acceptSrc
 		w = tp.capture()
 	}
 	w.trace(tx)
-	snd := newSender(w, p)
-	snd.a = a
+	snd := newSenderWith(w, p, c.g)
+	snd.c = c
 	register(snd)
 	defer unregister(snd)
 	x := &encPath{e: e, snd: snd, to: to, acceptSrc: acceptSrc}
 	x.emit = func(b []byte) { snd.push(b, x.addr) }
 	e.emitEps = func(b []byte) { snd.pushEps(b, x.addr) }
+	e.renew = x.renew
 	if tp != nil {
 		tp.run(x)
 		return
 	}
 	x.inline(src, newReader(src, hdrLen), p, nil, nil)
+}
+
+// renew takes the current generation for the block that is about to open.
+func (x *encPath) renew() {
+	g, c := live(), x.snd.c
+	if g.n <= c.g.n {
+		return
+	}
+	c.advance(g, x.e.seq)
+	x.e.use(g, c.a)
+	x.e.tr = c.tx
+	x.snd.follow(c.tx)
 }
 
 // encPath is an encode loop's state and steps: the inline loop and pipeline tx's encoding
@@ -480,7 +493,7 @@ type encPath struct {
 func (x *encPath) deadline() time.Time {
 	var dl time.Time
 	if x.e.n > 0 {
-		dl = x.e.opened.Add(conf.timeout)
+		dl = x.e.opened.Add(x.e.timeout)
 	}
 	if t, ok := x.snd.next(); ok && (dl.IsZero() || t.Before(dl)) {
 		dl = t
@@ -492,7 +505,7 @@ func (x *encPath) deadline() time.Time {
 // is due.
 func (x *encPath) idle() {
 	x.addr = x.to()
-	if (x.addr != nil || tunAuth != nil) && x.e.n > 0 && time.Since(x.e.opened) >= conf.timeout {
+	if (x.addr != nil || tunAuth != nil) && x.e.n > 0 && time.Since(x.e.opened) >= x.e.timeout {
 		x.e.flush(x.emit)
 		ctr.flushed.Add(1)
 	}
@@ -543,7 +556,7 @@ func (x *encPath) batch(msgs []ipv4.Message, bufs [][]byte, n int, take func(i i
 		enc++
 	}
 	ctr.enc.Add(enc)
-	if e.n > 0 && time.Since(e.opened) >= conf.timeout {
+	if e.n > 0 && time.Since(e.opened) >= e.timeout {
 		e.flush(x.emit)
 		ctr.flushed.Add(1)
 	}
@@ -628,7 +641,7 @@ func lossy() bool {
 
 // ------------------------------------------------------------ client
 
-func client(la, ra *net.UDPAddr, k, mmin, mmax int, configuredPeer *net.UDPAddr) {
+func client(la, ra *net.UDPAddr, configuredPeer *net.UDPAddr) {
 	var local sock
 	var wireAddr *net.UDPAddr
 	if conf.tun != "" {
@@ -654,8 +667,10 @@ func client(la, ra *net.UDPAddr, k, mmin, mmax int, configuredPeer *net.UDPAddr)
 	if conf.tun != "" && conf.server {
 		role = "server"
 	}
-	txs := trc.newStream(role, "tx", addrString(rc.LocalAddr()), ra.String(), 0)
+	commitMu.Lock()
+	c := newControl(live(), trc.newStream(role, "tx", addrString(rc.LocalAddr()), ra.String(), 0))
 	rxs := trc.newStream(role, "rx", addrString(rc.LocalAddr()), ra.String(), 0)
+	commitMu.Unlock()
 	rxs.event(tf.EvOpen, 0, 0)
 
 	peer := newLocalPeer(configuredPeer)
@@ -664,18 +679,14 @@ func client(la, ra *net.UDPAddr, k, mmin, mmax int, configuredPeer *net.UDPAddr)
 		peer.addr.Store(ra) // fixed TUN destination; its device writer ignores the address
 		acceptSrc = nil     // TUN has no UDP sender to learn or authorize
 	}
-	a := adaptFor(k, mmin, mmax)
-	if a != nil {
-		a.tr = txs
-	}
 	toPeer := func() net.Addr { return ra }
 	if tunAuth != nil {
 		toPeer = tunAuth.endpoint
 	}
-	go encodeLoop(local, remote, toPeer, k, mmax, a, acceptSrc, txs, nil)
+	go encodeLoop(local, remote, toPeer, c, acceptSrc, nil)
 
 	// decode: server -> local WireGuard
-	x := &rxPath{rxs: rxs, txs: txs, a: a, rw: newWriter(remote, ob), rb: make([]byte, reportMax), cb: make([]byte, reportCLen), ra: ra, server: server}
+	x := &rxPath{rxs: rxs, c: c, rw: newWriter(remote, ob), rb: make([]byte, reportMax), cb: make([]byte, reportCLen), ra: ra, server: server}
 	p := &pool{}
 	var sp *spool
 	if conf.pipeline > 1 {
@@ -751,10 +762,10 @@ func client(la, ra *net.UDPAddr, k, mmin, mmax int, configuredPeer *net.UDPAddr)
 // the reports it sends back. The inline loop and the pipeline rx decoder share it.
 type rxPath struct {
 	d           *decoder
-	rxs, txs    *stream
-	a           *adapt
-	rw          *writer // reports back to the server
-	rb, cb      []byte  // report buffers
+	rxs         *stream
+	c           *control // the sender's side: takes the peer's reports
+	rw          *writer  // reports back to the server
+	rb, cb      []byte   // report buffers
 	lastRep     time.Time
 	tunInstance uint64
 	ra          *net.UDPAddr
@@ -767,9 +778,11 @@ type rxPath struct {
 // the decoder keeps bufs[i] (the caller must not reuse it). A false return from took stops
 // the batch once ownership of that input is settled.
 func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow int64, out func([]byte), took func(i int, kept bool) bool) {
-	d, rxs := x.d, x.rxs
+	d := x.d
 	got := false
 	x.mu.Lock()
+	x.rxs = d.follow(live(), x.rxs) // the trace, between two batches
+	rxs := x.rxs
 	d.tick(now, tnow)
 	for i := range msgs {
 		msg := &msgs[i]
@@ -795,9 +808,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 			if x.tunInstance != instance {
 				if x.tunInstance != 0 {
 					d.restart()
-					if x.a != nil {
-						x.a.restartPeer()
-					}
+					x.c.restartPeer()
 				}
 				x.tunInstance = instance
 				d.followPeer(instance)
@@ -806,16 +817,13 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 		}
 		if isReport(bufs[i], ln) {
 			ctr.reports.Add(1)
-			x.txs.traceReport(tf.KReportRx, bufs[i], x.a.takeShare(now), tnow)
-			if x.a != nil {
-				x.a.report(bufs[i], now)
-			}
+			x.c.report(bufs[i], now, tnow)
 			d.peerReport(bufs[i], ln, now)
 			peerT.report(bufs[i], ln, now)
 			continue
 		}
 		if isClassReport(bufs[i], ln) {
-			x.a.classReport(bufs[i], now, x.txs, tnow)
+			x.c.classReport(bufs[i], now, tnow)
 			continue
 		}
 		ctr.in.Add(1)
@@ -854,31 +862,33 @@ type session struct {
 	w       *writer
 	out     func([]byte)
 	d       *decoder
-	a       *adapt // nil: fixed FEC
+	c       *control
 	peer    *net.UDPAddr
 	lastRep time.Time
 	got     bool          // packets decoded since the last report
 	active  atomic.Int64  // unix seconds of the last packet either way (unixNow)
 	done    chan struct{} // closed when the encode loop has ended (the socket was closed)
 	stop    chan struct{} // closed by the reaper, before it closes the socket
-	tx, rx  *stream       // trace: what this session sends, and receives (nil: off)
+	rx      *stream       // trace: what this session receives (nil: off)
+	tracks  [2]*track     // its traces, for closing
 }
 
 // newSession starts a session for the client at peer on its own socket c towards WireGuard:
-// its encode loop sends what WireGuard sends to c FEC-encoded to peer through pub.
-func newSession(c *net.UDPConn, pub sock, p *pool, peer *net.UDPAddr, k, mmin, mmax int) *session {
-	s := &session{local: newSock(c), d: newDecoder(p), a: adaptFor(k, mmin, mmax), peer: peer, done: make(chan struct{}), stop: make(chan struct{})}
+// its encode loop sends what WireGuard sends to c FEC-encoded to peer through pub. g is its
+// first settings.
+func newSession(c *net.UDPConn, pub sock, p *pool, peer *net.UDPAddr, g *generation) *session {
+	s := &session{local: newSock(c), d: newDecoder(p), peer: peer, done: make(chan struct{}), stop: make(chan struct{})}
+	var tx *stream
 	if trc != nil {
 		id := trc.session.Add(1)
 		la := addrString(pub.c.LocalAddr())
-		s.tx = trc.newStream("server", "tx", la, peer.String(), id)
+		tx = trc.newStream("server", "tx", la, peer.String(), id)
 		s.rx = trc.newStream("server", "rx", la, peer.String(), id)
 		s.rx.event(tf.EvOpen, 0, 0)
 		s.d.peer.tr = s.rx
-		if s.a != nil {
-			s.a.tr = s.tx
-		}
+		s.tracks = [2]*track{tx.trackOf(), s.rx.trackOf()}
 	}
+	s.c = newControl(g, tx)
 	s.w = newLocalWriter(s.local)
 	sw := s.w
 	s.out = func(b []byte) { sw.add(b, nil) }
@@ -887,7 +897,7 @@ func newSession(c *net.UDPConn, pub sock, p *pool, peer *net.UDPAddr, k, mmin, m
 		// WireGuard sending to the client keeps the session too (a stream the client only
 		// receives). A client that re-dialled gets a new session, and WireGuard, roaming to
 		// its socket, stops sending to the old one, which then expires.
-		encodeLoop(s.local, pub, func() net.Addr { return peer }, k, mmax, s.a, func(net.Addr) bool { s.touch(); return true }, s.tx, s.stop)
+		encodeLoop(s.local, pub, func() net.Addr { return peer }, s.c, func(net.Addr) bool { s.touch(); return true }, s.stop)
 		close(s.done)
 	}()
 	return s
@@ -915,17 +925,39 @@ type sessionTable struct {
 	limit, perIP int
 	attempts     workBudget
 	closed       dcount
+	g            *generation    // whose limits these are
+	receive      *receiveBudget // the server's; nil: none
 }
 
 func newSessionTable(limit, perIP, rate, burst int) *sessionTable {
 	return &sessionTable{live: make(map[netip.AddrPort]*session), closing: make(map[netip.AddrPort]<-chan struct{}),
 		byIP: make(map[netip.Addr]int), limit: limit, perIP: perIP,
-		attempts: newWorkBudget(rate, burst)}
+		attempts: newWorkBudget(rate, burst), g: live()}
+}
+
+// adopt takes the current limits. No session is closed for a lower one: new clients wait until
+// enough are gone.
+func (t *sessionTable) adopt() {
+	if g := live(); g.n > t.g.n {
+		t.g = g
+		t.limit, t.perIP = g.maxSessions, g.maxSessionsIP
+		t.attempts.resize(g.sessionBurst)
+		t.budget()
+	}
+}
+
+// budget sets the memory for repair: enough for every session allowed or open. It bounds only what
+// is stored from now on.
+func (t *sessionTable) budget() {
+	if t.receive != nil {
+		t.receive.limit = max(t.g.serverRXBytes, repairBytes(len(t.live)+len(t.closing))) / bufSize
+	}
 }
 
 func (t *sessionTable) add(ap netip.AddrPort, s *session) {
 	t.live[ap] = s
 	t.byIP[ap.Addr()]++
+	t.budget()
 }
 
 // collectClosed releases admission slots only after the worker has ended.
@@ -942,6 +974,7 @@ func (t *sessionTable) collectClosed() {
 		default:
 		}
 	}
+	t.budget()
 }
 
 // admit checks a new peer's frame and quotas before the caller creates any
@@ -950,6 +983,7 @@ func (t *sessionTable) admit(ap netip.AddrPort, buf []byte, n int, now time.Time
 	if s := t.live[ap]; s != nil {
 		return s, nil
 	}
+	t.adopt()
 	if !validFrame(buf, n) || !ap.Addr().Is4() || ap.Port() == 0 {
 		t.closed.bad++
 		return nil, nil
@@ -971,22 +1005,26 @@ func (t *sessionTable) admit(ap netip.AddrPort, buf []byte, n int, now time.Time
 	return s, nil
 }
 
-func server(la, wgAddr *net.UDPAddr, k, mmin, mmax int) {
+func server(la, wgAddr *net.UDPAddr) {
 	pc, err := net.ListenUDP("udp4", la)
 	check(err)
 	pub := newWireSock(pc)
 
 	p := &pool{
-		receive:     &receiveBudget{limit: conf.serverRXBytes / bufSize},
+		receive:     &receiveBudget{limit: live().serverRXBytes / bufSize},
 		codecBudget: newServerCodecBudget(),
 	} // shared receive budgets
 	r := newReader(pub, 0)
 	rw := newWriter(pub, ob) // reports back to the clients
 	rb, cb := make([]byte, reportMax), make([]byte, reportCLen)
-	// mu guards sessions and their decoders (the reaper and the stats line read them);
-	// the read loop holds it for each batch, uncontended but for those two.
-	var mu sync.Mutex
-	sessions := newSessionTable(conf.maxSessions, conf.maxSessionsIP, conf.sessionRate, conf.sessionBurst)
+	// mu guards sessions and their decoders (the reaper, the stats line and a reload take it);
+	// the read loop holds it for each batch, uncontended but for those.
+	mu := &commitMu
+	mu.Lock()
+	g := live()
+	sessions := newSessionTable(g.maxSessions, g.maxSessionsIP, g.sessionRate, g.sessionBurst)
+	sessions.receive = p.receive
+	mu.Unlock()
 	var touched, reporting []*session
 	flushTouched := func() {
 		for _, s := range touched {
@@ -996,7 +1034,7 @@ func server(la, wgAddr *net.UDPAddr, k, mmin, mmax int) {
 		touched = touched[:0]
 		p.release()
 	}
-	go reap(&mu, sessions)
+	go reap(mu, sessions)
 	go stats(func() (dcount, int) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -1020,6 +1058,13 @@ func server(la, wgAddr *net.UDPAddr, k, mmin, mmax int) {
 		tnow := time.Now()
 		ttr := traceNow()
 		mu.Lock()
+		if next := live(); next != g {
+			g = next
+			sessions.adopt()
+			for _, s := range sessions.live {
+				s.rx = s.d.follow(g, s.rx) // the trace, between two batches
+			}
+		}
 		for i := 0; i < n; i++ {
 			msg := &r.msgs[i]
 			ua, ok := msg.Addr.(*net.UDPAddr)
@@ -1047,7 +1092,7 @@ func server(la, wgAddr *net.UDPAddr, k, mmin, mmax int) {
 			}
 			if isClassReport(r.bufs[i], ln) {
 				if s != nil {
-					s.a.classReport(r.bufs[i], tnow, s.tx, ttr)
+					s.c.classReport(r.bufs[i], tnow, ttr)
 				}
 				continue
 			}
@@ -1058,7 +1103,7 @@ func server(la, wgAddr *net.UDPAddr, k, mmin, mmax int) {
 					if err != nil {
 						return nil, err
 					}
-					return newSession(c, pub, p, ua, k, mmin, mmax), nil
+					return newSession(c, pub, p, ua, sessions.g), nil
 				})
 				if err != nil {
 					log.Printf("new session %v: %v", ap, err)
@@ -1121,11 +1166,8 @@ func server(la, wgAddr *net.UDPAddr, k, mmin, mmax int) {
 
 // takeReport applies a report (either type) from the session's client, received at now.
 func (s *session) takeReport(b []byte, n int, now time.Time, ttr int64) {
-	s.tx.traceReport(tf.KReportRx, b, s.a.takeShare(now), ttr)
 	s.touch() // the client is there, receiving what WireGuard sends it
-	if s.a != nil {
-		s.a.report(b, now)
-	}
+	s.c.report(b, now, ttr)
 	s.d.peerReport(b, n, now)
 	peerT.report(b, n, now)
 }
@@ -1150,8 +1192,9 @@ func reapIdle(mu *sync.Mutex, sessions *sessionTable, now int64) {
 		if s.active.Load() < cut {
 			close(s.stop) // pipeline tx: send nothing more
 			s.local.c.Close()
-			s.tx.close()
-			s.rx.close()
+			for _, k := range s.tracks {
+				k.close()
+			}
 			s.d.runs.end() // counts has finished runs only
 			c := s.d.counts()
 			c.peer = peerCount{}
@@ -1162,6 +1205,7 @@ func reapIdle(mu *sync.Mutex, sessions *sessionTable, now int64) {
 			log.Printf("session %v closed (idle)", ap)
 		}
 	}
+	sessions.adopt()
 	sessions.collectClosed()
 }
 
@@ -1176,11 +1220,24 @@ func decLine(c dcount) string {
 // stats logs the counters every log-interval. dec returns the decoder counters (on a server,
 // summed over its live and reaped sessions) and the number of sessions (-1 on a client).
 func stats(dec func() (dcount, int)) {
-	if conf.stats <= 0 {
-		return
-	}
 	var pk0, ms0, mn0, mx0 uint64
-	for range time.Tick(conf.stats) {
+	tick := time.NewTicker(time.Hour)
+	tick.Stop()
+	for g, every := live(), time.Duration(0); ; {
+		if g.stats != every {
+			if every = g.stats; every > 0 {
+				tick.Reset(every)
+			} else {
+				tick.Stop()
+			}
+		}
+		select {
+		case <-g.done:
+			g = live()
+			continue
+		case <-tick.C:
+			g = live()
+		}
 		s := fmt.Sprintf("in %d out %d encoded %d short-blocks %d oversize %d", ctr.in.Load(), ctr.out.Load(), ctr.enc.Load(), ctr.flushed.Load(), ctr.oversize.Load())
 		c, n := dec()
 		s += decLine(c)
@@ -1196,8 +1253,8 @@ func stats(dec func() (dcount, int)) {
 			s += fmt.Sprintf(" testdrop %d", testDrops.Load())
 		}
 		s += sendLine()
-		s += paceLine()
-		s += paceObsLine()
+		s += paceLine(g)
+		s += paceObsLine(g)
 		s += pipeLine()
 		s += gsoLine()
 		s += authLine()
@@ -1205,12 +1262,12 @@ func stats(dec func() (dcount, int)) {
 		if conf.paceObs && trc != nil {
 			paceMarkReq.Add(1) // each paced loop notes this line in its trace (EvPaceMark)
 		}
-		if conf.adaptive {
+		if g.adaptive {
 			// since the last line, per data packet sent: average m, share at min and at max
 			pk, ms, mn, mx := actr.pkts.Load(), actr.msum.Load(), actr.atMin.Load(), actr.atMax.Load()
 			if d := pk - pk0; d > 0 {
 				s += fmt.Sprintf(" | fec m %.1f at-min %d%% at-max %d%%", float64(ms-ms0)/float64(d), 100*(mn-mn0)/d, 100*(mx-mx0)/d)
-				if conf.steer {
+				if g.steer {
 					s += fmt.Sprintf(" steer full %+.1f short x%.2f", float64(steerZ.full.Load())/1000, math.Exp(float64(steerZ.short.Load())/1000))
 				}
 			} else {
@@ -1287,20 +1344,6 @@ func unmapped(a *net.UDPAddr) netip.AddrPort {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }
 
-var shortTbl fm.ShortTable // short-target: built once in start, before any session, and shared
-
-func adaptFor(k, mmin, mmax int) *adapt {
-	if mmin == mmax {
-		return nil
-	}
-	a := newAdapt(k, mmin, mmax, conf.target/100)
-	a.useShortTable(conf.shortEps/100, shortTbl)
-	if conf.steer {
-		a.setSteer()
-	}
-	return a
-}
-
 func check(err error) {
 	if err != nil {
 		log.Fatal(err)
@@ -1330,7 +1373,7 @@ func start(c *config) {
 	s := c.settings
 	conf = s
 	setSizes(s.size)
-	ignoreSignals()
+	hup := signals()
 	for _, w := range append(c.warnings, c.secretWarnings()...) {
 		log.Print("warning: ", w)
 	}
@@ -1359,10 +1402,7 @@ func start(c *config) {
 	if s.pipeProf {
 		pm = &pipeMetrics{}
 	}
-	if s.shortEps > 0 {
-		// Up to about a second for the largest blocks: here, not in a session's first packet.
-		shortTbl = fm.NewShortTable(s.k, s.max, s.shortEps/100)
-	}
+	publish(newGeneration(s, nil))
 	if s.key != "" {
 		ob = newObfs(s.key)
 		if tunAuth != nil {
@@ -1384,10 +1424,11 @@ func start(c *config) {
 			os.Exit(0)
 		}()
 	}
+	go reloads(c, hup)
 	if s.client || s.tun != "" {
-		client(la, ra, s.k, s.min, s.max, localPeer)
+		client(la, ra, localPeer)
 	} else {
-		server(la, ra, s.k, s.min, s.max)
+		server(la, ra)
 	}
 }
 
@@ -1402,7 +1443,7 @@ func (c *config) bothEnds() string {
 	if obfs == "derived" {
 		obfs = "derived from psk"
 	}
-	return fmt.Sprintf("the same at both ends: mtu %s, %sobfs %s", c.shown("mtu"), cipher, obfs)
+	return fmt.Sprintf("must match at both ends: mtu %s, %sobfs %s", c.shown("mtu"), cipher, obfs)
 }
 
 // logStart logs what runs. WIRE is shown as the address in use, because the command line may only

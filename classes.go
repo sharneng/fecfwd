@@ -199,7 +199,7 @@ func readClassReport(b []byte) (r fm.ClassReport) {
 // goroutine only.
 func (a *adapt) classReport(b []byte, now time.Time, tx *stream, at int64) {
 	if a == nil {
-		return
+		return // fixed parity
 	}
 	r, x := readClassReport(b), a.sentMix()
 	tx.traceClasses(tf.KClassRx, &r, x, at)

@@ -49,7 +49,7 @@ func joinCtl(files, explicit []string, grace time.Duration, minpar int, warm, qu
 		r := tracejoin.Join(p, grace.Microseconds())
 		l := &legRun{h: h, r: r, cfg: cfg, seed: -1, opens: tracejoin.Opens(r)}
 		w := int64(-1)
-		if p.TX.Parts[0].Header.Part != 0 {
+		if h := p.TX.Parts[0].Header; h.Part != 0 || h.Series != 0 {
 			l.seed = tracejoin.SeedFrom(r, cfg.BK)
 			w = warm.Microseconds()
 		}

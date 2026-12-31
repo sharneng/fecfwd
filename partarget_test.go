@@ -10,7 +10,12 @@ import (
 
 // withProf sets the FEC profile for the test.
 func withProf(t *testing.T, k, max int, adaptive bool) {
-	t.Cleanup(setConf(func(s *settings) { s.k, s.max, s.adaptive = k, max, adaptive }))
+	t.Cleanup(setConf(func(s *settings) {
+		s.k, s.min, s.max, s.adaptive = k, max, max, adaptive
+		if adaptive {
+			s.min = 0
+		}
+	}))
 }
 
 // parSender registers an encode loop's sender with controller a (nil: fixed FEC).
@@ -18,7 +23,7 @@ func parSender(t *testing.T, a *adapt) *sender {
 	w := newWriter(sock{}, nil)
 	w.bw = &fakeSend{}
 	s := newSender(w, &pool{})
-	s.a = a
+	s.c = controlOf(a)
 	register(s)
 	t.Cleanup(func() { unregister(s) })
 	return s
@@ -99,7 +104,7 @@ func TestParTargetSessionWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := snapshot(monoNow()).sessions
-	s := newSession(lc, newSock(pubc), &pool{}, cl.LocalAddr().(*net.UDPAddr), 20, 0, 20)
+	s := newSession(lc, newSock(pubc), &pool{}, cl.LocalAddr().(*net.UDPAddr), fixedGen(20, 0, 20))
 	defer func() { lc.Close(); <-s.done }()
 	for deadline := time.Now().Add(2 * time.Second); snapshot(monoNow()).sessions != n+1; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
@@ -108,6 +113,6 @@ func TestParTargetSessionWiring(t *testing.T) {
 	}
 	now := time.Now()
 	checkPar(t, "new session", now, 20, 20, 20)
-	s.a.report(reportOf(1000, 0, 0), now)
-	checkPar(t, "after its first report", now, int64(s.a.cur.Load()), 20, 20)
+	s.c.a.report(reportOf(1000, 0, 0), now)
+	checkPar(t, "after its first report", now, int64(s.c.a.cur.Load()), 20, 20)
 }

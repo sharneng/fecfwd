@@ -25,6 +25,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	fm "github.com/sharneng/fecfwd/internal/fecmodel"
+	"github.com/sharneng/fecfwd/internal/pace"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
@@ -62,6 +64,7 @@ type tracer struct {
 
 	mu      sync.Mutex
 	streams map[*stream]struct{}
+	tracks  map[*track]struct{} // the open ones; commitMu is held to change it
 	session atomic.Uint64
 	closing bool
 
@@ -82,8 +85,18 @@ type chunk struct {
 	final bool // the segment's last chunk: close the file after it
 }
 
+// track is what one direction of a session records, from its start to its end: one stream, and
+// after each reload that changes a setting in the header another one, a new series.
+type track struct {
+	tr                        *tracer
+	role, kind, local, remote string
+	session                   uint64
+	newest                    *stream // commitMu is held to change it
+}
+
 // segment is one file of a stream: its header and base time.
 type segment struct {
+	file   *os.File // created before the first chunk (openSeries); the writer takes it
 	hdr    tf.Header
 	baseUS int64 // µs since tracer.t0
 	dead   bool  // writer only: a write failed, later chunks of this segment are not written
@@ -94,14 +107,17 @@ type segment struct {
 	failed atomic.Bool
 }
 
-// stream is one direction's records: tx (what this end sends, plus reports received) or rx.
+// stream is one direction's records with one set of settings: tx (what this end sends, plus reports
+// received) or rx.
 type stream struct {
-	tr   *tracer
-	mu   sync.Mutex
-	hdr  tf.Header // template for each segment's header
-	seg  *segment
-	part int
-	ch   *chunk
+	tr    *tracer
+	track *track
+	prev  *stream // the series before it
+	mu    sync.Mutex
+	hdr   tf.Header // template for each segment's header
+	seg   *segment
+	part  int
+	ch    *chunk
 
 	dropped   uint64 // over the stream's life
 	gapN      uint64 // records dropped in the current gap (no free chunk)
@@ -163,7 +179,7 @@ func newTracer(dir, leg string, chunks int, minFree int64) *tracer {
 	t := &tracer{
 		dir: dir, leg: leg, host: host, bootID: strings.TrimSpace(string(boot)),
 		start: now, t0: now,
-		free: make(chan *chunk, chunks), work: make(chan *chunk, chunks+1), done: make(chan struct{}),
+		tracks: map[*track]struct{}{}, free: make(chan *chunk, chunks), work: make(chan *chunk, chunks+1), done: make(chan struct{}),
 		minFree: minFree, streams: map[*stream]struct{}{}, freeSpace: freeSpace, last: map[*stream]*segment{},
 	}
 	for i := 0; i < chunks; i++ {
@@ -180,35 +196,185 @@ func (t *tracer) newStream(role, kind, local, remote string, session uint64) *st
 	if t == nil {
 		return nil
 	}
-	dir := "up"
-	if (role == "server") == (kind == "tx") {
-		dir = "down"
-	}
-	s := &stream{tr: t, hdr: tf.Header{
-		Version: tf.Version, Role: role, Leg: t.leg, Dir: dir, Stream: kind,
-		Host: t.host, BootID: t.bootID, PID: os.Getpid(), Start: t.start.UTC().Format(time.RFC3339Nano),
-		FEC: conf.fec, Target: fmt.Sprint(conf.target), Obfs: ob != nil, FixedWireOverhead: tunWireOverhead(),
-		Local: local, Remote: remote, Session: session,
-	}}
-	s.hdr.Steer = conf.steer
-	if conf.shortEps > 0 {
-		s.hdr.ShortEps = fmt.Sprint(conf.shortEps)
-	}
-	if kind == "tx" && conf.paceObs && conf.pace != nil {
-		c := conf.pace
-		s.obs = true
-		s.fence.Store(fenceNone)
-		s.hdr.Version, s.hdr.PaceObs = tf.VersionPace, true
-		s.hdr.Pace = &tf.PaceConfig{RateBps: c.Rate, Burst: c.Burst, MaxAgeNS: c.MaxAge, MaxBytes: c.MaxBytes}
-	}
+	k := &track{tr: t, role: role, kind: kind, local: local, remote: remote, session: session}
+	s := k.series(live().settings)
+	k.newest = s
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.closing {
-		t.mu.Unlock()
 		return nil
 	}
-	t.streams[s] = struct{}{}
-	t.mu.Unlock()
+	t.streams[s], t.tracks[k] = struct{}{}, struct{}{}
 	return s
+}
+
+// traceSettings puts the settings s that a trace header has into h.
+func traceSettings(s *settings, h *tf.Header) {
+	h.FEC, h.Target, h.Steer = s.fec, fmt.Sprint(s.target), s.steer
+	if s.shortEps > 0 {
+		h.ShortEps = fmt.Sprint(s.shortEps)
+	}
+	if h.Stream == "tx" && s.paceObs && s.pace != nil {
+		h.Version, h.PaceObs, h.Pace = tf.VersionPace, true, new(paceConfig(s.pace))
+	}
+}
+
+func paceConfig(c *pace.Config) tf.PaceConfig {
+	return tf.PaceConfig{RateBps: c.Rate, Burst: c.Burst, MaxAgeNS: c.MaxAge, MaxBytes: c.MaxBytes}
+}
+
+// sameTrace says whether traces with settings a and b have the same headers.
+func sameTrace(a, b *settings) bool {
+	x, y := tf.Header{Stream: "tx"}, tf.Header{Stream: "tx"}
+	traceSettings(a, &x)
+	traceSettings(b, &y)
+	return reflect.DeepEqual(x, y)
+}
+
+// series makes the track's next stream, with settings c in its header.
+func (k *track) series(c *settings) *stream {
+	t := k.tr
+	dir := "up"
+	if (k.role == "server") == (k.kind == "tx") {
+		dir = "down"
+	}
+	s := &stream{tr: t, track: k, prev: k.newest, hdr: tf.Header{
+		Version: tf.Version, Role: k.role, Leg: t.leg, Dir: dir, Stream: k.kind,
+		Host: t.host, BootID: t.bootID, PID: os.Getpid(), Start: t.start.UTC().Format(time.RFC3339Nano),
+		Obfs: ob != nil, FixedWireOverhead: tunWireOverhead(),
+		Local: k.local, Remote: k.remote, Session: k.session,
+	}}
+	traceSettings(c, &s.hdr)
+	if s.hdr.PaceObs {
+		s.obs = true
+		s.fence.Store(fenceNone)
+	}
+	if p := s.prev; p != nil {
+		s.hdr.Series = p.hdr.Series + 1
+		s.limit = p.peerLimit()
+	}
+	return s
+}
+
+// openSeries opens the files of the next series, with g's settings, of every track that has none in
+// g yet. After an error none is left.
+func (t *tracer) openSeries(g *generation) error {
+	commitMu.Lock()
+	var ks []*track
+	for k := range t.tracks {
+		if g.trace[k] == nil {
+			ks = append(ks, k)
+		}
+	}
+	commitMu.Unlock()
+	for _, k := range ks {
+		s := k.series(g.settings)
+		s.newSegment(t.now())
+		f, err := t.create(&s.seg.hdr)
+		if err != nil {
+			for _, s := range g.trace {
+				s.discard()
+			}
+			return &inputError{"trace", "can't open new files: " + fileProblem(err)}
+		}
+		s.seg.file = f
+		g.trace[k] = s
+	}
+	return nil
+}
+
+// hasSeries says whether every track has its next series in g. commitMu is held.
+func (t *tracer) hasSeries(g *generation) bool {
+	for k := range t.tracks {
+		if g.trace[k] == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// startSeries makes g's series the newest ones, once g is published. commitMu is held.
+func (t *tracer) startSeries(g *generation) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k, s := range g.trace {
+		if _, open := t.tracks[k]; !open {
+			s.discard() // its session ended meanwhile
+			continue
+		}
+		k.newest = s
+		t.streams[s] = struct{}{}
+	}
+}
+
+// discard removes the file of a stream that was never used.
+func (s *stream) discard() {
+	s.seg.file.Close()
+	os.Remove(s.seg.file.Name())
+}
+
+func (s *stream) trackOf() *track {
+	if s == nil {
+		return nil
+	}
+	return s.track
+}
+
+// close ends every series of the track. commitMu is held.
+func (k *track) close() {
+	if k == nil {
+		return
+	}
+	for s := k.newest; s != nil; s = s.prev {
+		s.close()
+	}
+	k.tr.mu.Lock()
+	delete(k.tr.tracks, k)
+	k.tr.mu.Unlock()
+}
+
+// in is the series of s's track with g's settings: s itself, if they are the same. It ends series
+// between the two, which nothing was recorded in.
+func (s *stream) in(g *generation) *stream {
+	if s == nil {
+		return nil
+	}
+	n := g.trace[s.track]
+	if n == nil || n.hdr.Series <= s.hdr.Series {
+		return s
+	}
+	for x := n.prev; x != s; x = x.prev {
+		x.close()
+	}
+	return n
+}
+
+// reloaded notes that the blocks from number seq on are in the series next.
+func (s *stream) reloaded(seq uint32, next *stream) {
+	if s != nil {
+		s.event(tf.EvReload, seq, uint32(next.hdr.Series))
+	}
+}
+
+// peerLimit is the limit of peerMax now.
+func (s *stream) peerLimit() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.limit
+}
+
+// follow is the trace of what the decoder receives from now on: cur, or its next series with g's
+// settings.
+func (d *decoder) follow(g *generation, cur *stream) *stream {
+	next := cur.in(g)
+	if next != cur {
+		now := next.tr.now()
+		next.event(tf.EvOpen, 0, 0)
+		next.peerMax(cur.peerLimit(), now) // it may have changed since next was prepared
+		cur.close()
+		d.peer.tr = next
+	}
+	return next
 }
 
 // newSegment starts the stream's next file at µs now. Called with s.mu held.
@@ -601,8 +767,11 @@ func (t *tracer) writeChunk(files map[*stream]*openFile, c *chunk) {
 		if prev := t.last[c.st]; prev != nil && prev.hdr.Part == h.Part-1 && !prev.dead {
 			h.PrevRecords = prev.written
 		}
-		var f *os.File
-		if f, err = t.create(&h); err == nil {
+		f := c.seg.file
+		if c.seg.file = nil; f == nil {
+			f, err = t.create(&h)
+		}
+		if err == nil {
 			of = &openFile{seg: c.seg, f: f}
 			files[c.st] = of
 		}
