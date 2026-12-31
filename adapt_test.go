@@ -155,7 +155,7 @@ func TestLossLateAndRestart(t *testing.T) {
 // 7-byte packet without -k; with -k its unwrap rejected anything under 8) only counts it bad.
 func TestReportWire(t *testing.T) {
 	d := newDecoder(&pool{})
-	d.expected, d.lost, d.unrecovered = 70000, 1234, 56
+	d.rep.expected, d.rep.lost, d.rep.unrecovered = 70000, 1234, 56
 	b := make([]byte, bufSize)
 	n := d.encodeReport(b)
 	if !isReport(b, n) || binary.BigEndian.Uint16(b[1:3]) != 70000-65536 {
@@ -194,7 +194,7 @@ func (c *clock) now() time.Time       { return c.t }
 func (c *clock) step(d time.Duration) { c.t = c.t.Add(d) }
 func reportOf(e, l, u int) []byte     { return encodeTestReport(uint64(e), uint64(l), uint64(u)) }
 func encodeTestReport(e, l, u uint64) []byte {
-	d := &decoder{expected: e, lost: l, unrecovered: u}
+	d := &decoder{rep: lossReport{expected: e, lost: l, unrecovered: u}}
 	b := make([]byte, reportLen)
 	d.encodeReport(b)
 	return b

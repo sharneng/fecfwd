@@ -1,19 +1,20 @@
 package main
 
-// -report-classes (issue #82): with each loss report the receiver also sends what it accounted in
+// The class report (issue #82): with each loss report the receiver also sends what it accounted in
 // full blocks and in short ones, so that a peer with -steer can hold full blocks to -target and
 // short blocks to -shorteps, each by its own result.
 //
 // tReportC, 42 bytes, integers big endian:
 //
 //	[0]      tReportC
-//	[1]      k: the peer's data packets per full block, as -report-classes gives it
+//	[1]      k: the peer's data packets per full block, as its own reports give it (peerlink.go)
 //	[2:6]    generation: random, per decoder; the counters start at 0 with it
 //	[6:10]   sequence of class reports in this generation, from 1
 //	[10:42]  eight counters, cumulative, mod 2^32: internal/fecmodel/classes.go
 //
 // It is a packet of its own, sent just before the tReport (or tReportT) it goes with, which stays
 // as it was. So a peer that doesn't know it still gets its reports: it drops this one as bad.
+// Without the peer's k none is sent, and blocks accounted meanwhile are in no counter.
 
 import (
 	"encoding/binary"
@@ -35,25 +36,41 @@ func isClassReport(b []byte, n int) bool { return n == reportCLen && b[0] == tRe
 
 // Classes of an accounted block (block.class).
 const (
-	clsNone = iota // not counted: -report-classes off
+	clsNone = iota // not counted: the peer's k was unknown
 	clsFull
 	clsShort
 	clsUnk
 )
 
-// classCount counts the accounted blocks by class. k 0: off.
+// classCount counts the accounted blocks by class.
 type classCount struct {
-	k        int
+	k        int // the peer's now, 0: unknown
+	last     int // the k the counters are for
 	gen, seq uint32
 	c        [fm.NClass]uint32
 	n        classTotals // the same, for the stats line
-	held     classTotals // of the blocks in an open loss run, with -peer-max (longrun.go); in no report yet
+	held     classTotals // of the blocks in an open loss run, if long ones are left out (longrun.go); in no report yet
 }
 
-// classTotals is the eight counters, and the blocks that -peer-max left out of them.
+// classTotals is the eight counters, and the blocks that long loss runs left out of them.
 type classTotals [fm.NClass + 1]uint64
 
-func newClassCount(k int) classCount { return classCount{k: k, gen: rand.Uint32()} }
+func newClassCount(k int) (c classCount) {
+	c.setK(k)
+	return c
+}
+
+// setK takes the peer's k, 0 if it isn't known now. The counters go on when the same one returns.
+// Another one, of a restarted peer, starts them again as a new generation, which blocks accounted
+// before it don't touch.
+func (c *classCount) setK(k int) {
+	if c.k = k; k == 0 || k == c.last {
+		return
+	}
+	c.last, c.gen, c.seq = k, rand.Uint32(), 0
+	c.c = [fm.NClass]uint32{}
+	c.held = classTotals{}
+}
 
 func (c *classCount) count(i, n int, hold bool) {
 	if hold {
@@ -66,8 +83,8 @@ func (c *classCount) count(i, n int, hold bool) {
 
 // account counts b, just accounted with k data packets, unrec of them lost. A block is full if it
 // had k packets, or its last one arrived; without any parity a smaller one can't be told from a
-// full one that lost its end, nor from a packet sent without parity. With -peer-max, hold says that
-// b is in the open loss run, and cut that a run left out took part of it: then it doesn't count.
+// full one that lost its end, nor from a packet sent without parity. hold says that b waits for the
+// open loss run to end, and cut that a run left out took part of it: then it doesn't count.
 func (c *classCount) account(b *block, k, unrec int, hold, cut bool) {
 	b.class = clsNone
 	if c.k == 0 {
@@ -81,7 +98,7 @@ func (c *classCount) account(b *block, k, unrec int, hold, cut bool) {
 		c.held[fm.NClass]++
 	}
 	fail := min(unrec, 1)
-	b.left = unrec
+	b.left, b.classGen = unrec, c.gen
 	switch {
 	case b.k == c.k || b.k == 0 && b.has(c.k-1) && k == c.k:
 		b.class = clsFull
@@ -104,7 +121,7 @@ func (c *classCount) account(b *block, k, unrec int, hold, cut bool) {
 // keeps its class; it no longer counts as failed once all it was charged arrived. hold and cut are
 // as in account, as of now.
 func (c *classCount) late(b *block, hold, cut bool) {
-	if b.class == clsNone || b.left == 0 || cut {
+	if b.class == clsNone || b.classGen != c.gen || b.left == 0 || cut {
 		return
 	}
 	b.left--
@@ -147,15 +164,8 @@ func (t *classTotals) add(o classTotals) {
 }
 
 func (t classTotals) String() string {
-	if conf.reportClasses == 0 {
-		return ""
-	}
-	s := fmt.Sprintf(" | full-blocks data %d unrec %d short-blocks n %d failed %d unknown-blocks n %d failed %d data %d unrec %d",
-		t[fm.FullData], t[fm.FullLost], t[fm.ShortBlocks], t[fm.ShortFailed], t[fm.UnkBlocks], t[fm.UnkFailed], t[fm.UnkData], t[fm.UnkLost])
-	if conf.peerMax > 0 {
-		s += fmt.Sprintf(" left-out-blocks n %d", t[fm.NClass])
-	}
-	return s
+	return fmt.Sprintf(" | full-blocks data %d unrec %d short-blocks n %d failed %d unknown-blocks n %d failed %d data %d unrec %d left-out-blocks n %d",
+		t[fm.FullData], t[fm.FullLost], t[fm.ShortBlocks], t[fm.ShortFailed], t[fm.UnkBlocks], t[fm.UnkFailed], t[fm.UnkData], t[fm.UnkLost], t[fm.NClass])
 }
 
 // buildClasses writes the decoder's next class report into b, records it in rx's trace, and returns its length.

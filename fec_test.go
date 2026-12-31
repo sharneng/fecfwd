@@ -196,10 +196,9 @@ func TestLateAfterEviction(t *testing.T) {
 // TestShardsOutsideBlock: data shards with an index past the block's end, seen before its parity, are not
 // among the shards received of it. Two of them for one lost shard once took the loss counter below zero.
 func TestShardsOutsideBlock(t *testing.T) {
-	t.Cleanup(setConf(func(*settings) {}))
 	for _, peerMax := range []int{0, 1} {
-		setConf(func(s *settings) { s.peerMax = peerMax })
 		d := newDecoder(&pool{})
+		d.rep = newLossReport(peerMax)
 		send := func(fr []byte) {
 			buf := d.p.get()
 			if !d.packet(buf, copy(buf, fr), func([]byte) {}) {
@@ -214,7 +213,7 @@ func TestShardsOutsideBlock(t *testing.T) {
 			send(dataOf(s, 0, []byte("x")))
 		}
 		if d.expected != 2 || d.lost != 1 {
-			t.Errorf("-peer-max %d: expected %d lost %d, want 2 and 1", peerMax, d.expected, d.lost)
+			t.Errorf("peer max %d: expected %d lost %d, want 2 and 1", peerMax, d.expected, d.lost)
 		}
 	}
 }

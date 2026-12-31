@@ -288,11 +288,15 @@ func TestMixedVerdict(t *testing.T) {
 	}{
 		{"hubA-spokeB", "udp", 0, 50, true},
 		{"hubA-spokeB", "udp", 3, 50, false},
-		{"hubA-spokeB-rt", "tun", 106, 0, true},
-		{"hubA-spokeB-rt", "tun", 0, 0, false},
-		{"hubA-spokeB-rt", "tun", 106, 50, false},
-		{"hubA-spokeB-rt", "udp", 0, 0, true},
-		{"hubA-spokeB-rt", "udp", 0, 40, false},
+		{"hubA-spokeB", "tun", 0, 50, true},
+		{"hubA-spokeB", "tun", 106, 0, false},
+		{"hubA-spokeB", "tun", 50, 50, false},
+		{"hubA-spokeB-opt", "tun", 0, 50, true},
+		{"hubA-spokeB-opt", "tun", 50, 50, true}, // the class reports
+		{"hubA-spokeB-opt", "tun", 106, 50, false},
+		{"hubA-spokeB-opt", "tun", 106, 0, false},
+		{"hubA-spokeB-opt", "udp", 0, 40, true},
+		{"hubA-spokeB-opt", "udp", 40, 40, false},
 	}
 	for _, c := range cases {
 		cs := c.leg + "-tcp"

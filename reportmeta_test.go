@@ -12,11 +12,7 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-// -report-target, tReportT and peer_* (issue #62).
-
-func withReportTarget(t *testing.T, on bool) {
-	t.Cleanup(setConf(func(s *settings) { s.reportTarget = on }))
-}
+// tReportT and peer_* (issue #62).
 
 // freshPeer starts the test with no accepted target, and leaves none behind.
 func freshPeer(t *testing.T) {
@@ -66,25 +62,18 @@ func confirm(gen uint64, seq uint32, tg int, at time.Time) time.Time {
 	return at
 }
 
-// The format: the counters exactly as tReport's, then t, k, max, generation and sequence. Without
-// the flag a report is byte for byte the 7-byte tReport.
+// The format: the counters exactly as tReport's, then t, k, max, generation and sequence.
 func TestReportTFormat(t *testing.T) {
 	withProf(t, 20, 10, false)
-	d := &decoder{expected: 70000, lost: 300, late: 7, unrecovered: 40, lateData: 2}
+	d := &decoder{rep: lossReport{expected: 70000, lost: 300, late: 7, unrecovered: 40, lateData: 2}}
 	plain := make([]byte, reportLen)
 	d.encodeReport(plain)
 
-	withReportTarget(t, false)
 	b := make([]byte, reportMax)
-	if n := buildReport(d, b, time.Now()); n != reportLen || !bytes.Equal(b[:n], plain) {
-		t.Fatalf("flag off: % x, want today's % x", b[:n], plain)
-	}
-
-	withReportTarget(t, true)
 	seq0 := rtSend.seq.Load()
 	n := buildReport(d, b, time.Now())
 	if n != reportTLen || b[0] != tReportT || !bytes.Equal(b[1:7], plain[1:7]) {
-		t.Fatalf("flag on: % x, want tReportT with counters % x", b[:n], plain[1:7])
+		t.Fatalf("% x, want tReportT with counters % x", b[:n], plain[1:7])
 	}
 	if !isReport(b, n) || !isReport(plain, reportLen) || isReport(b, n-1) || isReport(plain, reportTLen) {
 		t.Fatal("isReport: want both types, each only at its length")
@@ -119,7 +108,6 @@ func TestReportTFormat(t *testing.T) {
 // The reported t is -status par_target: process-wide, the highest live target, max when reports
 // are lost, the fixed m (including 0); -minpar and -shorteps don't change it.
 func TestReportTTargetIsParTarget(t *testing.T) {
-	withReportTarget(t, true)
 	reported := func(wall time.Time) int {
 		b := make([]byte, reportMax)
 		buildReport(&decoder{}, b, wall)
@@ -431,7 +419,7 @@ func TestReportTClientPath(t *testing.T) {
 // offers the target to the process-wide peer target.
 func TestReportTServerPath(t *testing.T) {
 	freshPeer(t)
-	s := &session{a: newAdapt(20, 0, 20, defaultTarget)}
+	s := &session{a: newAdapt(20, 0, 20, defaultTarget), d: newDecoder(&pool{})}
 	t0 := time.Unix(2e9, 0)
 	for i, rep := range [][]byte{reportOf(10, 0, 0), metaReport(20, 0, 0, 2, 20, 20, 9, 1), metaReport(30, 0, 0, 2, 20, 20, 9, 2)} {
 		now := t0.Add(time.Duration(i) * reportEvery)
@@ -516,27 +504,48 @@ func TestStatusOptional(t *testing.T) {
 	}
 }
 
-// The client sends its report back as a tReportT with -report-target, and as the 7-byte tReport
-// without it.
+// The client sends its report back as a tReportT, and a class report before it only once it knows
+// the peer's k, for as long as that holds.
 func TestReportTClientSends(t *testing.T) {
+	freshPeer(t)
 	withProf(t, 20, 10, false)
 	from := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 9), Port: 4000}
-	data := pipeWire(1, -1)[0]
-	for _, on := range []bool{false, true} {
-		withReportTarget(t, on)
-		x := &rxPath{d: newDecoder(&pool{}), rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), ra: from, server: unmapped(from)}
-		x.rw.bw = discard{}
+	x := &rxPath{d: newDecoder(&pool{}), rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), cb: make([]byte, reportCLen), ra: from, server: unmapped(from)}
+	x.rw.bw = discard{}
+	seq := uint32(0)
+	step := func(what string, want int, report []byte) {
+		t.Helper()
+		x.lastRep = time.Time{}
 		buf := make([]byte, bufSize)
-		n := copy(buf, data)
-		x.batch([]ipv4.Message{{N: n, Addr: from}}, [][]byte{buf}, time.Now(), 0, func([]byte) {}, func(int, bool) bool { return true })
-		if x.rw.n != 1 {
-			t.Fatalf("-report-target %v: %d reports queued", on, x.rw.n)
+		now := time.Now()
+		if report != nil {
+			n := copy(buf, report)
+			x.batch([]ipv4.Message{{N: n, Addr: from}}, [][]byte{buf}, now, 0, func([]byte) {}, func(int, bool) bool { return true })
 		}
-		rep := x.rw.msgs[0].Buffers[0]
-		if on && (len(rep) != reportTLen || rep[0] != tReportT || readMeta(rep).t != 10) || !on && (len(rep) != reportLen || rep[0] != tReport) {
-			t.Fatalf("-report-target %v: sent % x", on, rep)
+		seq++
+		n := copy(buf, pipeWire(int(seq), -1)[0])
+		x.batch([]ipv4.Message{{N: n, Addr: from}}, [][]byte{buf}, now, 0, func([]byte) {}, func(int, bool) bool { return true })
+		if x.rw.n != want {
+			t.Fatalf("%s: %d packets queued, want %d", what, x.rw.n, want)
 		}
+		if rep := x.rw.msgs[want-1].Buffers[0]; len(rep) != reportTLen || rep[0] != tReportT || readMeta(rep).t != 10 {
+			t.Fatalf("%s: sent % x", what, rep)
+		}
+		if want == 2 {
+			if c := x.rw.msgs[0].Buffers[0]; !isClassReport(c, len(c)) || readClassReport(c).K != 16 {
+				t.Fatalf("%s: class report % x", what, c)
+			}
+		}
+		x.rw.flush()
 	}
+	step("nothing known", 1, nil)
+	step("a 7-byte report", 1, reportOf(1, 0, 0))
+	step("a candidate", 1, metaReport(1, 0, 0, 3, 16, 8, 5, 1))
+	step("confirmed", 2, metaReport(1, 0, 0, 3, 16, 8, 5, 2))
+	step("still", 2, nil)
+	x.d.peer.at -= int64(peerFor) + int64(time.Second)
+	step("too old", 1, nil)
+	step("again", 2, metaReport(1, 0, 0, 3, 16, 8, 5, 3))
 }
 
 // A receiver takes both report types whatever its data MTU: with -maxpkt 1 (an inner limit of
@@ -612,7 +621,7 @@ func TestPeerTargetZeroIdentity(t *testing.T) {
 	peerT.follow(0xA)
 	recv(0xA, 0, 1, t0)
 	wantHidden(t, "TUN sequence 0")
-	s := &session{a: newAdapt(20, 0, 20, defaultTarget)}
+	s := &session{a: newAdapt(20, 0, 20, defaultTarget), d: newDecoder(&pool{})}
 	b := metaReport(10, 0, 0, 1, 20, 20, 0, 0)
 	s.takeReport(b, len(b), t0, 0)
 	if s.a.last.Load() != t0.UnixNano() {
@@ -623,7 +632,6 @@ func TestPeerTargetZeroIdentity(t *testing.T) {
 // The client samples the target when it builds the report, not at the batch's read time: a
 // controller whose reports expired in between reports max.
 func TestReportTSampledAtBuild(t *testing.T) {
-	withReportTarget(t, true)
 	withProf(t, 20, 20, true)
 	a := newAdapt(20, 0, 20, defaultTarget)
 	a.cur.Store(3)

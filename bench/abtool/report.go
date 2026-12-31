@@ -679,6 +679,8 @@ func verdict(all map[string]map[string]map[string][]run, pl plan, sc, cs, lb str
 		return outcome(miss, fails)
 	case sc == "mixed":
 		return mixedVerdict(pl, cs, lb, rs)
+	case strings.HasPrefix(sc, "reports-"):
+		return "" // see reports.go
 	case lb != "B":
 		return ""
 	}
@@ -762,9 +764,9 @@ func limitsOK(miss *evidence, fails *[]string, rs []run, who string, need, check
 }
 
 // mixedVerdict checks a mixed-version run: the transfer works, and the reports behave as the
-// README says. The B side always takes A's 7-byte reports. Without -report-target, A takes B's
-// too. With it, A drops every one (reports stays 0): over TUN it counts each as bad; in UDP
-// mode with -k the unwrap rejects it and bad stays 0.
+// README says: each side takes the other's. A is v0.4.0 or later. In an -opt run it tells B its k,
+// and B adds its class reports. An A from before those counts them as bad over TUN, at most one
+// per report; in UDP mode with -k the unwrap rejects them, and bad stays 0.
 func mixedVerdict(pl plan, cs, lb string, rs []run) string {
 	var miss evidence
 	miss.runsOK(pl, "mixed", cs, lb, rs)
@@ -773,7 +775,7 @@ func mixedVerdict(pl plan, cs, lb string, rs []run) string {
 	if strings.HasPrefix(lb, "hubA") {
 		aSide, bSide, bEnd = hub, spoke, "spoke"
 	}
-	rt := strings.HasSuffix(lb, "-rt")
+	opt := strings.HasSuffix(lb, "-opt")
 	tun := !udpCase(cs)
 	// the B end's limit counters, as in an A/B case; the session counters only on a B hub in UDP mode
 	sess := bEnd == "hub" && !tun
@@ -785,18 +787,12 @@ func mixedVerdict(pl plan, cs, lb string, rs []run) string {
 		fails = append(fails, "B side: reports not taken")
 	}
 	switch {
-	case !rt:
-		if !allRuns(rs, func(r run) bool { return aSide("reports")(r) > 0 && aSide("bad")(r) == 0 }) {
-			fails = append(fails, "A side: reports not taken")
-		}
-	case tun:
-		if !allRuns(rs, func(r run) bool { return aSide("reports")(r) == 0 && aSide("bad")(r) > 0 }) {
-			fails = append(fails, "A side: tReportT not counted as bad (TUN)")
-		}
-	default:
-		if !allRuns(rs, func(r run) bool { return aSide("reports")(r) == 0 && aSide("bad")(r) == 0 }) {
-			fails = append(fails, "A side: tReportT not dropped uncounted (UDP, -k)")
-		}
+	case !allRuns(rs, func(r run) bool { return aSide("reports")(r) > 0 }):
+		fails = append(fails, "A side: reports not taken")
+	case !allRuns(rs, func(r run) bool {
+		return aSide("bad")(r) == 0 || opt && tun && aSide("bad")(r) <= 1.05*aSide("reports")(r)+5
+	}):
+		fails = append(fails, "A side: bad packets")
 	}
 	return outcome(miss, fails)
 }

@@ -566,6 +566,9 @@ func capsReplay(lb *legBlocks, i int, o burstOpts, caps []int, rec [][]int64, wf
 		g := gateInput{ctl: cu, cand: nu, ctlOpt: unrec(ct, tracejoin.ChainEpisode), candOpt: unrec(t, tracejoin.ChainEpisode),
 			data: data, wire: wire, legWire: legWire, p999: p999, new500: new500, all300: all300, recAll300: recAll300}
 		v, gain, bytesOK, p999OK, legOK, allOK := g.verdict()
+		if _, ok := l.r.PeerMax().One(); !ok {
+			v = "APPROXIMATE, " + v
+		}
 		fmt.Printf("       gates vs max %d: gain %.1f (%.1f%%, %.3f points) %s; added wire %s (%.2f%%) %s; 1 s p99.9 %s %s; 100 ms windows newly above 500M %d %s; both legs 1 s above 300M %d s (recorded %d) %s: %s\n",
 			l.cfg.Max, cu-nu, 100*(cu-nu)/max(cu, 1), 100*(cu-nu)/max(data, 1), okStr(gain),
 			mbytes(wire), 100*float64(wire)/float64(max(legWire, 1)), okStr(bytesOK), mbps(p999), okStr(p999OK), new500, okStr(legOK), all300, recAll300, okStr(allOK), v)

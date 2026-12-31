@@ -62,7 +62,7 @@ func pipeWire(nb, lateBlock int) [][]byte {
 
 // inlineOut is what the decoder sends for wire, one packet at a time (no -pipeline).
 func inlineOut(t *testing.T, wire [][]byte, from *net.UDPAddr) [][]byte {
-	x := &rxPath{d: newDecoder(&pool{}), rw: newWriter(sock{}, nil), rb: make([]byte, reportLen), ra: from, server: unmapped(from)}
+	x := &rxPath{d: newDecoder(&pool{}), rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), ra: from, server: unmapped(from)}
 	x.rw.bw = discard{}
 	var got [][]byte
 	out := func(b []byte) { got = append(got, bytes.Clone(b)) }
@@ -137,7 +137,7 @@ func newPipeRig(t *testing.T, stages int, gated bool) *pipeRig {
 	from := tx.LocalAddr().(*net.UDPAddr)
 	rs := newSock(src)
 	sp := &spool{}
-	x := &rxPath{d: newDecoder(&pool{src: sp}), rw: newWriter(rs, nil), rb: make([]byte, reportLen), ra: from, server: unmapped(from)}
+	x := &rxPath{d: newDecoder(&pool{src: sp}), rw: newWriter(rs, nil), rb: make([]byte, reportMax), ra: from, server: unmapped(from)}
 	g := &pipeRig{src: src, tx: tx, rec: &recorder{}}
 	if gated {
 		g.rec.gate = make(chan struct{})

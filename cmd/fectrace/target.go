@@ -143,8 +143,12 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bo
 	ct := cs[ctl]
 	fmt.Printf("   replica check: the control (recorded settings) replays %.1f unrecovered on these blocks against %d recorded (pessimistic; exact where parity is as recorded)\n",
 		unrec(ct, tracejoin.Pessimistic), recU)
+	approx := "" // also where a looser target would be exact
+	if _, ok := l.r.PeerMax().One(); !ok {
+		approx = " (approximate)"
+	}
 	fmt.Printf("   recorded wire load: %s\n", rateLine(rec))
-	if err := mainTable(lb, o, cs, ctl, keep, legWire, from, to); err != nil {
+	if err := mainTable(lb, o, cs, ctl, approx, keep, legWire, from, to); err != nil {
 		return err
 	}
 
@@ -168,7 +172,7 @@ func sweepLeg(lb *legBlocks, o burstOpts, targets []float64, maxes []int, tie bo
 		c.t.AddWire(mine)
 		r1, r100 := tracejoin.Rates(mine, 100), tracejoin.Rates(mine, 10)
 		u := unrec(c, tracejoin.Pessimistic)
-		mark := ""
+		mark := approx
 		if i == ctl {
 			mark = " (control)"
 		}
@@ -263,7 +267,7 @@ func targetBins(bs []tracejoin.RBlock, from, last int64) (int64, int, error) {
 
 // mainTable is #36's main figure: unrecovered data outside the episode minutes (each -episode
 // widened to whole minutes), with the episode minutes on their own.
-func mainTable(lb *legBlocks, o burstOpts, cs []*sweepCand, ctl int, keep []bool, legWire, from, to int64) error {
+func mainTable(lb *legBlocks, o burstOpts, cs []*sweepCand, ctl int, approx string, keep []bool, legWire, from, to int64) error {
 	var mins []tracejoin.Episode
 	for _, ep := range o.episodes {
 		mins = append(mins, ep.Minutes())
@@ -310,7 +314,7 @@ func mainTable(lb *legBlocks, o burstOpts, cs []*sweepCand, ctl int, keep []bool
 			return err
 		}
 		w := tracejoin.WindowStats(aw)
-		mark := ""
+		mark := approx
 		if i == ctl {
 			mark = " (control: as recorded)"
 		}

@@ -1,7 +1,7 @@
 package main
 
-// -report-target (issue #62): each loss report can also carry the sender's parity target, so a
-// receiver can publish its peer's target in -status (peer_*), for a load balancer that sizes the
+// Each loss report also carries the sender's parity target, k and max (issue #62). The receiver's own
+// reports go by k and max (peerlink.go), and it publishes all three in -status (peer_*), for a load balancer that sizes the
 // peer's class cap. An approximate signal: reports are receive-triggered (at most every
 // reportEvery, only while receiving from that peer), so an idle leg sends none.
 //
@@ -15,9 +15,9 @@ package main
 //	[10:18]  generation: random, nonzero, per process (TUN: the transport instance)
 //	[18:22]  sequence: target reports in this generation, from 1
 //
-// A receiver before issue #62 accepts only the 7-byte tReport: it counts a tReportT as bad and
-// drops it, counters included. So a sender turns -report-target on only once its peers read
-// tReportT, and off before a peer is downgraded.
+// A receiver before v0.4.0 accepts only the 7-byte tReport: it counts a tReportT as bad and drops
+// it, counters included. v0.4.0 is the oldest peer that works with this build (issue #93). Older
+// builds send the tReport unless told otherwise, so it is still read.
 
 import (
 	"crypto/rand"
@@ -88,13 +88,10 @@ func parTargetLocked(wall time.Time) int {
 	return t
 }
 
-// buildReport writes the decoder's report into b: a tReportT with -report-target, else tReport.
-// now samples the target: the time the report is built, not when the batch that triggered it was read.
+// buildReport writes the decoder's report into b, a tReportT. now samples the target: the time the
+// report is built, not when the batch that triggered it was read.
 func buildReport(d *decoder, b []byte, now time.Time) int {
-	n := d.encodeReport(b)
-	if !conf.reportTarget {
-		return n
-	}
+	d.encodeReport(b)
 	return putTarget(b, processTarget(now), conf.k, conf.max, reportGen(), rtSend.seq.Add(1))
 }
 
@@ -130,10 +127,9 @@ func (m *peerMeta) valid() bool {
 	return m.k >= 2 && m.t <= m.max && m.k+m.max <= maxShards && m.gen != 0 && m.seq != 0
 }
 
-// peerTarget accepts the peer's target reports (issue #62 part 2). Process-wide: a client has
-// one peer; a server keeps the latest accepted report of any session, with the same rules.
-type peerTarget struct {
-	mu sync.Mutex
+// metaGate says which target reports count (issue #62 part 2). Each session has its own
+// (peerlink.go), and the status file's peer_* fields have one (peerT).
+type metaGate struct {
 	// TUN: only the transport's current remote instance counts (follow).
 	tun    bool
 	tunGen uint64
@@ -146,6 +142,13 @@ type peerTarget struct {
 	candAt   int64
 	retired  [retiredN]uint64
 	nRetired int
+}
+
+// peerTarget is the peer's target for the status file. Process-wide: a client has one peer; a
+// server keeps the latest accepted report of any session, with the same rules.
+type peerTarget struct {
+	mu sync.Mutex
+	metaGate
 
 	shown atomic.Pointer[peerMeta] // nil: no peer_* fields
 
@@ -154,14 +157,22 @@ type peerTarget struct {
 
 var peerT peerTarget
 
-// follow (TUN) sets the transport's remote instance: a new one clears the target, and only its
-// reports count from then on.
+// follow (TUN) sets the transport's remote instance: only its reports count from then on. It
+// returns whether that is a new one.
+func (g *metaGate) follow(instance uint64) bool {
+	g.tun = true
+	if instance == g.tunGen {
+		return false
+	}
+	g.tunGen, g.curSeq = instance, 0
+	return true
+}
+
+// follow (TUN) also clears the target of the instance before.
 func (p *peerTarget) follow(instance uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.tun = true
-	if instance != p.tunGen {
-		p.tunGen, p.curSeq = instance, 0
+	if p.metaGate.follow(instance) {
 		p.shown.Store(nil)
 	}
 }
@@ -175,11 +186,15 @@ func (p *peerTarget) report(b []byte, n int, now time.Time) {
 	m.at = now.UnixNano()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	switch p.accept(&m) {
+	switch p.accept(&m, m.at) {
 	case metaAccepted:
 		p.accepted.Add(1)
+		if p.cand == 0 { // while a candidate is pending, the target stays hidden
+			p.shown.Store(&m)
+		}
 	case metaPending:
 		p.pending.Add(1)
+		p.shown.Store(nil)
 	default:
 		p.rejected.Add(1)
 	}
@@ -191,60 +206,55 @@ const (
 	metaPending // an unfamiliar generation's first report: a candidate
 )
 
-func (p *peerTarget) accept(m *peerMeta) int {
+// accept takes a report received at at, ns on any clock that the calls share.
+func (g *metaGate) accept(m *peerMeta, at int64) int {
 	if !m.valid() {
 		return metaRejected
 	}
-	if p.tun {
-		if m.gen != p.tunGen || m.seq <= p.curSeq {
+	if g.tun {
+		if m.gen != g.tunGen || m.seq <= g.curSeq {
 			return metaRejected
 		}
-		p.curSeq = m.seq
-		p.shown.Store(m)
+		g.curSeq = m.seq
 		return metaAccepted
 	}
-	if p.cand != 0 && m.at-p.candAt > int64(candWindow) {
-		p.cand = 0 // timed out: dropped, not retired; hidden until the next current report
+	if g.cand != 0 && at-g.candAt > int64(candWindow) {
+		g.cand = 0 // timed out: dropped, not retired; hidden until the next current report
 	}
 	switch {
-	case m.gen == p.cur && p.cur != 0:
-		if m.seq <= p.curSeq {
+	case m.gen == g.cur && g.cur != 0:
+		if m.seq <= g.curSeq {
 			return metaRejected
 		}
-		p.curSeq = m.seq
-		if p.cand == 0 { // while a candidate is pending, the target stays hidden
-			p.shown.Store(m)
-		}
+		g.curSeq = m.seq
 		return metaAccepted
-	case p.isRetired(m.gen):
+	case g.isRetired(m.gen):
 		return metaRejected
-	case m.gen == p.cand:
-		if m.seq <= p.candSeq {
+	case m.gen == g.cand:
+		if m.seq <= g.candSeq {
 			return metaRejected
 		}
-		if p.cur != 0 {
-			p.retire(p.cur)
+		if g.cur != 0 {
+			g.retire(g.cur)
 		}
-		p.cur, p.curSeq, p.cand = m.gen, m.seq, 0
-		p.shown.Store(m)
+		g.cur, g.curSeq, g.cand = m.gen, m.seq, 0
 		return metaAccepted
 	}
 	// Unfamiliar: the candidate (a newer one replaces it), and the target is hidden meanwhile.
-	p.cand, p.candSeq, p.candAt = m.gen, m.seq, m.at
-	p.shown.Store(nil)
+	g.cand, g.candSeq, g.candAt = m.gen, m.seq, at
 	return metaPending
 }
 
-func (p *peerTarget) isRetired(g uint64) bool {
-	for i := range min(p.nRetired, retiredN) {
-		if p.retired[i] == g {
+func (g *metaGate) isRetired(gen uint64) bool {
+	for i := range min(g.nRetired, retiredN) {
+		if g.retired[i] == gen {
 			return true
 		}
 	}
 	return false
 }
 
-func (p *peerTarget) retire(g uint64) {
-	p.retired[p.nRetired%retiredN] = g
-	p.nRetired++
+func (g *metaGate) retire(gen uint64) {
+	g.retired[g.nRetired%retiredN] = gen
+	g.nRetired++
 }

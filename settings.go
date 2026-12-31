@@ -94,6 +94,8 @@ type settings struct {
 	key            string       // the obfuscation key itself, from -k, -kfile or the preshared key; "": off
 	tunAllow       []netip.Prefix
 	tunKeys        *tunKeys // nil: not TUN mode, or -tun-unsafe
+	keepLongRuns   bool     // -peer-max 0, given explicitly: the loss reports leave nothing out
+	ignored        []string // options given that have no effect any more
 }
 
 // tunKeys authenticate a TUN link.
@@ -147,11 +149,11 @@ func parseOptions(name string, args []string, out io.Writer) (*rawOptions, error
 	f.BoolVar(&o.steer, "steer", false, "with -f k:min:max: steer the parity until the data lost after repair averages -target, instead of keeping it at most that")
 	f.Float64Var(&o.shortEps, "shorteps", 0, "with -f k:min:max: give a short block at least the parity for at most this % of such blocks to fail at the measured loss, capped by max (0: off)")
 	f.IntVar(&o.minPar, "minpar", -1, "parity floor for a short block that gets parity: at least this many parity packets, capped by max (-1: 2 with -f k:min:max, else 0)")
-	f.IntVar(&o.reportClasses, "report-classes", 0, "with each loss report, also send the loss in full and in short blocks, for a peer with -steer and -shorteps: the peer's data packets per full block, its -f k (0: off)")
+	f.IntVar(&o.reportClasses, "report-classes", 0, "ignored, and removed soon: the class report goes with every loss report, by the k that the peer reports")
 	f.BoolVar(&o.wireGSO, "wire-gso", false, "group equal-size wire packets using UDP_SEGMENT (with -k, padding is chosen per run of equal-size packets, issue #52)")
 	f.BoolVar(&o.gso, "gso", false, "send decoded packets to local WireGuard with UDP segmentation offload, grouping runs of equal-size packets (Linux 4.18+; helps on a saturated line, issue #46)")
 	f.IntVar(&o.gsoLimit, "gso-limit", 64, "with -gso or -wire-gso: most packets per group (2..64)")
-	f.IntVar(&o.peerMax, "peer-max", 0, "the peer's max parity (its -f k:min:max): leave loss runs longer than twice this, which no parity it can send repairs in full, out of the loss reports (0: report all loss)")
+	f.IntVar(&o.peerMax, "peer-max", 0, "ignored, and removed soon: loss runs longer than twice the max that the peer reports, which no parity it can send repairs in full, are left out of the loss reports. Only an explicit 0 has an effect, for measurements: report all loss")
 	f.BoolVar(&o.paceObs, "pace-obs", false, "with -pace: record pacer observations in -trace (fectrace pacelat) and add pacer counters to the stats line (issue #44)")
 	f.StringVar(&o.pace, "pace", "", "pace the FEC sends at this rate ceiling, bit/s, e.g. 500M: the shaper's rate plus room for parity (empty: off)")
 	f.DurationVar(&o.paceDelay, "pace-delay", 100*time.Millisecond, "with -pace: queue-age bound; a packet that has waited this long is sent at once, above the ceiling")
@@ -160,7 +162,7 @@ func parseOptions(name string, args []string, out io.Writer) (*rawOptions, error
 	f.StringVar(&o.pipelineTx, "pipeline-tx", "off", "run the encode direction (WireGuard -> wire), client and server, as goroutines: off, 2 (read+encode | write) or 3 (read | encode | write) (issue #46)")
 	f.StringVar(&o.pipeline, "pipeline", "off", "client: run the decode direction (server -> WireGuard) as goroutines: off, 2 (read+decode | write) or 3 (read | decode | write) (issue #46)")
 	f.BoolVar(&o.pipeProf, "pipe-prof", false, "TEST ONLY: lock the client decode direction's goroutines to threads and add per-stage CPU and waits, handoff delays, queue high-water marks and read->settle latency to the stats line (issue #46)")
-	f.BoolVar(&o.reportTarget, "report-target", false, "send the parity target (-status par_target, k, max) with each loss report (tReportT, issue #62); the peer must read tReportT (it drops them otherwise)")
+	f.BoolVar(&o.reportTarget, "report-target", false, "ignored, and removed soon: every loss report has the parity target (-status par_target, k, max)")
 	f.StringVar(&o.status, "status", "", "every 100 ms, write counters as one key=value line to this file (temp file + rename; empty: off)")
 	f.BoolVar(&o.statusOptional, "status-optional", false, "with -status: if the first write fails, log it and keep forwarding (and retrying) instead of exiting")
 	f.StringVar(&o.trace, "trace", "", "write per-packet trace files into this directory (issue #14; empty: off)")
@@ -254,6 +256,14 @@ func (o *rawOptions) validate() (*settings, error) {
 	if o.peerMax < 0 || o.peerMax >= maxShards {
 		return nil, fmt.Errorf("-peer-max %d: want 0..%d", o.peerMax, maxShards-1)
 	}
+	o.flags.Visit(func(f *flag.Flag) {
+		switch {
+		case f.Name == "peer-max" && o.peerMax == 0:
+			s.keepLongRuns = true
+		case f.Name == "peer-max" || f.Name == "report-classes" || f.Name == "report-target":
+			s.ignored = append(s.ignored, "-"+f.Name)
+		}
+	})
 	if o.minPar < -1 || o.minPar > maxShards {
 		return nil, fmt.Errorf("-minpar %d: want 0..%d, or -1 for the default", o.minPar, maxShards)
 	}

@@ -66,7 +66,7 @@ func Load(paths []string) ([]*Set, error) {
 		sort.Slice(s.Parts, func(i, j int) bool { return s.Parts[i].Header.Part < s.Parts[j].Header.Part })
 		s.Header = s.Parts[0].Header
 		// Wire sizes are computed per part: parts of one stream must agree on them. And one
-		// receiver sent all its reports with one -peer-max.
+		// receiver sent all its reports with one -peer-max, or all by what it learned.
 		for _, f := range s.Parts[1:] {
 			if h := &f.Header; h.FixedWireOverhead != s.Header.FixedWireOverhead || h.Obfs != s.Header.Obfs {
 				return nil, fmt.Errorf("%s: part %d has fixed_wire_overhead %d, obfs %v; part %d has %d, %v",
@@ -74,6 +74,9 @@ func Load(paths []string) ([]*Set, error) {
 			}
 			if h := &f.Header; h.PeerMax != s.Header.PeerMax {
 				return nil, fmt.Errorf("%s: part %d has peer_max %d; part %d has %d", f.Path, h.Part, h.PeerMax, s.Header.Part, s.Header.PeerMax)
+			}
+			if h := &f.Header; (h.Learned == nil) != (s.Header.Learned == nil) {
+				return nil, fmt.Errorf("%s: only one of parts %d and %d has learned_peer_max", f.Path, s.Header.Part, h.Part)
 			}
 		}
 		// The replay runs one controller over all of a sender's parts.
@@ -444,22 +447,14 @@ type ClassRx struct {
 }
 
 // ReportRx is a loss report as the sender received it: when (µs), and its counters (shards
-// expected, lost net of late arrivals, data unrecovered; cumulative, mod 2^16). With a receiver's
-// -peer-max (Result.PeerMax) they leave out its long loss runs, so they are what the controller
+// expected, lost net of late arrivals, data unrecovered; cumulative, mod 2^16). They leave out
+// long loss runs (Result.PeerMax), so they are what the controller
 // saw, not the line's loss. The packets give that.
 type ReportRx struct {
 	At      int64
 	E, L, U uint16
 	Classes []ClassRx // class reports received since the last one, which it acts on (issue #82)
 	Share   uint16    // with -steer: the data share it was judged at, in 1/65535 (0: unknown)
-}
-
-// PeerMax is the receiver's -peer-max while it recorded (issue #22), 0 if off.
-func (r *Result) PeerMax() int {
-	if r.Pair.RX == nil {
-		return 0
-	}
-	return r.Pair.RX.Header.PeerMax
 }
 
 // LossRate is lost / (delivered + late + lost): the line's loss on judged packets.

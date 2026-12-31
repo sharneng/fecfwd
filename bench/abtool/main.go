@@ -6,6 +6,7 @@
 //	abtool attack -r ADDR -mode udp|tun ...        hostile load against a hub
 //	abtool sample -i DUR -o FILE                   RSS and CPU of every fecfwd process
 //	abtool report DIR                              the A/B tables (see report.go)
+//	abtool reports DIR                             long loss runs left out against all reported (see reports.go)
 //	abtool now                                     unix ns (marks an action's time)
 //
 // The flow pair stands in for WireGuard over UDP mode: the server sends to the address the
@@ -48,6 +49,8 @@ func main() {
 		sample(args)
 	case "report":
 		report(args)
+	case "reports":
+		reports(args)
 	case "now":
 		fmt.Println(time.Now().UnixNano()) // the container's clock, for action times
 	default:
@@ -56,7 +59,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: abtool flow-server|flow-client|attack|sample|report [flags]")
+	fmt.Fprintln(os.Stderr, "usage: abtool flow-server|flow-client|attack|sample|report|reports [flags]")
 	os.Exit(2)
 }
 
@@ -79,6 +82,7 @@ func flowServer(args []string) {
 	rate := fs.Float64("rate", 50, "Mbit/s of UDP payload")
 	size := fs.Int("len", 1300, "payload bytes per packet")
 	burst := fs.Int("burst", 1, "packets sent back to back each time (same average rate): microbursts for a shallow bottleneck")
+	spike := fs.Int("spike", 0, "once a second, this many packets back to back as well: a queue that overflows now and then")
 	check(fs.Parse(args))
 	*burst = max(*burst, 1)
 	c, err := net.ListenPacket("udp", *addr)
@@ -101,6 +105,7 @@ func flowServer(args []string) {
 	pkt := make([]byte, max(*size, flowHdr))
 	gap := time.Duration(float64(len(pkt)*8**burst) / (*rate * 1e6) * float64(time.Second))
 	next := time.Now()
+	nextSpike := next.Add(time.Second)
 	seq := uint64(1)
 	for {
 		if d := time.Until(next); d > 0 {
@@ -114,7 +119,12 @@ func flowServer(args []string) {
 		if a == nil {
 			continue
 		}
-		for range *burst {
+		n := *burst
+		if *spike > 0 && !time.Now().Before(nextSpike) {
+			n += *spike
+			nextSpike = time.Now().Add(time.Second)
+		}
+		for range n {
 			binary.BigEndian.PutUint64(pkt, seq)
 			binary.BigEndian.PutUint64(pkt[8:], uint64(time.Now().UnixNano()))
 			c.WriteTo(pkt, a) // errors (no route for a moment) are loss, which the client counts
