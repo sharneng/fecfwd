@@ -18,12 +18,11 @@ import (
 // returns the wire packets, with the block sequence (random per loop) cleared.
 func txRun(t *testing.T, mode, count int, slow bool) [][]byte {
 	t.Helper()
-	oldMode, oldHook := txPipeMode, txWriteHook
-	txPipeMode = mode
+	defer func(h func()) { txWriteHook = h }(txWriteHook)
+	defer setConf(func(s *settings) { s.pipelineTx = mode })()
 	if slow {
 		txWriteHook = func() { time.Sleep(200 * time.Microsecond) }
 	}
-	defer func() { txPipeMode, txWriteHook = oldMode, oldHook }()
 	lo := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
 	src, _ := net.ListenUDP("udp4", lo)
 	out, _ := net.ListenUDP("udp4", lo)
@@ -75,9 +74,7 @@ func txRun(t *testing.T, mode, count int, slow bool) [][]byte {
 // The pipelined encode directions send exactly what the inline loop sends, in order: data,
 // parity (computed from buffers the writer hasn't sent yet) and nothing reused early.
 func TestTxPipeMatchesInline(t *testing.T) {
-	old := *fTimeout
-	*fTimeout = time.Hour // blocks close full only: the same blocks whatever the timing
-	defer func() { *fTimeout = old }()
+	t.Cleanup(setConf(func(s *settings) { s.timeout = time.Hour })) // blocks close full only: the same blocks whatever the timing
 	const count = 4000
 	want := txRun(t, 1, count, false)
 	if len(want) != count+count/20*10 {
@@ -100,9 +97,7 @@ func TestTxPipeMatchesInline(t *testing.T) {
 
 // With nothing more to read, the deadline closes the short block (the idle step).
 func TestTxPipeShortBlock(t *testing.T) {
-	old := *fTimeout
-	*fTimeout = 20 * time.Millisecond
-	defer func() { *fTimeout = old }()
+	t.Cleanup(setConf(func(s *settings) { s.timeout = 20 * time.Millisecond }))
 	for _, mode := range []int{1, 2, 3} {
 		got := txRun(t, mode, 25, false)
 		if len(got) <= 25+10 {
@@ -113,17 +108,12 @@ func TestTxPipeShortBlock(t *testing.T) {
 
 // -pipeline-tx is unpaced only: -pace (or -pace-obs) and -trace are refused at startup.
 func TestTxPipeFlagLimits(t *testing.T) {
-	oldTx, oldPace, oldObs, oldTrace, oldMode := *fPipelineTx, *fPace, *fPaceObs, *fTrace, txPipeMode
-	defer func() {
-		*fPipelineTx, *fPace, *fPaceObs, *fTrace, txPipeMode = oldTx, oldPace, oldObs, oldTrace, oldMode
-	}()
 	for _, c := range []struct {
-		tx, pace, trace string
-		obs, ok         bool
-	}{{"2", "", "", false, true}, {"3", "", "", false, true}, {"2", "500M", "", false, false}, {"3", "", "", true, false},
-		{"2", "", "/tmp/x", false, false}, {"off", "500M", "/tmp/x", true, true}} {
-		*fPipelineTx, *fPace, *fPaceObs, *fTrace = c.tx, c.pace, c.obs, c.trace
-		if err := parsePipelineTx(); (err == nil) != c.ok {
+		args string
+		ok   bool
+	}{{"-pipeline-tx 2", true}, {"-pipeline-tx 3", true}, {"-pipeline-tx 2 -pace 500M", false}, {"-pipeline-tx 3 -pace 500M -pace-obs", false},
+		{"-pipeline-tx 2 -trace /tmp/x", false}, {"-pipeline-tx off -pace 500M -pace-obs -trace /tmp/x", true}} {
+		if _, err := parseArgs("-c -l :0 -r 127.0.0.1:9 " + c.args); (err == nil) != c.ok {
 			t.Errorf("%+v: err %v", c, err)
 		}
 	}
@@ -144,9 +134,9 @@ func TestTxPipeObfsCharge(t *testing.T) {
 // With -k, -status's wire packets and bytes are the same inline and pipelined (the -shorteps
 // split is the shared sender's, covered by the epswire tests).
 func TestTxPipeStatusWithObfs(t *testing.T) {
-	oldOb, oldTimeout := ob, *fTimeout
-	ob, *fTimeout = newObfs("test-key"), 20*time.Millisecond
-	defer func() { ob, *fTimeout = oldOb, oldTimeout }()
+	defer func(o *obfs) { ob = o }(ob)
+	ob = newObfs("test-key")
+	t.Cleanup(setConf(func(s *settings) { s.timeout = 20 * time.Millisecond }))
 	type wire struct{ pkts, bytes, eps uint64 }
 	run := func(mode int) (wire, int) {
 		p0, b0, e0 := stc.wire.load()
@@ -168,9 +158,7 @@ func TestTxPipeStatusWithObfs(t *testing.T) {
 // -pipeline-tx 3: a block whose deadline passed closes before queued input can join it
 // (review of #48: the select picked either).
 func TestTxPipeExpiredBlockBeforeQueuedInput(t *testing.T) {
-	old := *fTimeout
-	*fTimeout = 4 * time.Millisecond
-	defer func() { *fTimeout = old }()
+	t.Cleanup(setConf(func(s *settings) { s.timeout = 4 * time.Millisecond }))
 	for trial := range 100 {
 		p := &pool{}
 		pipe := newTxPipe(sock{}, newWriter(sock{}, nil), p, nil)
@@ -203,11 +191,10 @@ func TestTxPipeExpiredBlockBeforeQueuedInput(t *testing.T) {
 // full, and sends nothing after stop: what was queued is dropped, not sent late alongside a new
 // session's packets (review of #48).
 func TestTxPipeReapDropsQueued(t *testing.T) {
-	oldMode, oldHook, oldTimeout := txPipeMode, txWriteHook, *fTimeout
-	defer func() { txPipeMode, txWriteHook, *fTimeout = oldMode, oldHook, oldTimeout }()
-	*fTimeout = time.Hour
+	defer func(h func()) { txWriteHook = h }(txWriteHook)
+	t.Cleanup(setConf(func(s *settings) { s.timeout = time.Hour }))
 	for _, mode := range []int{2, 3} {
-		txPipeMode = mode
+		setConf(func(s *settings) { s.pipelineTx = mode })
 		hold, held := make(chan struct{}), make(chan struct{}, 1)
 		var holding atomic.Bool
 		txWriteHook = func() {

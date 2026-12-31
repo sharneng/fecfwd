@@ -7,6 +7,7 @@ import (
 	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -33,10 +34,10 @@ type tunObfsPeers struct {
 func newTunObfsPeers(t *testing.T, mode byte) *tunObfsPeers {
 	t.Helper()
 	c, s := tunTestPeers(t, mode)
-	if c.obfsKey() != s.obfsKey() {
+	if pskObfsKey(c.psk) != pskObfsKey(s.psk) {
 		t.Fatal("the two ends derive different keys from one PSK")
 	}
-	c.ob, s.ob = newObfs(c.obfsKey()), newObfs(s.obfsKey())
+	c.ob, s.ob = newObfs(pskObfsKey(c.psk)), newObfs(pskObfsKey(s.psk))
 	p := &tunObfsPeers{c: c, s: s, now: time.Now(),
 		cAddr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}, sAddr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 5678}}
 	c.remote = p.sAddr
@@ -216,11 +217,12 @@ func TestTunObfsNoFixedBytes(t *testing.T) {
 // padding per run, the TUN writer seals and then wraps with it, the runs group, and every
 // packet opens. The trace's wire length formula and the pacer's charge cover the real size.
 func TestTunObfsWriterGSO(t *testing.T) {
-	defer func(a *tunTransport, o *obfs, wg, on bool) { tunAuth, ob, *fWireGSO, gsoOn = a, o, wg, on }(tunAuth, ob, *fWireGSO, gsoOn)
+	defer func(a *tunTransport, o *obfs, on bool) { tunAuth, ob, gsoOn = a, o, on }(tunAuth, ob, gsoOn)
+	t.Cleanup(setConf(func(s *settings) { s.wireGSO = true }))
 	p := newTunObfsPeers(t, tunGCM)
 	p.handshake(t)
 	tunAuth, ob = p.c, p.c.ob
-	*fWireGSO, gsoOn = true, true
+	gsoOn = true
 	w := newWriter(sock{wire: true}, ob)
 	if w.ob != nil || w.tw == nil || w.tw.ob != ob || w.pads == nil {
 		t.Fatal("TUN writer: -k should move to the TUN writer")
@@ -271,54 +273,42 @@ func TestTunObfsWriterGSO(t *testing.T) {
 // not the PSK itself.
 func TestTunObfsKey(t *testing.T) {
 	c, s := tunTestPeers(t, tunGMAC)
-	if c.obfsKey() != s.obfsKey() || len(c.obfsKey()) != 32 {
+	if pskObfsKey(c.psk) != pskObfsKey(s.psk) || len(pskObfsKey(c.psk)) != 32 {
 		t.Fatal("ends disagree")
 	}
-	if c.obfsKey() == string(c.psk) {
+	if pskObfsKey(c.psk) == string(c.psk) {
 		t.Fatal("the key is the PSK")
 	}
 	// the derivation is part of the wire format: both ends' builds must agree on it
 	mac := hmac.New(sha256.New, c.psk)
 	mac.Write([]byte("fecfwd FT01 obfuscation v1"))
-	if c.obfsKey() != string(mac.Sum(nil)) {
+	if pskObfsKey(c.psk) != string(mac.Sum(nil)) {
 		t.Fatal("the derivation changed")
 	}
 	o := newTunTransport(true, tunGMAC, c.key, c.peerKey, bytes.Repeat([]byte{7}, 32))
-	if o.obfsKey() == c.obfsKey() {
+	if pskObfsKey(o.psk) == pskObfsKey(c.psk) {
 		t.Fatal("another PSK, the same key")
 	}
 }
 
 // -tun accepts -k now (not local -gso), and refuses -k - without a PSK (-tun-unsafe).
 func TestTunObfsFlags(t *testing.T) {
-	defer func(tun, k string, gso, unsafe bool) { *fTun, *fKey, *fGSO, *fTunUnsafe = tun, k, gso, unsafe }(*fTun, *fKey, *fGSO, *fTunUnsafe)
-	*fTun = "tun0"
-	*fKey, *fGSO, *fTunUnsafe = "", true, false
-	if tunSetup() == nil {
+	const ends = "-c -l :9 -r 127.0.0.1:9 -tun tun0 "
+	if _, err := parseArgs(ends + "-tun-unsafe -gso"); err == nil {
 		t.Error("-tun -gso accepted")
 	}
-	*fKey, *fGSO, *fTunUnsafe = "-", false, true
-	if err := tunSetup(); err == nil || !strings.Contains(err.Error(), "-k -") {
+	if _, err := parseArgs(ends + "-tun-unsafe -k -"); err == nil || !strings.Contains(err.Error(), "-k -") {
 		t.Errorf("-tun-unsafe -k -: %v, want -k -'s refusal", err)
 	}
-	if tunKeyOvh() != obfsOvh {
-		t.Errorf("tunKeyOvh %d with -k", tunKeyOvh())
-	}
-	*fKey = ""
-	if tunKeyOvh() != 0 {
-		t.Errorf("tunKeyOvh %d without -k", tunKeyOvh())
+	plain, withK := mustSettings(ends+"-tun-unsafe"), mustSettings(ends+"-tun-unsafe -k x")
+	if d := plain.size.payload - withK.size.payload; d != obfsOvh {
+		t.Errorf("-k takes %d bytes off the default payload, want %d", d, obfsOvh)
 	}
 }
 
 // In authenticated mode the path MTU must fit the largest control datagram, the initiation
 // (144 bytes, plus -k's 18, plus 28 of IPv4/UDP), not only the largest data packet.
 func TestTunObfsHandshakeMTU(t *testing.T) {
-	defer func(tun, k, kf, priv, peer, psk string, mtu int, client bool, a *tunTransport, mp, bs int) {
-		*fTun, *fKey, *fKeyFile, *fTunPrivate, *fTunPeer, *fTunKey, *fTunPathMTU, *fClient = tun, k, kf, priv, peer, psk, mtu, client
-		tunAuth = a
-		setMaxPayload(mp)
-		bufSize = bs
-	}(*fTun, *fKey, *fKeyFile, *fTunPrivate, *fTunPeer, *fTunKey, *fTunPathMTU, *fClient, tunAuth, maxPayload, bufSize)
 	dir := t.TempDir()
 	write := func(name string, b []byte) string {
 		path := filepath.Join(dir, name)
@@ -335,22 +325,18 @@ func TestTunObfsHandshakeMTU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	*fTun, *fClient, *fKeyFile = "tun0", true, ""
-	*fTunPrivate, *fTunPeer = write("c.private", c.Bytes()), write("s.public", s.PublicKey().Bytes())
-	*fTunKey = write("psk", bytes.Repeat([]byte{9}, 32))
-	setMaxPayload(68) // a small data packet: the initiation is the larger datagram
+	// a small data packet: the initiation is the larger datagram
+	line := "-c -l :0 -r 127.0.0.1:9 -tun tun0 -maxpkt 68 -tun-private-key " + write("c.private", c.Bytes()) +
+		" -tun-peer-key " + write("s.public", s.PublicKey().Bytes()) + " -tun-auth-keyfile " + write("psk", bytes.Repeat([]byte{9}, 32))
 	for _, k := range []struct {
-		key string
-		min int
-	}{{"", tunInitLen + 28}, {"-", tunInitLen + obfsOvh + 28}} {
-		*fKey = k.key
-		*fTunPathMTU = k.min
-		if err := tunSetup(); err != nil {
-			t.Errorf("-k %q: path MTU %d refused: %v", k.key, k.min, err)
+		flag string
+		min  int
+	}{{"", tunInitLen + 28}, {" -k -", tunInitLen + obfsOvh + 28}} {
+		if _, err := parseArgs(fmt.Sprintf("%s%s -tun-path-mtu %d", line, k.flag, k.min)); err != nil {
+			t.Errorf("%q: path MTU %d refused: %v", k.flag, k.min, err)
 		}
-		*fTunPathMTU = k.min - 1
-		if err := tunSetup(); err == nil || !strings.Contains(err.Error(), "handshake") {
-			t.Errorf("-k %q: path MTU %d: %v, want the handshake refusal", k.key, k.min-1, err)
+		if _, err := parseArgs(fmt.Sprintf("%s%s -tun-path-mtu %d", line, k.flag, k.min-1)); err == nil || !strings.Contains(err.Error(), "handshake") {
+			t.Errorf("%q: path MTU %d: %v, want the handshake refusal", k.flag, k.min-1, err)
 		}
 	}
 }

@@ -10,9 +10,7 @@ import (
 
 // withProf sets the FEC profile for the test.
 func withProf(t *testing.T, k, max int, adaptive bool) {
-	old := parProf
-	t.Cleanup(func() { parProf = old })
-	parProf.k, parProf.max, parProf.adaptive = k, max, adaptive
+	t.Cleanup(setConf(func(s *settings) { s.k, s.max, s.adaptive = k, max, adaptive }))
 }
 
 // parSender registers an encode loop's sender with controller a (nil: fixed FEC).

@@ -21,20 +21,36 @@ func localAddrPort(a *net.UDPAddr) (netip.AddrPort, bool) {
 	return ap, true
 }
 
-func resolveLocalPeer(value string, client, tun bool) (*net.UDPAddr, error) {
+// parseLocalPeer checks -local-peer as far as that takes no lookup (see parseEndpoint).
+func parseLocalPeer(value string, client, tun bool) (endpoint, error) {
 	if value == "" {
-		return nil, nil
+		return endpoint{}, nil
 	}
 	if !client || tun {
-		return nil, fmt.Errorf("-local-peer requires UDP client mode (-c without -tun)")
+		return endpoint{}, fmt.Errorf("-local-peer requires UDP client mode (-c without -tun)")
 	}
-	a, err := net.ResolveUDPAddr("udp4", value)
+	e, err := parseEndpoint(value)
 	if err != nil {
-		return nil, fmt.Errorf("-local-peer %q: %w", value, err)
+		return e, fmt.Errorf("-local-peer %q: %w", value, err)
+	}
+	if e.addr != nil {
+		_, err = resolveLocalPeer(e)
+	}
+	return e, err
+}
+
+// resolveLocalPeer is -local-peer's address, nil if it isn't set.
+func resolveLocalPeer(e endpoint) (*net.UDPAddr, error) {
+	if e.text == "" {
+		return nil, nil
+	}
+	a, err := e.resolve()
+	if err != nil {
+		return nil, fmt.Errorf("-local-peer %q: %w", e.text, err)
 	}
 	ap, ok := localAddrPort(a)
 	if !ok {
-		return nil, fmt.Errorf("-local-peer %q: want a unicast IPv4 address and nonzero UDP port", value)
+		return nil, fmt.Errorf("-local-peer %q: want a unicast IPv4 address and nonzero UDP port", e.text)
 	}
 	return net.UDPAddrFromAddrPort(ap), nil
 }

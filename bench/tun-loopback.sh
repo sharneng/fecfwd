@@ -1,9 +1,11 @@
 #!/bin/sh
-# Local isolated Linux integration. Usage: bench/tun-loopback.sh LINUX_BINARY IMAGE
+# Local isolated Linux integration. Usage: bench/tun-loopback.sh LINUX_BINARY IMAGE [CLIENT_BINARY]
+# CLIENT_BINARY: another build for the client end, e.g. an older one (default: the same).
 # IMAGE must contain iproute2, ping, and python3, and /dev/net/tun must be available.
 set -eu
 binary=$(realpath "$1")
 image=$2
+client_binary=$(realpath "${3:-$1}")
 tmp=$(mktemp -d)
 name="fec-tun-test-$$"
 server="$name-s"
@@ -15,7 +17,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 umask 077
-cp "$binary" "$tmp/fecfwd"
+cp "$binary" "$tmp/fecfwd-s"
+cp "$client_binary" "$tmp/fecfwd-c"
 for peer in s c; do
     openssl genpkey -algorithm X25519 -out "$tmp/$peer.pem"
     openssl pkey -in "$tmp/$peer.pem" -outform DER | tail -c 32 > "$tmp/$peer.private"
@@ -42,8 +45,8 @@ for case in "gmac 2 off" "gcm 3 off" "gcm 2 3" "poly1305 2 off" "chacha20poly130
     if [ "$tx" = off ]; then
         extra="-pace 100M -pace-obs -trace /test/trace-$mode"
     fi
-    docker exec -d "$server" sh -c "exec /test/fecfwd -s -tun fec0 -maxpkt 1340 -l :41000         -tun-private-key /test/s.private -tun-peer-key /test/c.public -tun-auth-keyfile /test/psk         -tun-allow-src 10.91.0.2/32 -tun-auth-alg $mode -pipeline $rx -pipeline-tx $tx         -wire-gso -f 20:10 -stats 1s -tun-wire-trace /test/$mode-$tx-wire.csv $extra >/test/$mode-$tx-server.log 2>&1"
-    docker exec -d "$client" sh -c "exec /test/fecfwd -c -tun fec0 -maxpkt 1340 -l :0 -r $server_ip:41000         -tun-private-key /test/c.private -tun-peer-key /test/s.public -tun-auth-keyfile /test/psk         -tun-auth-alg $mode -pipeline $rx -pipeline-tx $tx -wire-gso -f 20:10 -stats 1s         >/test/$mode-$tx-client.log 2>&1"
+    docker exec -d "$server" sh -c "exec /test/fecfwd-s -s -tun fec0 -maxpkt 1340 -l :41000         -tun-private-key /test/s.private -tun-peer-key /test/c.public -tun-auth-keyfile /test/psk         -tun-allow-src 10.91.0.2/32 -tun-auth-alg $mode -pipeline $rx -pipeline-tx $tx         -wire-gso -f 20:10 -stats 1s -tun-wire-trace /test/$mode-$tx-wire.csv $extra >/test/$mode-$tx-server.log 2>&1"
+    docker exec -d "$client" sh -c "exec /test/fecfwd-c -c -tun fec0 -maxpkt 1340 -l :0 -r $server_ip:41000         -tun-private-key /test/c.private -tun-peer-key /test/s.public -tun-auth-keyfile /test/psk         -tun-auth-alg $mode -pipeline $rx -pipeline-tx $tx -wire-gso -f 20:10 -stats 1s         >/test/$mode-$tx-client.log 2>&1"
     if ! docker exec "$client" ping -I 10.91.0.2 -c 10 -i 0.2 -W 1 10.91.0.1; then
         cat "$tmp/$mode-$tx-server.log" "$tmp/$mode-$tx-client.log"
         exit 1

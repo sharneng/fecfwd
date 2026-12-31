@@ -26,7 +26,6 @@ package main
 // The stats line only; -status doesn't carry these (deferred, see #47).
 
 import (
-	"flag"
 	"fmt"
 	"math/bits"
 	"runtime"
@@ -35,16 +34,7 @@ import (
 	"time"
 )
 
-var (
-	fPipeProf = flag.Bool("pipe-prof", false, "TEST ONLY: lock the client decode direction's goroutines to threads and add per-stage CPU and waits, handoff delays, queue high-water marks and read->settle latency to the stats line (issue #46)")
-	pm        *pipeMetrics // set from -pipe-prof (nil: off)
-)
-
-func pipeProfSetup() {
-	if *fPipeProf {
-		pm = &pipeMetrics{}
-	}
-}
+var pm *pipeMetrics // set from -pipe-prof (nil: off)
 
 var monoBase = time.Now()
 

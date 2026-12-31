@@ -108,12 +108,10 @@ func TestPaceObsSettleOutcomes(t *testing.T) {
 // withPaceObs turns on -pace with -pace-obs and a tracer for a test.
 func withPaceObs(t *testing.T, cfg pace.Config) *tracer {
 	t.Helper()
-	oc, oo, ot := paceCfg, *fPaceObs, trc
-	paceCfg = &cfg
-	*fPaceObs = true
+	ot, restore := trc, setConf(func(s *settings) { s.pace, s.paceObs = &cfg, true })
 	tr := startTracer(t, 64)
 	trc = tr
-	t.Cleanup(func() { paceCfg, *fPaceObs, trc = oc, oo, ot; resetSctr() })
+	t.Cleanup(func() { trc = ot; restore(); resetSctr() })
 	return tr
 }
 
@@ -524,9 +522,9 @@ func TestPaceObsFenceRotation(t *testing.T) {
 func TestPaceObsV1Unchanged(t *testing.T) {
 	cfg := pace.Config{Rate: 20e6 / 8, Burst: 16 << 10, MaxAge: 8e6, MaxBytes: 300 << 10}
 	tr := withPaceObs(t, cfg)
-	*fPaceObs = false
+	setConf(func(s *settings) { s.paceObs = false })
 	tx := tr.newStream("server", "tx", "l", "r", 1)
-	*fPaceObs = true
+	setConf(func(s *settings) { s.paceObs = true })
 	rx := tr.newStream("server", "rx", "l", "r", 1)
 	for _, s := range []*stream{tx, rx} {
 		if s.obs || s.hdr.Version != tf.Version || s.hdr.Pace != nil || s.hdr.PaceObs {
@@ -650,15 +648,14 @@ func (l *loopSim) runPart(arr []int64, size []int) {
 
 // -status gets the cumulative -pace-obs counters only with -pace-obs.
 func TestPaceObsStatusKeys(t *testing.T) {
-	oc, oo := paceCfg, *fPaceObs
-	defer func() { paceCfg, *fPaceObs = oc, oo }()
-	paceCfg = &pace.Config{Rate: 1e6, Burst: 3000, MaxAge: 1e7, MaxBytes: 1 << 20}
-	*fPaceObs = false
+	t.Cleanup(setConf(func(s *settings) {
+		s.pace = &pace.Config{Rate: 1e6, Burst: 3000, MaxAge: 1e7, MaxBytes: 1 << 20}
+	}))
 	st := snapshot(monoNow())
 	if strings.Contains(string(st.line()), "pace_late_pkts") {
 		t.Fatal("pace-obs keys without -pace-obs")
 	}
-	*fPaceObs = true
+	setConf(func(s *settings) { s.paceObs = true })
 	st = snapshot(monoNow())
 	l := string(st.line())
 	for _, k := range []string{"pace_credit_pkts=", "pace_age_pkts=", "pace_size_pkts=", "pace_late_pkts=", "pace_backlog_ns=", "pace_clipped_bytes="} {

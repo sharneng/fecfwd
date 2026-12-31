@@ -166,13 +166,9 @@ func TestGSOFallbackAfterPrefix(t *testing.T) {
 }
 
 func TestGSOFlagLimits(t *testing.T) {
-	old, oldL, oldOn := *fGSO, *fGSOLimit, gsoOn
-	defer func() { *fGSO, *fGSOLimit, gsoOn = old, oldL, oldOn }()
-	*fGSO = true
-	for _, l := range []int{1, 65} {
-		*fGSOLimit = l
-		if parseGSO() == nil {
-			t.Errorf("-gso-limit %d accepted", l)
+	for _, l := range []string{"1", "65"} {
+		if _, err := parseArgs("-c -l :0 -r 127.0.0.1:9 -gso -gso-limit " + l); err == nil {
+			t.Errorf("-gso-limit %s accepted", l)
 		}
 	}
 }

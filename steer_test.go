@@ -35,7 +35,7 @@ func TestSteerClosedLoop(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")
 	}
-	defer func(s bool, g float64) { *fSteer, *fTarget = s, g }(*fSteer, *fTarget)
+	t.Cleanup(setConf(func(*settings) {}))
 	for _, c := range []struct {
 		name string
 		ch   func() channel
@@ -55,7 +55,6 @@ func TestSteerClosedLoop(t *testing.T) {
 		{"short blocks", func() channel { return randomLoss(0.2) }, 1, 5000, loopOpts{short: 3, minpar: 2, delay: 200 * time.Millisecond}},
 		{"few reports", func() channel { return uneven(0.09) }, 2, 20000, loopOpts{delay: 200 * time.Millisecond, reportLoss: 0.7}},
 	} {
-		*fTarget = c.goal
 		warm, dur := time.Minute, 4*time.Minute
 		if c.pps > 5000 {
 			dur = time.Minute
@@ -63,9 +62,9 @@ func TestSteerClosedLoop(t *testing.T) {
 		if c.goal < 1 { // 20 packets lost at 0.1 % take 4 s
 			warm, dur = 3*time.Minute, 5*time.Minute
 		}
-		*fSteer = false
+		setConf(func(s *settings) { s.target, s.steer = c.goal, false })
 		r0, m0 := closedLoopWith(t, 20, 0, 25, c.ch(), c.pps, warm, dur, c.o)
-		*fSteer = true
+		setConf(func(s *settings) { s.steer = true })
 		r, m := closedLoopWith(t, 20, 0, 25, c.ch(), c.pps, warm, dur, c.o)
 		t.Logf("%-12s target %.1f%%: steered %.3f%% lost, avg m %.1f | not steered %.3f%%, %.1f", c.name, c.goal, 100*r, m, 100*r0, m0)
 		if q := 100 * r / c.goal; q < 0.75 || q > 1.25 {

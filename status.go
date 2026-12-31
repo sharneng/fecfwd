@@ -1,7 +1,6 @@
 package main
 
 import (
-	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -17,12 +16,9 @@ import (
 // sees a whole line or the previous one. The writer only reads atomics and briefly holds the
 // wire totals' lock, never across I/O, so a slow reader or a slow disk can't hold up packet
 // handling.
-var fStatus = flag.String("status", "", "every 100 ms, write counters as one key=value line to this file (temp file + rename; empty: off)")
-
+//
 // -status-optional (issue #62): a failed first write is logged, not fatal, so telemetry can never
 // stop a working tunnel; the writer keeps retrying every statusEvery.
-var fStatusOptional = flag.Bool("status-optional", false, "with -status: if the first write fails, log it and keep forwarding (and retrying) instead of exiting")
-
 const statusEvery = 100 * time.Millisecond
 
 // Status counters, process-wide and cumulative: every session's encode loop adds to them, so
@@ -54,13 +50,6 @@ func (c *wireCtr) load() (pkts, bytes, eps uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.pkts, c.bytes, c.epsByt
-}
-
-// parProf is the FEC profile (-f), for par_k, par_max and par_target's defaults (issue #42):
-// k data packets per full block, and max parity (adaptive) or m (fixed).
-var parProf struct {
-	k, max   int
-	adaptive bool
 }
 
 // Live encode loops, for the gauges: one per session on a server, one on a client.
@@ -123,12 +112,12 @@ func snapshotAt(now int64, wall time.Time) status {
 		escapes: sctr.escapes.Load(), excessBytes: sctr.excessBytes.Load(),
 	}
 	st.wirePkts, st.wireBytes, st.epsWireBytes = stc.wire.load()
-	if *fPaceObs && paceCfg != nil {
+	if conf.paceObs && conf.pace != nil {
 		st.obs = true
 		st.obsCredit, st.obsAge, st.obsSize = octr.funded.Load(), octr.age.Load(), octr.size.Load()
 		st.obsLate, st.obsBacklog, st.obsClipped = sctr.late.Load(), octr.backlogNS.Load(), octr.clipped.Load()
 	}
-	st.parK, st.parMax = parProf.k, parProf.max
+	st.parK, st.parMax = conf.k, conf.max
 	st.peer = peerT.shown.Load()
 	senders.Lock()
 	st.sessions = len(senders.set)

@@ -19,7 +19,6 @@ package main
 import (
 	"encoding/binary"
 	"errors"
-	"flag"
 	"fmt"
 	"log"
 	"math"
@@ -34,13 +33,6 @@ import (
 
 	fm "github.com/sharneng/fecfwd/internal/fecmodel"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
-)
-
-var (
-	fTrace        = flag.String("trace", "", "write per-packet trace files into this directory (issue #14; empty: off)")
-	fTraceLeg     = flag.String("trace-leg", "", "with -trace: stable leg ID in file names and headers (default: host name)")
-	fTraceBuf     = flag.Int("trace-buf", 2<<20, "with -trace: memory for trace buffers, bytes, process-wide")
-	fTraceMinFree = flag.Int64("trace-min-free", 1<<30, "with -trace: stop tracing below this much free space, bytes")
 )
 
 const (
@@ -140,17 +132,17 @@ var trc *tracer
 
 // traceStart sets up tracing if -trace is given.
 func traceStart() {
-	if *fTrace == "" {
+	if conf.trace == "" {
 		return
 	}
-	if err := os.MkdirAll(*fTrace, 0o755); err != nil {
+	if err := os.MkdirAll(conf.trace, 0o755); err != nil {
 		log.Fatalf("-trace: %v", err)
 	}
-	n := *fTraceBuf / traceChunk
+	n := conf.traceBuf / traceChunk
 	if n < 4 {
 		n = 4
 	}
-	t := newTracer(*fTrace, *fTraceLeg, n, *fTraceMinFree)
+	t := newTracer(conf.trace, conf.traceLeg, n, conf.traceMinFree)
 	trc = t
 	go t.run()
 	log.Printf("trace: writing to %s (%d buffers of %d KiB)", t.dir, n, traceChunk>>10)
@@ -190,18 +182,18 @@ func (t *tracer) newStream(role, kind, local, remote string, session uint64) *st
 	s := &stream{tr: t, hdr: tf.Header{
 		Version: tf.Version, Role: role, Leg: t.leg, Dir: dir, Stream: kind,
 		Host: t.host, BootID: t.bootID, PID: os.Getpid(), Start: t.start.UTC().Format(time.RFC3339Nano),
-		FEC: *fFEC, Target: fmt.Sprint(*fTarget), Obfs: ob != nil, FixedWireOverhead: tunWireOverhead(),
+		FEC: conf.fec, Target: fmt.Sprint(conf.target), Obfs: ob != nil, FixedWireOverhead: tunWireOverhead(),
 		Local: local, Remote: remote, Session: session,
 	}}
-	s.hdr.Steer = *fSteer
-	if *fShortEps > 0 {
-		s.hdr.ShortEps = fmt.Sprint(*fShortEps)
+	s.hdr.Steer = conf.steer
+	if conf.shortEps > 0 {
+		s.hdr.ShortEps = fmt.Sprint(conf.shortEps)
 	}
 	if kind == "rx" {
-		s.hdr.PeerMax = *fPeerMax
+		s.hdr.PeerMax = conf.peerMax
 	}
-	if kind == "tx" && *fPaceObs && paceCfg != nil {
-		c := paceCfg
+	if kind == "tx" && conf.paceObs && conf.pace != nil {
+		c := conf.pace
 		s.obs = true
 		s.fence.Store(fenceNone)
 		s.hdr.Version, s.hdr.PaceObs = tf.VersionPace, true

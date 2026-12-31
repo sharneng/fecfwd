@@ -4,19 +4,20 @@
 #   docker run --rm -v "$PWD/bench":/b -e DROP=0.2 -e RATE=100 -e T=240 -e LABEL=x alpine:3.22 /b/loopback.sh
 # Results (logs, pprof heaps, RSS, CPU) land in bench/out/LABEL. TRACE=1: both ends also -trace into bench/out/LABEL/trace.
 # ENC_ARGS: more flags for the encoding end (the server), e.g. "-pace 500M -pace-obs".
+# FS, FC: the server's and the client's build, if not the same (F). REV= (empty): the client sends.
 apk add -q iperf3 socat curl >/dev/null
-F=${F:-/b/fecfwd}; D=/b/out/${LABEL:-run}; mkdir -p $D
+F=${F:-/b/fecfwd}; FS=${FS:-$F}; FC=${FC:-$F}; D=/b/out/${LABEL:-run}; mkdir -p $D
 RATE=${RATE:-100}; T=${T:-60}
 iperf3 -s -B 127.0.0.1 -p 5299 >$D/s.log 2>&1 &
-$F -s -l 127.0.0.1:5311 -r 127.0.0.1:5299 -f 20:10 ${KEY:+-k $KEY} ${TRACE:+-trace $D/trace -trace-leg bench} $ENC_ARGS -stats 5s -pprof 127.0.0.1:6061 >$D/enc.log 2>&1 &
+$FS -s -l 127.0.0.1:5311 -r 127.0.0.1:5299 -f 20:10 ${KEY:+-k $KEY} ${TRACE:+-trace $D/trace -trace-leg bench} $ENC_ARGS -stats 5s -pprof 127.0.0.1:6061 >$D/enc.log 2>&1 &
 ENC=$!
-$F -c -l 127.0.0.1:5310 -r 127.0.0.1:5311 -f 20:1 -drop ${DROP:-0} ${KEY:+-k $KEY} ${TRACE:+-trace $D/trace -trace-leg bench} -stats 5s -pprof 127.0.0.1:6060 >$D/dec.log 2>&1 &
+$FC -c -l 127.0.0.1:5310 -r 127.0.0.1:5311 -f 20:1 -drop ${DROP:-0} ${KEY:+-k $KEY} ${TRACE:+-trace $D/trace -trace-leg bench} -stats 5s -pprof 127.0.0.1:6060 >$D/dec.log 2>&1 &
 DEC=$!
 socat TCP-LISTEN:5310,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:5299 &
 sleep 1
 ticks(){ awk '{print $14+$15}' /proc/$1/stat; }
 E0=$(ticks $ENC); D0=$(ticks $DEC); T0=$(date +%s)
-iperf3 -c 127.0.0.1 -p 5310 -u -R -b ${RATE}M -l 1300 -t $T >$D/iperf.txt 2>&1 &
+iperf3 -c 127.0.0.1 -p 5310 -u ${REV--R} -b ${RATE}M -l 1300 -t $T >$D/iperf.txt 2>&1 &
 IP=$!
 sleep $((T - 5))
 curl -s -o $D/dec.heap http://127.0.0.1:6060/debug/pprof/heap

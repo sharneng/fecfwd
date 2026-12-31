@@ -42,8 +42,9 @@ func TestPoolReleaseTo(t *testing.T) {
 // Through the encoder and a pacing sender: every packet leaves, in order and intact, though the
 // pool's buffers are reused while others wait in the queue.
 func TestSenderPacedIntact(t *testing.T) {
-	defer func(c *pace.Config) { paceCfg = c }(paceCfg)
-	paceCfg = &pace.Config{Rate: 1e6 / 8, Burst: 4 * float64(bufSize), MaxAge: 5e6, MaxBytes: 8 << 20}
+	t.Cleanup(setConf(func(s *settings) {
+		s.pace = &pace.Config{Rate: 1e6 / 8, Burst: 4 * float64(bufSize), MaxAge: 5e6, MaxBytes: 8 << 20}
+	}))
 
 	var got [][]byte
 	f := &fakeSend{}
@@ -101,8 +102,7 @@ func TestSenderPacedIntact(t *testing.T) {
 
 // Without -pace the sender is the writer: pushed packets go out on send, buffers freed.
 func TestSenderOff(t *testing.T) {
-	defer func(c *pace.Config) { paceCfg = c }(paceCfg)
-	paceCfg = nil
+	t.Cleanup(setConf(func(s *settings) { s.pace = nil }))
 	var got [][]byte
 	p := &pool{}
 	w := newWriter(sock{}, nil)
@@ -167,8 +167,7 @@ func resetSctr() {
 // taking 30 ms, packets in the third call of a release waited 60 ms, and that shows. The rest of
 // a partial batch is measured at the call that sends it, not at the start of its flush.
 func TestSenderWaitAtSendCall(t *testing.T) {
-	defer func(c *pace.Config) { paceCfg = c }(paceCfg)
-	paceCfg = &pace.Config{Rate: 1e9, Burst: 1 << 20, MaxAge: 20e6, MaxBytes: 8 << 20}
+	t.Cleanup(setConf(func(s *settings) { s.pace = &pace.Config{Rate: 1e9, Burst: 1 << 20, MaxAge: 20e6, MaxBytes: 8 << 20} }))
 	defer resetSctr()
 	for _, partial := range []bool{false, true} {
 		resetSctr()
@@ -221,9 +220,8 @@ func TestWrapMaxOvh(t *testing.T) {
 
 // TestReplayMatchesLive: see above.
 func TestReplayMatchesLive(t *testing.T) {
-	defer func(c *pace.Config) { paceCfg = c }(paceCfg)
 	cfg := pace.Config{Rate: 20e6 / 8, Burst: 16 << 10, MaxAge: 8e6, MaxBytes: 300 << 10}
-	paceCfg = &cfg
+	t.Cleanup(setConf(func(s *settings) { s.pace = &cfg }))
 	defer func(o *obfs) { ob = o }(ob)
 	ob = newObfs("test key")
 	defer resetSctr()

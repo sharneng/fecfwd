@@ -10,12 +10,13 @@ import (
 	_ "net/http/pprof"
 )
 
-var fPprof = flag.String("pprof", "", "DEBUG: serve net/http/pprof on this address, e.g. 127.0.0.1:6060")
-
 func init() {
-	startDebug = func() {
-		if *fPprof != "" {
-			go func() { log.Print(http.ListenAndServe(*fPprof, nil)) }()
+	debugFlags = func(f *flag.FlagSet, o *plainOptions) {
+		f.StringVar(&o.pprof, "pprof", "", "DEBUG: serve net/http/pprof on this address, e.g. 127.0.0.1:6060")
+	}
+	startDebug = func(addr string) {
+		if addr != "" {
+			go func() { log.Print(http.ListenAndServe(addr, nil)) }()
 		}
 	}
 }

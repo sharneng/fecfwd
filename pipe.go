@@ -33,7 +33,6 @@ package main
 // can touch anything, returns every buffer to the shared pool exactly once.
 
 import (
-	"flag"
 	"fmt"
 	"log"
 	"net"
@@ -44,27 +43,6 @@ import (
 
 	"golang.org/x/net/ipv4"
 )
-
-var (
-	fPipelineTx = flag.String("pipeline-tx", "off", "run the encode direction (WireGuard -> wire), client and server, as goroutines: off, 2 (read+encode | write) or 3 (read | encode | write) (issue #46)")
-	fPipeline   = flag.String("pipeline", "off", "client: run the decode direction (server -> WireGuard) as goroutines: off, 2 (read+decode | write) or 3 (read | decode | write) (issue #46)")
-)
-
-var pipeMode int // 0/1: off; 2 or 3: stages (from -pipeline)
-
-func parsePipeline() error {
-	switch *fPipeline {
-	case "off", "1", "":
-		pipeMode = 1
-	case "2":
-		pipeMode = 2
-	case "3":
-		pipeMode = 3
-	default:
-		return fmt.Errorf("-pipeline %q: want off, 2 or 3", *fPipeline)
-	}
-	return nil
-}
 
 const (
 	spoolChunk = 32 // buffers a pool takes from the shared pool at a time

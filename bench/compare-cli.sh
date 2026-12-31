@@ -1,0 +1,164 @@
+#!/bin/sh
+# Runs two builds of fecfwd with the same command lines and compares exit code, stdout and stderr
+# (issue #92). Usage: bench/compare-cli.sh OLD NEW
+# A command line that starts forwarding is stopped after a second. Lines of kind "differ" must
+# differ: they have an option error and an error of the machine, and only the order changed. The
+# old and new stderr of those are printed.
+# On Linux, UDP segmentation offload works, unless the kernel lacks it; elsewhere it never does,
+# which is what the "gso" cases need. "tun" cases want no device called t0.
+set -u
+[ $# = 2 ] || { sed -n 2,4p "$0"; exit 2; }
+abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
+old=$(abs "$1") new=$(abs "$2")
+work=$(mktemp -d) || exit 1
+trap 'rm -r "$work"' EXIT
+# keys: X25519 private 0x01.. and 0x02.., and their public keys
+key() { i=0; while [ $i -lt 32 ]; do printf "\\$1"; i=$((i + 1)); done; }
+hex() { for b in $(echo "$1" | sed 's/../& /g'); do printf "\\$(printf %o 0x$b)"; done; }
+mkdir "$work/keys"
+key 1 >"$work/keys/c.private"; key 2 >"$work/keys/s.private"; key 11 >"$work/keys/psk"
+hex a4e09292b651c278b9772c569f5fa9bb13d906b46ab68c9df9dc2b4409f8a209 >"$work/keys/c.public"
+hex ce8d3ad1ccb633ec7b70c17814a5c76ecd029685050d344745ba05870e587d59 >"$work/keys/s.public"
+echo secret >"$work/keys/kfile"
+
+one() { # DIR BINARY ARGS: run in a fresh directory, as ./fecfwd
+	mkdir -p "$1" && cd "$1" || exit 1
+	cp "$work"/keys/* . && ln -s "$2" fecfwd && echo mine >taken
+	# shellcheck disable=SC2086
+	./fecfwd $3 >out 2>err &
+	p=$!
+	i=0; while [ $i -lt 10 ] && kill -0 $p 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+	kill -9 $p 2>/dev/null && echo "started" >code
+	wait $p 2>/dev/null; c=$?
+	[ -f code ] || echo $c >code
+	ls | grep -v '^\(out\|err\|code\|files\)$' >files # what it left behind
+	cat taken >>files
+}
+n=0
+compare() { # KIND ARGS
+	n=$((n + 1)); d=$work/$n; mkdir "$d"
+	printf '%s\n' "$1" >"$d/kind"; printf '%s\n' "$2" >"$d/args"
+	(one "$d/old" "$old" "$2") & (one "$d/new" "$new" "$2") &
+	[ $((n % 8)) = 0 ] && wait
+}
+
+udpc="-c -l 127.0.0.1:0 -r 127.0.0.1:9"
+udps="-s -l 127.0.0.1:0 -r 127.0.0.1:9"
+tunc="-c -l :0 -r 127.0.0.1:9 -tun t0 -tun-private-key c.private -tun-peer-key s.public -tun-auth-keyfile psk"
+while read -r kind args; do
+	case $kind in '' | '#'*) continue ;; esac
+	args=$(echo "$args" | sed "s/UDPC/$udpc/; s/UDPS/$udps/; s/TUNC/$tunc/")
+	compare "$kind" "$args"
+done <<'CASES'
+# usage
+same
+same -h
+same -help
+same -nosuch
+same -timeout x
+same -maxpkt
+same plain UDPC
+same UDPC plain -nosuch
+same -c -l 127.0.0.1:0
+same -c -r 127.0.0.1:9
+same -s -l 127.0.0.1:0
+same -l 127.0.0.1:0 -r 127.0.0.1:9
+same -c -s -l 127.0.0.1:0 -r 127.0.0.1:9
+# several wrong options
+same UDPC -f 9 -target 0 -maxpkt 0
+same UDPC -target 0 -maxpkt 0 -peer-max 999
+same UDPS -maxpkt 0 -max-sessions 0
+same UDPS -session-rate 0 -pipeline 9
+same UDPC -tun-auth-alg gcm -pace x
+same UDPC -pace x -pipeline 9
+same UDPC -pipeline 9 -pipeline-tx 9 -gso -gso-limit 1
+same UDPC -gso-limit 1 -shorteps 100
+same UDPC -shorteps 1 -report-classes 1 -peer-max 999
+same UDPC -peer-max 999 -minpar 999
+same UDPC -minpar 999 -k -
+same -c -l 127.0.0.1:0 -minpar 999
+same -c -l 127.0.0.1:0 -kfile none
+same -c -l bad -r 127.0.0.1:9 -kfile none
+same -c -l bad -r 127.0.0.1:99999
+same TUNC -tun-allow-src x -tun-peer-key none
+same TUNC -tun-peer-key none -maxpkt 9000
+# derived values
+same TUNC -maxpkt 1423
+same TUNC -maxpkt 1422
+same TUNC -maxpkt 1408 -k x
+same TUNC -maxpkt 1404 -k x
+same TUNC -tun-path-mtu 171
+same TUNC -tun-path-mtu 172
+same TUNC -tun-path-mtu 189 -kfile kfile
+same TUNC
+same TUNC -k -
+same UDPC -k x -kfile kfile
+same UDPC -kfile none -k x
+same UDPC -kfile taken
+same UDPC -minpar -1
+same UDPC -f 20:0:20
+same UDPC -f 20:0:20 -minpar 0 -shorteps 1 -steer
+# it starts, and what it logs
+same UDPC -pace 50M -pace-obs -trace tr -trace-leg x -status st
+same UDPC -pipeline 2 -pipeline-tx 3 -pipe-prof
+same UDPS -report-target -report-classes 20 -peer-max 25
+same UDPS -pace 10M -pace-burst 20000 -pace-max 30000 -pace-delay 5ms
+same UDPC -local-peer 127.0.0.1:5
+same UDPC -wire-gso
+same UDPC -gso
+# addresses: names and services
+same UDPC -local-peer localhost:5
+same UDPC -local-peer nosuch.invalid:5
+same UDPC -local-peer localhost:99999
+same UDPC -local-peer 127.0.0.1:nosuchservice
+same -c -l localhost:0 -r localhost:9
+same -c -l 127.0.0.1:0 -r 127.0.0.1:domain
+same -c -l 127.0.0.1:0 -r 127.0.0.1:nosuchservice
+same -c -l 127.0.0.1:0 -r nosuch.invalid:9
+same -c -l 127.0.0.1:0 -r nosuch.invalid:99999
+same -c -l 192.0.2.1:9 -r 127.0.0.1:9
+same -c -l : -r :
+# the machine's errors, alone and in their order
+same TUNC -tun-wire-trace taken
+same TUNC -tun-wire-trace none/x -status none/x
+same UDPC -trace taken -status none/x
+same UDPC -status none/x -r nosuch.invalid:9
+same UDPC -status none/x -status-optional
+# both kinds: the option is reported first now
+differ TUNC -tun-wire-trace taken -shorteps 1
+differ TUNC -tun-wire-trace taken -k x -kfile none
+differ TUNC -tun-wire-trace taken -pace x
+differ UDPC -local-peer nosuch.invalid:5 -f 9
+differ UDPC -status none/x -r 127.0.0.1:99999
+gso UDPC -gso -shorteps 1
+gso UDPC -wire-gso -shorteps 1
+# a trace file isn't left behind, and -pace's line isn't logged, before an option error
+differ TUNC -tun-wire-trace w -shorteps 1
+differ UDPC -pace 50M -shorteps 1
+# -pace's line comes after the wire trace is open
+same TUNC -tun-wire-trace taken -pace 50M
+CASES
+wait
+norm() { sed 's/\/\.x\.[0-9]*/\/.x.N/' "$1"; } # -status's temporary file
+bad=0
+for d in $(ls "$work" | grep '^[0-9]*$' | sort -n); do
+	cd "$work/$d" || exit 1
+	kind=$(cat kind) same=yes
+	for f in code out err files; do
+		norm old/$f >o; norm new/$f >w
+		cmp -s o w || same=no
+	done
+	[ "$kind" = gso ] && { grep -q 'Linux only\|unavailable\|probe' old/err && kind=differ || kind=same; }
+	case $kind$same in
+	sameyes) ;;
+	differno)
+		echo "as expected: $(cat args)"
+		diff old/files new/files | sed 's/^/    file /'
+		sed 's/^/    old: /' old/err; sed 's/^/    new: /' new/err ;;
+	*)
+		bad=$((bad + 1)); echo "WRONG ($kind): $(cat args)"
+		for f in code out err files; do diff old/$f new/$f | head -5; done ;;
+	esac
+done
+echo "$n command lines, $bad wrong"
+[ $bad = 0 ]

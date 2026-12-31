@@ -17,7 +17,6 @@ package main
 
 import (
 	"encoding/binary"
-	"flag"
 	"fmt"
 	"math/rand/v2"
 	"sync/atomic"
@@ -26,8 +25,6 @@ import (
 	fm "github.com/sharneng/fecfwd/internal/fecmodel"
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
-
-var fReportClasses = flag.Int("report-classes", 0, "with each loss report, also send the loss in full and in short blocks, for a peer with -steer and -shorteps: the peer's data packets per full block, its -f k (0: off)")
 
 const (
 	tReportC   = 0xA9
@@ -150,12 +147,12 @@ func (t *classTotals) add(o classTotals) {
 }
 
 func (t classTotals) String() string {
-	if *fReportClasses == 0 {
+	if conf.reportClasses == 0 {
 		return ""
 	}
 	s := fmt.Sprintf(" | full-blocks data %d unrec %d short-blocks n %d failed %d unknown-blocks n %d failed %d data %d unrec %d",
 		t[fm.FullData], t[fm.FullLost], t[fm.ShortBlocks], t[fm.ShortFailed], t[fm.UnkBlocks], t[fm.UnkFailed], t[fm.UnkData], t[fm.UnkLost])
-	if *fPeerMax > 0 {
+	if conf.peerMax > 0 {
 		s += fmt.Sprintf(" left-out-blocks n %d", t[fm.NClass])
 	}
 	return s

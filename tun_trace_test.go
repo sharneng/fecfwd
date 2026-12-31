@@ -427,9 +427,7 @@ func TestTunTraceCloseUnavailable(t *testing.T) {
 }
 
 func TestTunTraceMaxFlag(t *testing.T) {
-	defer func(tun string, max int64) { *fTun, *fTunTraceMax = tun, max }(*fTun, *fTunTraceMax)
-	*fTun, *fTunTraceMax = "", 1<<20
-	if err := tunSetup(); err == nil || !strings.Contains(err.Error(), "require -tun") {
+	if _, err := parseArgs("-c -l :0 -r 127.0.0.1:9 -tun-wire-trace-max 1048576"); err == nil || !strings.Contains(err.Error(), "require -tun") {
 		t.Errorf("-tun-wire-trace-max without -tun: %v", err)
 	}
 }

@@ -43,8 +43,7 @@ func primeEps(a *adapt, t int, short map[int]int) {
 // parity indices (j, from 0) were charged as -shorteps parity.
 func epsBlock(t *testing.T, a *adapt, k, n int, wrap bool) (dWire, dEps uint64, epsJ []int) {
 	t.Helper()
-	defer func(c *pace.Config) { paceCfg = c }(paceCfg)
-	paceCfg = nil
+	defer setConf(func(s *settings) { s.pace = nil })()
 	p := &pool{}
 	var o *obfs
 	if wrap {
@@ -118,10 +117,8 @@ func TestEpsWireShortBlock(t *testing.T) {
 // encode loop each count a short block's extra parity, and nothing with -shorteps off. The
 // counters keep the reaped session's bytes.
 func TestEpsWireRoles(t *testing.T) {
-	defer func(e float64, tb fm.ShortTable, mp int, c *pace.Config, o *obfs) {
-		*fShortEps, shortTbl, *fMinPar, paceCfg, ob = e, tb, mp, c, o
-	}(*fShortEps, shortTbl, *fMinPar, paceCfg, ob)
-	*fMinPar = 2
+	defer func(tb fm.ShortTable, o *obfs) { shortTbl, ob = tb, o }(shortTbl, ob)
+	t.Cleanup(setConf(func(s *settings) { s.minPar = 2 }))
 	const tgt, k, n = 2, 4, 10
 	base := parityCount(tgt, k, 20, 2, 20)
 	waitWire := func(what string, w0 uint64, want uint64) (uint64, uint64) {
@@ -142,15 +139,16 @@ func TestEpsWireRoles(t *testing.T) {
 		pace bool
 		obfs bool
 	}{{0, false, false}, {0.1, false, false}, {0.1, true, false}, {0.1, false, true}} {
-		*fShortEps = c.eps
 		shortTbl = nil
 		if c.eps > 0 {
 			shortTbl = fm.NewShortTable(20, 20, c.eps/100)
 		}
-		paceCfg = nil
-		if c.pace {
-			paceCfg = &pace.Config{Rate: 1e9, Burst: 1 << 16, MaxAge: int64(time.Millisecond), MaxBytes: 1 << 20}
-		}
+		setConf(func(s *settings) {
+			s.shortEps, s.pace = c.eps, nil
+			if c.pace {
+				s.pace = &pace.Config{Rate: 1e9, Burst: 1 << 16, MaxAge: int64(time.Millisecond), MaxBytes: 1 << 20}
+			}
+		})
 		ob = nil
 		ovh := 0
 		if c.obfs {
@@ -198,7 +196,11 @@ func TestEpsWireRoles(t *testing.T) {
 		primeEps(a, tgt, map[int]int{k: base + 3})
 		ra := srv.LocalAddr()
 		rc := udp(t)
-		go encodeLoop(newSock(lcl), newWireSock(rc), func() net.Addr { return ra }, 20, 20, a, nil, nil, nil)
+		ended := make(chan struct{})
+		go func() {
+			encodeLoop(newSock(lcl), newWireSock(rc), func() net.Addr { return ra }, 20, 20, a, nil, nil, nil)
+			close(ended)
+		}()
 		app := udp(t)
 		_, w0, e0 = stc.wire.load()
 		for i := 0; i < k; i++ {
@@ -211,6 +213,7 @@ func TestEpsWireRoles(t *testing.T) {
 			t.Errorf("client %+v: Δwire %d Δeps %d, want %d and %d", c, w1-w0, e1-e0, want, uint64(extra)*par)
 		}
 		lcl.Close() // ends the encode loop
+		<-ended     // before the next settings
 	}
 }
 
@@ -220,11 +223,12 @@ func TestEpsWireRoles(t *testing.T) {
 func TestEpsWireCoherent(t *testing.T) {
 	for _, paced := range []bool{false, true} {
 		func() {
-			defer func(c *pace.Config) { paceCfg = c }(paceCfg)
-			paceCfg = nil
-			if paced {
-				paceCfg = &pace.Config{Rate: 1e12, Burst: 1 << 20, MaxAge: 1, MaxBytes: 1 << 24}
-			}
+			t.Cleanup(setConf(func(s *settings) {
+				s.pace = nil
+				if paced {
+					s.pace = &pace.Config{Rate: 1e12, Burst: 1 << 20, MaxAge: 1, MaxBytes: 1 << 24}
+				}
+			}))
 			var stop atomic.Bool
 			var done sync.WaitGroup
 			for i := 0; i < 4; i++ {
@@ -268,8 +272,7 @@ func TestEpsWireCoherent(t *testing.T) {
 // Unpaced, a packet waiting outside a full writer buffer is in neither total until the writer
 // holds it; then it is in both.
 func TestEpsWireBlockedSend(t *testing.T) {
-	defer func(c *pace.Config) { paceCfg = c }(paceCfg)
-	paceCfg = nil
+	t.Cleanup(setConf(func(s *settings) { s.pace = nil }))
 	w := newWriter(sock{}, nil)
 	bs := newBlockSend()
 	w.bw = bs

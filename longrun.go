@@ -18,12 +18,7 @@ package main
 // The class report (classes.go) leaves out every block that such a run cuts, whole: what was lost
 // in the rest of it says little about blocks that nothing cut. The blocks of an open run wait.
 
-import (
-	"flag"
-	"fmt"
-)
-
-var fPeerMax = flag.Int("peer-max", 0, "the peer's max parity (its -f k:min:max): leave loss runs longer than twice this, which no parity it can send repairs in full, out of the loss reports (0: report all loss)")
+import "fmt"
 
 // longRuns is what the reports left out.
 type longRuns struct{ runs, shards, data uint64 }
@@ -35,10 +30,10 @@ func (a *longRuns) add(b longRuns) {
 }
 
 func (l longRuns) String() string {
-	if *fPeerMax == 0 {
+	if conf.peerMax == 0 {
 		return ""
 	}
-	return fmt.Sprintf(" | long-runs over %d unreported %d packets %d unrecovered %d", 2**fPeerMax, l.runs, l.shards, l.data)
+	return fmt.Sprintf(" | long-runs over %d unreported %d packets %d unrecovered %d", 2*conf.peerMax, l.runs, l.shards, l.data)
 }
 
 // lossMark says what of an accounted block the reports left out, for shards that arrive later.
