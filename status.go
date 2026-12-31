@@ -80,16 +80,31 @@ func register(s *sender) {
 		senders.set = map[*sender]struct{}{}
 	}
 	senders.set[s] = struct{}{}
-	if s.pc != nil {
+	if s.paced = s.pc != nil; s.paced {
 		paced.loops.Add(1)
 		paced.gen.Add(1)
 	}
 	senders.Unlock()
 }
 
+// repaced keeps paced right for a registered sender whose pace a reload turned on or off.
+func repaced(s *sender) {
+	senders.Lock()
+	defer senders.Unlock()
+	if _, ok := senders.set[s]; !ok || s.paced == (s.pc != nil) {
+		return
+	}
+	if s.paced = !s.paced; s.paced {
+		paced.loops.Add(1)
+	} else {
+		paced.loops.Add(^uint64(0))
+	}
+	paced.gen.Add(1)
+}
+
 func unregister(s *sender) {
 	senders.Lock()
-	if _, ok := senders.set[s]; ok && s.pc != nil {
+	if _, ok := senders.set[s]; ok && s.paced {
 		paced.loops.Add(^uint64(0))
 		paced.gen.Add(1)
 	}
@@ -125,12 +140,13 @@ func snapshotAt(now int64, wall time.Time) status {
 		escapes: sctr.escapes.Load(), excessBytes: sctr.excessBytes.Load(),
 	}
 	st.wirePkts, st.wireBytes, st.epsWireBytes = stc.wire.load()
-	st.parK, st.parMax = conf.k, conf.max
+	g := live()
+	st.parK, st.parMax = g.k, g.max
 	st.peer = peerT.shown.Load()
 	st.wire = wireInUse
 	senders.Lock()
 	st.sessions = len(senders.set)
-	st.parTarget = parTargetLocked(wall)
+	st.parTarget = parTargetLocked(g, wall)
 	for s := range senders.set {
 		b, at, any := s.queue()
 		st.queueBytes += b

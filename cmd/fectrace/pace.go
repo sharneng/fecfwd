@@ -101,7 +101,7 @@ func mbit(bytes int, w int64) float64 { return float64(bytes) * 8 / (float64(w) 
 // paceReplay (fectrace pace, issue #24) runs the packets of TX trace files through the pace
 // pacer and compares their sends with what was recorded: bytes per 10 ms (fixed bins and a
 // sliding window), how long packets wait, and escapes. Each stream is one leg with its own pacer,
-// as each fecfwd session has: the rotated parts of a stream (same Header.StreamID) are joined on
+// as each fecfwd session has: the rotated parts of a stream, and its series, are joined on
 // the stream's monotonic clock and run through one pacer, so a part boundary neither resets the
 // bucket nor adds a leg. With more than one stream it also merges the legs on the wall clock
 // and reports their combined peaks, against spoke if set: what independent per-leg ceilings
@@ -118,7 +118,7 @@ func paceReplay(files []string, c pace.Config, limit, spoke float64) error {
 	if err != nil {
 		return err
 	}
-	for _, set := range sets {
+	for _, set := range tracejoin.JoinSeries(sets) {
 		at, charge, wire, inBytes, wallBase, err := paceInput(set)
 		if err != nil {
 			return err
@@ -226,7 +226,7 @@ func paceInput(set *tracejoin.Set) (at []int64, charge, wire []int, inBytes int6
 		if h.Stream != "tx" {
 			return nil, nil, nil, 0, 0, fmt.Errorf("%s: not a TX trace", set.ID)
 		}
-		if i > 0 && h.Part == set.Parts[i-1].Header.Part {
+		if i > 0 && h.Part == set.Parts[i-1].Header.Part && h.Series == set.Parts[i-1].Header.Series {
 			return nil, nil, nil, 0, 0, fmt.Errorf("%s: part %d given twice", set.ID, h.Part)
 		}
 		ovh := h.FixedWireOverhead

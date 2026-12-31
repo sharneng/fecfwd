@@ -41,10 +41,13 @@ for case in "gmac 2 1" "gcm 3 1" "gcm 2 3" "poly1305 2 1" "chacha20poly1305 2 3"
     docker exec "$client" ip addr add 10.91.0.3/24 dev fec0
     server_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$server")
     extra=""
+    # The live settings are in a config file, which both ends reload during the traffic below.
+    printf 'fec = 20:10\n' > "$tmp/live.conf"
     if [ "$tx" = 1 ]; then
-        extra="-o pace=100M:100ms -debug pace-obs -o trace=bench:/test/trace-$mode"
+        printf 'fec = 20:10\npace = 100M:100ms\n' > "$tmp/live.conf"
+        extra="-debug pace-obs -o trace=bench:/test/trace-$mode"
     fi
-    common="-o cipher=$mode -o psk=file:/test/psk -o pipeline=$tx/$rx -o gso=64/ -f 20:10 -log-interval 1s"
+    common="-config /test/live.conf -o cipher=$mode -o psk=file:/test/psk -o pipeline=$tx/$rx -o gso=64/ -log-interval 1s"
     docker exec -d "$server" sh -c "exec /test/fecfwd -s $common $extra \
         -o private-key=file:/test/s.private -o peer-key=file:/test/c.public -o tun-allow=10.91.0.2/32 \
         tun:fec0 :41000 >/test/$mode-$tx-server.log 2>&1"
@@ -73,20 +76,50 @@ while True:
             c.sendall(b)
 '
     sleep 1
+    (
+        i=0
+        while [ ! -e "$tmp/stop" ]; do
+            i=$((i + 1))
+            case $((i % 4)) in
+            0) printf 'fec = 20:10\n' ;;
+            1) printf 'fec = 20:0:20\ntarget = 1\n' ;;
+            2) printf 'fec = 20:0\nblock-timeout = 2ms\n' ;;
+            3) printf 'fec = 20:2:8\nshort-target = 0.5\n' ;;
+            esac > "$tmp/live.new"
+            if [ "$tx" = 1 ]; then
+                echo "pace = $((i % 3 + 1))00M:20ms" >> "$tmp/live.new"
+            fi
+            mv "$tmp/live.new" "$tmp/live.conf"
+            docker exec "$server" pkill -HUP fecfwd
+            docker exec "$client" pkill -HUP fecfwd
+        done
+    ) &
+    reloads=$!
     docker exec "$client" python3 -c '
 import socket
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(3); s.bind(("10.91.0.2",0))
-for i in range(20):
-    b=bytes([i])*1200; s.sendto(b,("10.91.0.1",5001)); assert s.recv(2048)==b
+for i in range(1000):
+    b=bytes([i%256])*1200; s.sendto(b,("10.91.0.1",5001)); assert s.recv(2048)==b
 s=socket.create_connection(("10.91.0.1",5002),timeout=5,source_address=("10.91.0.2",0))
 b=bytes(range(256))*128
-for _ in range(32):
+for _ in range(512):
     s.sendall(b); chunks=bytearray()
     while len(chunks)<len(b):
         part=s.recv(len(b)-len(chunks)); assert part; chunks.extend(part)
     assert chunks==b
-print("UDP and 1 MiB TCP echo passed")
+print("UDP and 16 MiB TCP echo passed")
 '
+    touch "$tmp/stop"
+    wait "$reloads"
+    rm "$tmp/stop"
+    for end in server client; do
+        n=$(grep -c 'reload: fec' "$tmp/$mode-$tx-$end.log" || true)
+        echo "$end: $n reloads"
+        if [ "$n" -lt 4 ] || grep -E 'reload refused|panic|DATA RACE' "$tmp/$mode-$tx-$end.log"; then
+            echo "$end: reload failed" >&2
+            exit 1
+        fi
+    done
     if docker exec "$client" ping -I 10.91.0.3 -c 1 -W 1 10.91.0.1; then
         echo "hub accepted a disallowed source" >&2
         exit 1

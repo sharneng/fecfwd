@@ -27,8 +27,8 @@ func TestSessionExpiry(t *testing.T) {
 		return c
 	}
 	var mu sync.Mutex
-	streaming := newSession(dial(), pub, &pool{}, peer, 2, 1, 1)
-	idle := newSession(dial(), pub, &pool{}, peer, 2, 1, 1)
+	streaming := newSession(dial(), pub, &pool{}, peer, fixedGen(2, 1, 1))
+	idle := newSession(dial(), pub, &pool{}, peer, fixedGen(2, 1, 1))
 	sessions := newSessionTable(2, 1, defaultSessionRate, defaultSessionBurst)
 	sessions.add(netip.MustParseAddrPort("192.0.2.1:1000"), streaming)
 	sessions.add(netip.MustParseAddrPort("192.0.2.2:1000"), idle)
@@ -93,7 +93,7 @@ func TestSessionAdmissionAndReconnect(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		s := newSession(c, pub, p, peer, 2, 1, 1)
+		s := newSession(c, pub, p, peer, fixedGen(2, 1, 1))
 		opened = append(opened, s)
 		return s, nil
 	}

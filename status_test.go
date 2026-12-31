@@ -157,7 +157,7 @@ func TestStatusCountersAcrossSessionChurn(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s := newSession(c, pub, &pool{}, peer, 2, 1, 1) // fixed 2:1
+		s := newSession(c, pub, &pool{}, peer, fixedGen(2, 1, 1)) // fixed 2:1
 		mu.Lock()
 		sessions.collectClosed()
 		sessions.add(netip.MustParseAddrPort("192.0.2.1:1000"), s)

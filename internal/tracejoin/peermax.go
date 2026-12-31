@@ -74,7 +74,7 @@ func (r *Result) PeerMax() (l PeerMaxLog) {
 		if h := f.Header.Learned; h != nil {
 			l.Missed = l.Missed || h.Changes != changes
 			changes = h.Changes
-			set(f.Header.BaseWallNS/1000, h.Max)
+			set(max(from, f.Header.BaseWallNS/1000), h.Max)
 		}
 		for i := range f.Records {
 			if r := &f.Records[i]; r.Kind == tf.KEvent && r.Idx == tf.EvPeerMax {

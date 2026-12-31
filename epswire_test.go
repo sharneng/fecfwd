@@ -117,7 +117,7 @@ func TestEpsWireShortBlock(t *testing.T) {
 // encode loop each count a short block's extra parity, and nothing with short-target off. The
 // counters keep the reaped session's bytes.
 func TestEpsWireRoles(t *testing.T) {
-	defer func(tb fm.ShortTable, o *obfs) { shortTbl, ob = tb, o }(shortTbl, ob)
+	defer func(o *obfs) { ob = o }(ob)
 	t.Cleanup(setConf(func(s *settings) { s.minPar = 2 }))
 	const tgt, k, n = 2, 4, 10
 	base := parityCount(tgt, k, 20, 2, 20)
@@ -139,10 +139,6 @@ func TestEpsWireRoles(t *testing.T) {
 		pace bool
 		obfs bool
 	}{{0, false, false}, {0.1, false, false}, {0.1, true, false}, {0.1, false, true}} {
-		shortTbl = nil
-		if c.eps > 0 {
-			shortTbl = fm.NewShortTable(20, 20, c.eps/100)
-		}
 		setConf(func(s *settings) {
 			s.shortEps, s.pace = c.eps, nil
 			if c.pace {
@@ -169,8 +165,8 @@ func TestEpsWireRoles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s := newSession(lc, pub, &pool{}, cl.LocalAddr().(*net.UDPAddr), 20, 0, 20)
-		primeEps(s.a, tgt, map[int]int{k: base + 3})
+		s := newSession(lc, pub, &pool{}, cl.LocalAddr().(*net.UDPAddr), fixedGen(20, 0, 20))
+		primeEps(s.c.a, tgt, map[int]int{k: base + 3})
 		_, w0, e0 := stc.wire.load()
 		for i := 0; i < k; i++ {
 			if _, err := wg.WriteTo(make([]byte, n), lc.LocalAddr()); err != nil {
@@ -198,7 +194,7 @@ func TestEpsWireRoles(t *testing.T) {
 		rc := udp(t)
 		ended := make(chan struct{})
 		go func() {
-			encodeLoop(newSock(lcl), newWireSock(rc), func() net.Addr { return ra }, 20, 20, a, nil, nil, nil)
+			encodeLoop(newSock(lcl), newWireSock(rc), func() net.Addr { return ra }, &control{g: fixedGen(20, 0, 20), a: a}, nil, nil)
 			close(ended)
 		}()
 		app := udp(t)

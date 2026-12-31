@@ -26,10 +26,10 @@ var sctr struct {
 }
 
 // sendWaited counts one packet's wait at its send call.
-func sendWaited(ns int64) {
+func (s *sender) sendWaited(ns int64) {
 	sctr.out.Add(1)
 	sctr.waitNS.Add(uint64(max(ns, 0)))
-	if conf.pace != nil && ns > conf.pace.MaxAge {
+	if s.g.pace != nil && ns > s.g.pace.MaxAge {
 		sctr.late.Add(1)
 	}
 	for m := sctr.maxWaitNS.Load(); ns > m && !sctr.maxWaitNS.CompareAndSwap(m, ns); m = sctr.maxWaitNS.Load() {
@@ -43,7 +43,8 @@ func monoNow() int64 { return int64(time.Since(monoStart)) }
 type qpkt struct {
 	b  []byte
 	to net.Addr
-	at int64 // queued at, ns (sender.now)
+	at int64   // queued at, ns (sender.now)
+	tx *stream // the trace series of its block
 }
 
 // sender is an encode loop's way out: packets go to the writer at once, or with pace through a
@@ -53,8 +54,11 @@ type sender struct {
 	p         *pool
 	pc        *pace.Pacer // nil: no queue
 	now       func() int64
-	wrapOvh   int    // wire wrapper overhead (obfuscation or TUN MAC)
-	a         *adapt // the encode loop's controller, for par_target (nil: fixed FEC); set before register
+	wrapOvh   int         // wire wrapper overhead (obfuscation or TUN MAC)
+	c         *control    // the encode loop's, for par_target; set before register
+	g         *generation // pace's setting
+	tx        *stream     // the trace series of the block now being sent
+	paced     bool        // counted in paced.loops
 	q         []qpkt
 	qh        int
 	enq, sent uint64
@@ -69,16 +73,17 @@ type sender struct {
 	obs                 *paceObs   // -debug pace-obs (nil: off)
 }
 
-func newSender(w *writer, p *pool) *sender {
-	s := &sender{w: w, p: p, now: monoNow}
+func newSender(w *writer, p *pool) *sender { return newSenderWith(w, p, live()) }
+
+func newSenderWith(w *writer, p *pool, g *generation) *sender {
+	s := &sender{w: w, p: p, now: monoNow, g: g, tx: w.tr}
 	if w.obfuscates() {
 		s.wrapOvh = obfsOvh
 	}
 	s.wrapOvh += w.authOvh
-	if conf.pace != nil {
-		s.pc = pace.New(*conf.pace)
-		w.enq, w.clock, w.waited = make([]int64, len(w.msgs)), s.clock, sendWaited
-		if conf.paceObs {
+	if g.pace != nil {
+		s.pace()
+		if conf.paceObs { // always with pace, also after a reload
 			s.pc.Detail = true
 			s.obs = newPaceObs(s, w.tr)
 			w.called, w.flushing = s.obs.called, s.obs.flushing
@@ -86,6 +91,63 @@ func newSender(w *writer, p *pool) *sender {
 	}
 	w.beforeFlush = s.publish
 	return s
+}
+
+// pace starts the queue, with an empty writer.
+func (s *sender) pace() {
+	s.pc = pace.New(*s.g.pace)
+	s.last = pace.Stats{}
+	s.w.enq, s.w.clock, s.w.waited = make([]int64, len(s.w.msgs)), s.clock, s.sendWaited
+}
+
+// repace takes g's pace setting between two sends. Queued packets keep their order and their time;
+// what is over the new limits goes out with the next Release, and without pace, everything at once.
+func (s *sender) repace(g *generation) {
+	old := s.g.pace
+	s.g = g
+	if old == g.pace || old != nil && g.pace != nil && *old == *g.pace {
+		return
+	}
+	if s.obs != nil {
+		s.obs.stop()
+	}
+	switch {
+	case old == nil:
+		s.w.flush()
+		s.pace()
+	case g.pace == nil:
+		s.release(s.pc.Drain(s.now()))
+		s.pc, s.w.enq, s.w.clock, s.w.waited = nil, nil, nil, nil
+		s.gauges()
+	default:
+		s.pc.Set(*g.pace, s.now())
+	}
+	repaced(s)
+}
+
+// follow records in tx what is pushed from now on: the encoder's new trace series. The one before
+// it ends when its last queued packet is sent.
+func (s *sender) follow(tx *stream) {
+	if tx == s.tx {
+		return
+	}
+	s.tx = tx
+	if s.obs != nil {
+		s.obs.stop()
+		s.obs.next = tx
+	}
+	if s.qh == len(s.q) {
+		s.retrace(tx)
+	}
+}
+
+// retrace has the writer record in tx what it is given from now on.
+func (s *sender) retrace(tx *stream) {
+	if old := s.w.tr; old != tx {
+		s.w.flush()
+		s.w.tr = tx
+		old.close()
+	}
 }
 
 // publish adds the wire packets and bytes pushed since the last call to the status counters.
@@ -101,8 +163,11 @@ func (s *sender) publish() {
 // gauges publishes the pacer queue's bytes and oldest packet as one sample: both from one look
 // at the queue, stored together under qmu (held for the copy only, never across I/O).
 func (s *sender) gauges() {
-	b, any := int64(s.pc.Bytes()), s.qh < len(s.q)
-	var old int64
+	var b, old int64
+	any := s.qh < len(s.q)
+	if s.pc != nil {
+		b = int64(s.pc.Bytes())
+	}
 	if any {
 		old = s.q[s.qh].at
 	}
@@ -147,7 +212,7 @@ func (s *sender) pushAs(b []byte, to net.Addr, eps bool) {
 	if s.obs != nil {
 		s.obs.pushed(int(c), now)
 	}
-	s.q = append(s.q, qpkt{b, to, now})
+	s.q = append(s.q, qpkt{b, to, now, s.tx})
 }
 
 func (s *sender) charge(c uint64, eps bool) {
@@ -161,6 +226,9 @@ func (s *sender) charge(c uint64, eps bool) {
 // send sends what is due, and frees the buffers no queued packet points at.
 func (s *sender) send() {
 	s.publish()
+	if g := live(); g.n > s.g.n {
+		s.repace(g)
+	}
 	if s.pc == nil {
 		s.w.flush()
 		s.p.release()
@@ -174,6 +242,11 @@ func (s *sender) send() {
 	if s.obs != nil {
 		s.obs.released(k, now)
 	}
+	s.release(k)
+}
+
+// release sends the first k queued packets.
+func (s *sender) release(k int) {
 	// What stays queued, published before the writer (whose implicit flushes can block) gets
 	// the released packets.
 	s.qh += k
@@ -183,6 +256,7 @@ func (s *sender) send() {
 	}
 	for i := s.qh - k; i < s.qh; i++ {
 		x := &s.q[i]
+		s.retrace(x.tx)
 		s.w.addAt(x.b, x.to, x.at)
 		*x = qpkt{}
 	}
@@ -223,8 +297,8 @@ func (s *sender) next() (time.Time, bool) {
 // paceLine is the stats line's pacer part, since the previous line. Waits are to the send call.
 var pace0 [7]uint64
 
-func paceLine() string {
-	if conf.pace == nil {
+func paceLine(g *generation) string {
+	if g.pace == nil {
 		return ""
 	}
 	v := [7]uint64{sctr.out.Load(), sctr.waitNS.Load(), sctr.late.Load(), sctr.escapes.Load(), sctr.ageEsc.Load(), sctr.excessPkts.Load(), sctr.excessBytes.Load()}

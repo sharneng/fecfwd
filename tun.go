@@ -213,9 +213,10 @@ func tunIPOK(b []byte, allow []netip.Prefix) bool {
 type tunDevice struct{ *os.File }
 
 func (t *tunDevice) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
+	allow := live().tunAllow
 	for i := range ms {
 		b := ms[i].Buffers[0]
-		if !tunIPOK(b, conf.tunAllow) {
+		if !tunIPOK(b, allow) {
 			tunBadIP.Add(1)
 			continue
 		}

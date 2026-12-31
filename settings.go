@@ -21,35 +21,22 @@ type settings struct {
 	listen, remote endpoint
 	localPeer      endpoint // local-endpoint; unset: learn it
 
-	fec         string        // as given, for the trace header (parsed: k, min, max)
-	k, min, max int           // fixed parity: min = max
-	adaptive    bool          // min < max
-	target      float64       // %
-	steer       bool          // target is the average to reach, not the most to allow
-	shortEps    float64       // short-target, %; 0: off
-	minPar      int           // short-min
-	timeout     time.Duration // block-timeout
+	liveSettings
+	k int // of fec
 
-	size       sizes        // from mtu, obfs and the TUN overhead
-	pipeline   int          // stages of the decode direction, 1: off
-	pipelineTx int          // stages of the encode direction, 1: off
-	gsoTx      int          // most packets per GSO group to the wire, 1: off; gsoOn: the kernel can
-	gsoRx      int          // the same to local WireGuard
-	pace       *pace.Config // nil: off
+	size       sizes // from mtu, obfs and the TUN overhead
+	pipeline   int   // stages of the decode direction, 1: off
+	pipelineTx int   // stages of the encode direction, 1: off
+	gsoTx      int   // most packets per GSO group to the wire, 1: off; gsoOn: the kernel can
+	gsoRx      int   // the same to local WireGuard
 	sockBuf    int
 
 	key        string   // the obfuscation key itself; "": off
 	tunKeys    *tunKeys // nil: UDP mode
 	tunPathMTU int
-	tunAllow   []netip.Prefix
 
-	maxSessions, maxSessionsIP int
-	sessionRate, sessionBurst  int
-	serverRXBytes              int
-
-	stats           time.Duration // log-interval, 0: off
-	status          string        // status-file, "": off
-	trace, traceLeg string        // the directory, "": off
+	status          string // status-file, "": off
+	trace, traceLeg string // the directory, "": off
 	traceBuf        int
 	traceMinFree    int64
 
@@ -57,6 +44,25 @@ type settings struct {
 	drop              float64
 	pipeProf, paceObs bool
 	pprof             string
+}
+
+// liveSettings are those that a reload can change (reload.go). Read them from live(), not from conf.
+type liveSettings struct {
+	fec      string        // as given, for the trace header (parsed: k, min, max)
+	min, max int           // fixed parity: min = max
+	adaptive bool          // min < max
+	target   float64       // %
+	steer    bool          // target is the average to reach, not the most to allow
+	shortEps float64       // short-target, %; 0: off
+	minPar   int           // short-min
+	timeout  time.Duration // block-timeout
+	pace     *pace.Config  // nil: off
+	tunAllow []netip.Prefix
+	stats    time.Duration // log-interval, 0: off
+
+	maxSessions, maxSessionsIP int
+	sessionRate, sessionBurst  int
+	serverRXBytes              int
 }
 
 // tunKeys authenticate a TUN link.
@@ -67,7 +73,8 @@ type tunKeys struct {
 	psk  []byte
 }
 
-// conf is the running process's settings: set once by start, before anything reads it.
+// conf is the settings the process started with: set once by start, before anything reads it. For
+// those that a reload can change, see live.
 var conf *settings
 
 // startDebug is set by pprof.go in builds with -tags pprof.

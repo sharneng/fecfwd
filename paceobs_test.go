@@ -665,7 +665,7 @@ func TestPaceObsNotInStatus(t *testing.T) {
 	if after := fields(); !slices.Equal(after, before) {
 		t.Errorf("fields %v, without the switch %v", after, before)
 	}
-	if l := paceObsLine(); !strings.Contains(l, "pace-obs") && !strings.Contains(l, "late") {
+	if l := paceObsLine(live()); !strings.Contains(l, "pace-obs") && !strings.Contains(l, "late") {
 		t.Errorf("summary line part %q", l)
 	}
 }

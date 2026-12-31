@@ -50,9 +50,10 @@ var paceMarkReq atomic.Uint64
 
 // paceObs is an encode loop's observer (sender.obs; nil without -debug pace-obs).
 type paceObs struct {
-	s   *sender
-	tx  *stream // the loop's TX trace (nil: counters only)
-	off int64   // trace clock ns = sender clock ns + off
+	s    *sender
+	tx   *stream // the loop's TX trace (nil: counters only)
+	next *stream // the series to go on in, from the next moment at which its pacer is as new (start)
+	off  int64   // trace clock ns = sender clock ns + off
 
 	enq, rel, settled uint64 // ordinals: packets queued, released, settled so far
 
@@ -70,11 +71,38 @@ type paceObs struct {
 
 func newPaceObs(s *sender, tx *stream) *paceObs {
 	o := &paceObs{s: s}
+	o.begin(tx)
+	return o
+}
+
+// begin records in tx, from a new pacer on.
+func (o *paceObs) begin(tx *stream) {
+	o.next = nil
 	if tx != nil && tx.obs {
 		o.tx = tx
 		o.off = int64(monoStart.Sub(tx.tr.t0))
 	}
-	return o
+}
+
+// stop ends the observations in tx: the pacer's setting changes, or the series. A replay of them
+// needs every packet from a new pacer on, with one setting.
+func (o *paceObs) stop() {
+	if o.tx != nil {
+		o.free()
+		o.tx.event(tf.EvPaceStop, 0, 0)
+		o.tx = nil
+	}
+}
+
+// start goes on in the next series once the pacer is as new, nothing queued and its credit full.
+// That is when the loop wakes up: right after a send, the credit isn't full.
+func (o *paceObs) start() {
+	n := o.next
+	if n == nil || n.hdr.Pace == nil || *n.hdr.Pace != paceConfig(o.s.g.pace) || !o.s.pc.Idle(o.s.now()) {
+		return
+	}
+	o.begin(n)
+	o.enq, o.rel, o.settled, o.mark = 0, 0, 0, paceMarkReq.Load()
 }
 
 // hold publishes the fence: anything the loop measures from now on is at or after it.
@@ -157,6 +185,7 @@ func (o *paceObs) wait(dl time.Time) {
 
 // read is called as the read returns (how: tf.Read*).
 func (o *paceObs) read(how uint32) {
+	o.start()
 	o.hold()
 	now := o.enter(tf.PhProc, how)
 	// The part of the wait past its deadline, starting no earlier than the wait (a deadline
@@ -236,8 +265,8 @@ var obs0 struct {
 }
 
 // paceObsLine is the stats line's -debug pace-obs part, since the previous line.
-func paceObsLine() string {
-	if !conf.paceObs || conf.pace == nil {
+func paceObsLine(g *generation) string {
+	if !conf.paceObs || g.pace == nil {
 		return ""
 	}
 	v := [10]uint64{octr.funded.Load(), octr.age.Load(), octr.size.Load(), octr.fundedBytes.Load(),

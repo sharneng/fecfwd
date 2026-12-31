@@ -11,7 +11,7 @@
 // one of: ideal-late (Q > MaxAge), else service-late (R - E > MaxAge), else writer-late.
 //
 // Only a verified prefix is used: from part 0's open event to the first sign that records may be
-// missing (a gap, suspension or resume, a lost pace observation, a missing or truncated part, an
+// missing, or the pacer's setting changed (a gap, suspension or resume, a lost pace observation, a missing or truncated part, an
 // ordinal that doesn't follow, a send call of unknown duration). Every enqueue in it is
 // replayed; a packet is classified only if it settled inside it and its ideal release is before
 // the horizon (the last verified observation, or never after a clean close): a later, unseen
@@ -149,7 +149,7 @@ func (o *Obs) scan(parts []*tf.File) {
 					return
 				case tf.EvPartEnd:
 					ended = true
-				case tf.EvSuspend, tf.EvPaceClip:
+				case tf.EvSuspend, tf.EvPaceClip, tf.EvPaceStop:
 					o.cut(fmt.Sprintf("%s event", tf.EventName(r.Idx)))
 					return
 				case tf.EvPaceMark:
