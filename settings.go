@@ -275,10 +275,8 @@ func (o *rawOptions) validate() (*settings, error) {
 	if s.remote, err = parseEndpoint(o.remote); err != nil {
 		return nil, err
 	}
-	if s.listen.addr != nil && s.remote.addr != nil {
-		if err := s.checkTunEnds(s.listen.addr, s.remote.addr); err != nil {
-			return nil, err
-		}
+	if err := s.checkTunEnds(s.listen.known, s.remote.known); err != nil {
+		return nil, err
 	}
 	return s, nil
 }
@@ -488,6 +486,9 @@ func parseFEC(f string) (k, mmin, mmax int, err error) {
 type endpoint struct {
 	text string
 	addr *net.UDPAddr // nil: has a host or service name to look up
+	// addr as far as it is known without a lookup. A name in it counts as 127.0.0.1, or as
+	// port 1, which every check accepts: start checks the real address.
+	known *net.UDPAddr
 }
 
 // parseEndpoint checks an address as far as that takes no lookup: names are resolved at start.
@@ -499,12 +500,18 @@ func parseEndpoint(v string) (endpoint, error) {
 	}
 	_, ipErr := netip.ParseAddr(host)
 	name, service := host != "" && ipErr != nil, !numericPort(port)
-	switch {
-	case !name && !service: // no lookup in here
+	if !name && !service {
 		e.addr, err = net.ResolveUDPAddr("udp4", v)
-	case !service: // the port alone
-		_, err = net.ResolveUDPAddr("udp4", net.JoinHostPort("", port))
+		e.known = e.addr
+		return e, err
 	}
+	if name {
+		host = "127.0.0.1"
+	}
+	if service {
+		port = "1"
+	}
+	e.known, err = net.ResolveUDPAddr("udp4", net.JoinHostPort(host, port))
 	return e, err
 }
 

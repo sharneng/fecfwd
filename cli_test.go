@@ -114,6 +114,9 @@ func TestCommandLineErrors(t *testing.T) {
 		{udpC + "-local-peer 127.0.0.1:65536", `-local-peer "127.0.0.1:65536": address 65536: invalid port`},
 		{udpC + "-local-peer [::1]:5", `-local-peer "[::1]:5": address ::1: no suitable address found`},
 		{udpC + "-local-peer 127.0.0.1:0", `-local-peer "127.0.0.1:0": want a unicast IPv4 address and nonzero UDP port`},
+		{udpC + "-local-peer localhost:0 -f 9", `-local-peer "localhost:0": want a unicast IPv4 address and nonzero UDP port`},
+		{udpC + "-local-peer localhost: -f 9", `-local-peer "localhost:": want a unicast IPv4 address and nonzero UDP port`},
+		{udpC + "-local-peer 0.0.0.0:domain -f 9", `-local-peer "0.0.0.0:domain": want a unicast IPv4 address and nonzero UDP port`},
 		{udpC + "-local-peer :5", `-local-peer ":5": want a unicast IPv4 address and nonzero UDP port`},
 		// tunSetup
 		{udpC + "-tun-path-mtu 1400", "TUN options require -tun"},

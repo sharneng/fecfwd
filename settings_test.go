@@ -143,6 +143,7 @@ func TestOptionErrorsFirst(t *testing.T) {
 	for _, c := range []struct{ args, want string }{
 		{tun + "psk", "open @/psk: file exists\n"},
 		{tun + "psk -peer-max 999", "-peer-max 999: want 0..254\n"},
+		{tun + "new -r localhost:0", "-tun hub/unsafe mode needs a local UDP port; initiator/unsafe mode needs a remote IP and port\n"},
 		{tun + "new -peer-max 999", "-peer-max 999: want 0..254\n"},
 	} {
 		at := func(s string) string { return strings.ReplaceAll(s, "@", dir) }

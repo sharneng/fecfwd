@@ -1,11 +1,11 @@
 #!/bin/sh
 # Runs two builds of fecfwd with the same command lines and compares exit code, stdout and stderr
 # (issue #92). Usage: bench/compare-cli.sh OLD NEW
-# A command line that starts forwarding is stopped after a second. Lines of kind "differ" must
-# differ: they have an option error and an error of the machine, and only the order changed. The
-# old and new stderr of those are printed.
-# On Linux, UDP segmentation offload works, unless the kernel lacks it; elsewhere it never does,
-# which is what the "gso" cases need. "tun" cases want no device called t0.
+# A command line that starts forwarding is stopped after a second. "same" lines must not differ.
+# After a "differ" line, "old" and "new" lines give each build's exact stderr, and "oldfile" a file
+# that only the old one leaves behind. Both must exit with 1 and print nothing on stdout.
+# A "gso" line is a "differ" line where the kernel has no UDP segmentation offload, and a "same"
+# line on Linux, which must have it (4.18 or later). There must be no device called t0.
 set -u
 [ $# = 2 ] || { sed -n 2,4p "$0"; exit 2; }
 abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
@@ -31,9 +31,16 @@ one() { # DIR BINARY ARGS: run in a fresh directory, as ./fecfwd
 	kill -9 $p 2>/dev/null && echo "started" >code
 	wait $p 2>/dev/null; c=$?
 	[ -f code ] || echo $c >code
-	ls | grep -v '^\(out\|err\|code\|files\)$' >files # what it left behind
-	cat taken >>files
+	ls | grep -v '^\(out\|err\|code\|files\)$' | sort >files # what it left behind
+	[ "$(cat taken)" = mine ] || echo "taken was overwritten" >>files
 }
+expected() { # DIR: the result of an option error or an error of the machine, but for err and files
+	mkdir "$1" && cd "$1" || exit 1
+	echo 1 >code; : >out; : >err
+	{ ls "$work/keys"; echo fecfwd; echo taken; } | sort >files
+}
+export LC_ALL=C
+gso=differ; [ "$(uname)" = Linux ] && gso=same
 n=0
 compare() { # KIND ARGS
 	n=$((n + 1)); d=$work/$n; mkdir "$d"
@@ -46,9 +53,14 @@ udpc="-c -l 127.0.0.1:0 -r 127.0.0.1:9"
 udps="-s -l 127.0.0.1:0 -r 127.0.0.1:9"
 tunc="-c -l :0 -r 127.0.0.1:9 -tun t0 -tun-private-key c.private -tun-peer-key s.public -tun-auth-keyfile psk"
 while read -r kind args; do
-	case $kind in '' | '#'*) continue ;; esac
+	case $kind in
+	'' | '#'*) continue ;;
+	old | new) echo "$args" >>"$d/want-$kind/err"; continue ;;
+	oldfile) echo "$args" >>"$d/want-old/files"; sort -o "$d/want-old/files" "$d/want-old/files"; continue ;;
+	esac
 	args=$(echo "$args" | sed "s/UDPC/$udpc/; s/UDPS/$udps/; s/TUNC/$tunc/")
 	compare "$kind" "$args"
+	[ "$kind" = same ] || { (expected "$d/want-old"); (expected "$d/want-new"); }
 done <<'CASES'
 # usage
 same
@@ -76,6 +88,11 @@ same UDPC -gso-limit 1 -shorteps 100
 same UDPC -shorteps 1 -report-classes 1 -peer-max 999
 same UDPC -peer-max 999 -minpar 999
 same UDPC -minpar 999 -k -
+same UDPC -local-peer localhost:0 -f 9
+same UDPC -local-peer localhost:99999 -f 9
+same UDPC -local-peer 0.0.0.0:domain -f 9
+same TUNC -r localhost:0
+same TUNC -r 0.0.0.0:domain
 same -c -l 127.0.0.1:0 -minpar 999
 same -c -l 127.0.0.1:0 -kfile none
 same -c -l bad -r 127.0.0.1:9 -kfile none
@@ -126,39 +143,69 @@ same UDPC -status none/x -r nosuch.invalid:9
 same UDPC -status none/x -status-optional
 # both kinds: the option is reported first now
 differ TUNC -tun-wire-trace taken -shorteps 1
+	old open taken: file exists
+	new -shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss
 differ TUNC -tun-wire-trace taken -k x -kfile none
+	old open taken: file exists
+	new open none: no such file or directory
 differ TUNC -tun-wire-trace taken -pace x
+	old open taken: file exists
+	new -pace x: want a rate of at least 1M bit/s (want a positive rate in bit/s, e.g. 500M)
 differ UDPC -local-peer nosuch.invalid:5 -f 9
+	old -local-peer "nosuch.invalid:5": lookup nosuch.invalid: no such host
+	new -f "9": want k:m or k:min:max
+differ UDPC -local-peer nosuch.invalid:0
+	old -local-peer "nosuch.invalid:0": lookup nosuch.invalid: no such host
+	new -local-peer "nosuch.invalid:0": want a unicast IPv4 address and nonzero UDP port
 differ UDPC -status none/x -r 127.0.0.1:99999
+	old status none/x: open none/.x.N: no such file or directory
+	old -status none/x: open none/.x.N: no such file or directory
+	new address 99999: invalid port
 gso UDPC -gso -shorteps 1
+	old -gso: Linux only
+	new -shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss
 gso UDPC -wire-gso -shorteps 1
+	old -wire-gso unavailable: Linux only; using ordinary UDP sends
+	old -shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss
+	new -shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss
 # a trace file isn't left behind, and -pace's line isn't logged, before an option error
 differ TUNC -tun-wire-trace w -shorteps 1
+	oldfile w
+	old -shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss
+	new -shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss
+differ TUNC -tun-wire-trace w -r localhost:0
+	oldfile w
+	old -tun hub/unsafe mode needs a local UDP port; initiator/unsafe mode needs a remote IP and port
+	new -tun hub/unsafe mode needs a local UDP port; initiator/unsafe mode needs a remote IP and port
 differ UDPC -pace 50M -shorteps 1
+	old pace: ceiling 50 Mbit/s (IPv4 packets, -k overhead counted at its largest), burst 16384 bytes, queue bounds 100ms and 8388608 bytes
+	old -shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss
+	new -shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss
 # -pace's line comes after the wire trace is open
 same TUNC -tun-wire-trace taken -pace 50M
 CASES
 wait
-norm() { sed 's/\/\.x\.[0-9]*/\/.x.N/' "$1"; } # -status's temporary file
+# -status's temporary file, and the DNS server that was asked
+norm() { sed 's/\/\.x\.[0-9][0-9]*/\/.x.N/; s/\(lookup [^ ]*\) on [^ ]*: /\1: /' "$1"; }
 bad=0
+check() { # WANT GOT: compare two results
+	for f in code out err files; do
+		norm "$1/$f" >w; norm "$2/$f" >g
+		cmp -s w g && continue
+		[ $ok = 1 ] && echo "WRONG ($kind): $(cat args)"
+		ok=0
+		echo "  $f, $1 against $2:"; diff w g | head -5
+	done
+}
 for d in $(ls "$work" | grep '^[0-9]*$' | sort -n); do
 	cd "$work/$d" || exit 1
-	kind=$(cat kind) same=yes
-	for f in code out err files; do
-		norm old/$f >o; norm new/$f >w
-		cmp -s o w || same=no
-	done
-	[ "$kind" = gso ] && { grep -q 'Linux only\|unavailable\|probe' old/err && kind=differ || kind=same; }
-	case $kind$same in
-	sameyes) ;;
-	differno)
-		echo "as expected: $(cat args)"
-		diff old/files new/files | sed 's/^/    file /'
-		sed 's/^/    old: /' old/err; sed 's/^/    new: /' new/err ;;
-	*)
-		bad=$((bad + 1)); echo "WRONG ($kind): $(cat args)"
-		for f in code out err files; do diff old/$f new/$f | head -5; done ;;
+	kind=$(cat kind) ok=1
+	[ "$kind" = gso ] && kind=$gso
+	case $kind in
+	same) check old new ;;
+	*) check want-old old; check want-new new ;;
 	esac
+	[ $ok = 1 ] || bad=$((bad + 1))
 done
 echo "$n command lines, $bad wrong"
 [ $bad = 0 ]

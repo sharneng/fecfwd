@@ -33,9 +33,7 @@ func parseLocalPeer(value string, client, tun bool) (endpoint, error) {
 	if err != nil {
 		return e, fmt.Errorf("-local-peer %q: %w", value, err)
 	}
-	if e.addr != nil {
-		_, err = resolveLocalPeer(e)
-	}
+	_, err = checkLocalPeer(value, e.known)
 	return e, err
 }
 
@@ -48,9 +46,13 @@ func resolveLocalPeer(e endpoint) (*net.UDPAddr, error) {
 	if err != nil {
 		return nil, fmt.Errorf("-local-peer %q: %w", e.text, err)
 	}
+	return checkLocalPeer(e.text, a)
+}
+
+func checkLocalPeer(value string, a *net.UDPAddr) (*net.UDPAddr, error) {
 	ap, ok := localAddrPort(a)
 	if !ok {
-		return nil, fmt.Errorf("-local-peer %q: want a unicast IPv4 address and nonzero UDP port", e.text)
+		return nil, fmt.Errorf("-local-peer %q: want a unicast IPv4 address and nonzero UDP port", value)
 	}
 	return net.UDPAddrFromAddrPort(ap), nil
 }
