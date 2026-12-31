@@ -542,6 +542,25 @@ func TestConfigConversion(t *testing.T) {
 	}
 }
 
+func TestConfigBothEnds(t *testing.T) {
+	dir := configDir(t)
+	for _, c := range []struct{ args, file, want string }{
+		{udpClient, "", "mtu not set, obfs off"},
+		{udpServer, "mtu = 1492\nobfs = " + marker, "mtu 1492, obfs set"},
+		{udpClient, "obfs = file:@/obfs", "mtu not set, obfs set"},
+		{tunClient, "", "mtu 1500, cipher gmac, obfs derived from psk"},
+		{tunServer, "mtu = 1492\ncipher = gcm\nobfs = off", "mtu 1492, cipher gcm, obfs off"},
+		{tunServer, "obfs = " + marker, "mtu 1500, cipher gmac, obfs set"},
+	} {
+		cfg, err := loadLine(dir, c.args, c.file)
+		if err != nil {
+			t.Errorf("%s: %v", c.args, err)
+		} else if got := cfg.bothEnds(); got != "the same at both ends: "+c.want {
+			t.Errorf("%s %q: %q", c.args, c.file, got)
+		}
+	}
+}
+
 const marker = "Zq7mArKeRsEcReT"
 
 // A key can end up in any wrong place. No error and no -check shows it.
