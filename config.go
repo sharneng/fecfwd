@@ -360,9 +360,11 @@ func readConfig(file value) (map[string]value, error) {
 func parseConfig(name string, b []byte) (map[string]value, error) {
 	keys := map[string]value{}
 	text := strings.TrimPrefix(string(b), "\ufeff")
-	for i, line := range strings.Split(text, "\n") {
+	for i, full := range strings.Split(text, "\n") {
 		at := source{file: name, line: i + 1}
-		line = strings.TrimSpace(uncomment(line))
+		line := uncomment(full)
+		commented := len(line) < len(full)
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
@@ -381,6 +383,10 @@ func parseConfig(name string, b []byte) (map[string]value, error) {
 		}
 		if err := checkText(k, v); err != nil {
 			return nil, err
+		}
+		if commented && key == "obfs" && k.literal(v.text) {
+			// It may be a key with " #" in it, cut short: the other end would have another one.
+			return nil, v.errorf(key, "a key can't have a comment behind it; if the # is part of the key, use file:PATH")
 		}
 		keys[key] = v
 	}
