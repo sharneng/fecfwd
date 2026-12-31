@@ -85,36 +85,6 @@ func TestPeerLink(t *testing.T) {
 	wantPeer(t, "max 0", d, 20, 0)
 }
 
-// The measurement's -peer-max 0: k is used, the limit not.
-func TestPeerLinkKeepLongRuns(t *testing.T) {
-	t.Cleanup(setConf(func(s *settings) { s.keepLongRuns = true }))
-	d := newDecoder(&pool{})
-	d.setPeer(20, 25)
-	if d.peer.max != 25 || d.cls.k != 20 || d.rep.limit != 0 {
-		t.Fatalf("max %d, classes by %d, limit %d", d.peer.max, d.cls.k, d.rep.limit)
-	}
-}
-
-// The ignored options are still checked, and named; only an explicit -peer-max 0 does something.
-func TestIgnoredOptions(t *testing.T) {
-	const c = "-c -l 127.0.0.1:0 -r 127.0.0.1:9 "
-	for _, x := range []struct {
-		args string
-		want []string
-		keep bool
-	}{
-		{"", nil, false},
-		{"-peer-max 0", nil, true},
-		{"-peer-max 25", []string{"-peer-max"}, false},
-		{"-report-target=false -report-classes 20 -peer-max 0", []string{"-report-classes", "-report-target"}, true},
-	} {
-		s, err := parseArgs(c + x.args)
-		if err != nil || !slices.Equal(s.ignored, x.want) || s.keepLongRuns != x.keep {
-			t.Errorf("%q: %v, ignored %v, all loss %v", x.args, err, s.ignored, s.keepLongRuns)
-		}
-	}
-}
-
 // Each session of a server goes by its own peer's reports.
 func TestPeerLinkSessions(t *testing.T) {
 	freshPeer(t)

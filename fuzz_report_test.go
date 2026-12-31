@@ -1,6 +1,6 @@
 package main
 
-// Fuzz targets for loss reports and the -k wire wrapping (issue #68, part 2). See fuzz_test.go
+// Fuzz targets for loss reports and the obfs wire wrapping (issue #68, part 2). See fuzz_test.go
 // for how inputs are read.
 
 import (
@@ -24,7 +24,7 @@ const (
 	frRestart = 3 // the peer restarted (restartPeer)
 )
 
-// fuzzShortTables caches -shorteps tables (fm.NewShortTable takes milliseconds) for the few
+// fuzzShortTables caches short-target tables (fm.NewShortTable takes milliseconds) for the few
 // k:max pairs FuzzReport uses with it.
 var fuzzShortTables struct {
 	sync.Mutex
@@ -97,7 +97,7 @@ func FuzzReport(f *testing.F) {
 		return []byte{frReport, typ, n, byte(e >> 8), byte(e), byte(l >> 8), byte(l), byte(u >> 8), byte(u), t, k, mx, gen, seq}
 	}
 	cat := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
-	// config: k, min, max, flags (bit0 -shorteps, bit1 TUN, bit2 -steer), then with TUN the instance
+	// config: k, min, max, flags (bit0 short-target, bit1 TUN, bit2 steering), then with TUN the instance
 	f.Add([]byte{18, 0, 10, 0})
 	// counters that grow, with loss: m climbs, the floor rises
 	f.Add(cat([]byte{18, 0, 10, 0},
@@ -105,12 +105,12 @@ func FuzzReport(f *testing.F) {
 		rep(0, 0, 200, 30, 10, 0, 0, 0, 0, 0), []byte{frTime, 50},
 		rep(0, 0, 400, 90, 40, 0, 0, 0, 0, 0), []byte{frTime, 50},
 		rep(0, 0, 65000, 9000, 4000, 0, 0, 0, 0, 0)))
-	// -steer: loss that raises the correction, then none
+	// steering: loss that raises the correction, then none
 	f.Add(cat([]byte{18, 0, 10, 4},
 		rep(0, 0, 100, 0, 0, 0, 0, 0, 0, 0), []byte{frTime, 50},
 		rep(0, 0, 400, 90, 40, 0, 0, 0, 0, 0), []byte{frTime, 50},
 		rep(0, 0, 30000, 90, 40, 0, 0, 0, 0, 0)))
-	// -shorteps, counters that wrap, a restart, reports lost (target max)
+	// short-target, counters that wrap, a restart, reports lost (target max)
 	f.Add(cat([]byte{20, 1, 10, 1},
 		rep(0, 0, 65500, 10, 0, 0, 0, 0, 0, 0), []byte{frTime, 50},
 		rep(0, 0, 300, 50, 5, 0, 0, 0, 0, 0), []byte{frRestart},
@@ -437,9 +437,9 @@ func TestReportWireRejection(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------- -k wrapping
+// ---------------------------------------------------------------- obfs wrapping
 
-// FuzzObfsUnwrap checks unmask and unwrap, which run on every datagram that reaches a -k port,
+// FuzzObfsUnwrap checks unmask and unwrap, which run on every datagram that reaches a port with obfs,
 // before anything else looks at it:
 //   - on any bytes, any length and any least: the result is -1 or an inner length in [least,
 //     n-3], -1 if n is outside [least+3, len(buf)], and nothing past buf[:n] is touched.
@@ -519,7 +519,7 @@ func FuzzObfsUnwrap(f *testing.F) {
 }
 
 // FuzzClassReport feeds class reports (issue #82), valid or not, mixed with loss reports, to a
-// controller with -steer and -shorteps. m, the bounds and the estimate stay within their limits,
+// controller with steering and short-target. m, the bounds and the estimate stay within their limits,
 // and so do both corrections, whatever the counters say.
 func FuzzClassReport(f *testing.F) {
 	one := func(c ...byte) []byte { return append([]byte{0, 20, 1, 1}, c...) }

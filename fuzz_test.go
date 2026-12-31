@@ -467,7 +467,7 @@ func FuzzTunOpen(f *testing.F) {
 			}
 			return string(b[:n])
 		}
-		// What each end produced (by inner datagram, so -k padding and salt don't matter), in
+		// What each end produced (by inner datagram, so obfs padding and salt don't matter), in
 		// order, and which of those the other end has accepted.
 		type sent struct {
 			wire []byte

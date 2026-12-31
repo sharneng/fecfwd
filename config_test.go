@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -91,9 +90,6 @@ func TestConfigEnds(t *testing.T) {
 		server := strings.Contains(" "+c.args, " -s") || strings.Contains(c.args, "--s")
 		if s.listen.text != c.listen || s.remote.text != c.remote || s.tun != c.tun || s.server != server || s.client == server {
 			t.Errorf("%s: listen %q remote %q tun %q server %v", c.args, s.listen.text, s.remote.text, s.tun, s.server)
-		}
-		if err := s.checkTunEnds(s.listen.known, s.remote.known); err != nil {
-			t.Errorf("%s: %v", c.args, err)
 		}
 	}
 	for _, c := range []struct{ args, want string }{
@@ -249,7 +245,7 @@ func TestConfigKeys(t *testing.T) {
 			[]ok{{udpClient, "10m", func(s *config) bool { return s.stats == 10*time.Minute }}, {udpClient, "off", func(s *config) bool { return s.stats == 0 }}},
 			[]bad{{udpClient, "0s", "above 0"}, {udpClient, "10", "with its unit"}}},
 		{"status-file", func(s *config) bool { return s.status == "" },
-			[]ok{{udpClient, "/x/y", func(s *config) bool { return s.status == "/x/y" && s.statusOptional }}, {udpClient, "off", func(s *config) bool { return s.status == "" }}},
+			[]ok{{udpClient, "/x/y", func(s *config) bool { return s.status == "/x/y" }}, {udpClient, "off", func(s *config) bool { return s.status == "" }}},
 			[]bad{{udpClient, "a\x01b", "can't be shown"}, {udpClient, "a\xffb", "can't be shown"}, {udpClient, b64("psk"), "looks like a key"}, {udpClient, "/x/" + b64("psk"), "looks like a key"}}},
 		{"trace", func(s *config) bool { return s.trace == "" },
 			[]ok{{udpClient, "site-a:/x:y", func(s *config) bool { return s.traceLeg == "site-a" && s.trace == "/x:y" }}, {udpClient, "off", func(s *config) bool { return s.trace == "" }}},
@@ -266,8 +262,8 @@ func TestConfigKeys(t *testing.T) {
 		{"trace-min-free", func(s *config) bool { return s.traceMinFree == 1<<30 },
 			[]ok{{udpClient, "2GiB", func(s *config) bool { return s.traceMinFree == 2<<30 }}, {udpClient, "0", func(s *config) bool { return s.traceMinFree == 0 }}},
 			[]bad{{udpClient, "-1", "want a size"}, {udpClient, "99999999999GiB", "want a size"}}},
-		{"sockbuf", func(s *config) bool { return s.rcvBuf == 4<<20 },
-			[]ok{{udpClient, "16MiB", func(s *config) bool { return s.rcvBuf == 16<<20 }}, {tunServer, "4096", func(s *config) bool { return s.rcvBuf == 4096 }}},
+		{"sockbuf", func(s *config) bool { return s.sockBuf == 4<<20 },
+			[]ok{{udpClient, "16MiB", func(s *config) bool { return s.sockBuf == 16<<20 }}, {tunServer, "4096", func(s *config) bool { return s.sockBuf == 4096 }}},
 			[]bad{{udpClient, "0", "want a size"}, {udpClient, "4MB", "want a size"}, {udpClient, "4 MiB", "want a size"}}},
 		{"local-endpoint", func(s *config) bool { return s.localPeer.text == "" },
 			[]ok{{udpClient, "127.0.0.1:51820", func(s *config) bool { return s.localPeer.known.Port == 51820 }}, {udpClient, "wg:5", func(s *config) bool { return s.localPeer.addr == nil && s.localPeer.text == "wg:5" }}},
@@ -449,22 +445,9 @@ func TestConfigPrecedence(t *testing.T) {
 
 // Every option of the old form names what replaces it, all of them at once and without its value.
 func TestConfigOldOptions(t *testing.T) {
-	o, err := parseOptions("fecfwd", nil, new(bytes.Buffer))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	o.flags.VisitAll(func(f *flag.Flag) {
-		if f.Name != "s" && f.Name != "f" {
-			names = append(names, f.Name)
-			b, _ := f.Value.(interface{ IsBoolFlag() bool })
-			if old, ok := oldOptions[f.Name]; !ok || old.value != (b == nil) {
-				t.Errorf("-%s: %+v, %v", f.Name, old, ok)
-			}
-		}
-	})
-	if n := len(names); n != len(oldOptions) && n+1 != len(oldOptions) { // pprof is only in builds that have it
-		t.Errorf("%d options, %d in the table", n, len(oldOptions))
+	// v0.4.1 had 52, of them -s and -f, which stay; and -pprof, in builds that have it.
+	if n := len(oldOptions); n != 51 {
+		t.Errorf("%d options in the table", n)
 	}
 	for name, old := range oldOptions {
 		want := "argument 2: -" + name + " is not an option any more: " + old.now
@@ -480,7 +463,7 @@ func TestConfigOldOptions(t *testing.T) {
 			}
 		}
 	}
-	_, err = parseCommand(strings.Fields("-c -l 127.0.0.1:5 -r MARK:5 -f 20:10 -gso MARK"))
+	_, err := parseCommand(strings.Fields("-c -l 127.0.0.1:5 -r MARK:5 -f 20:10 -gso MARK"))
 	if err == nil || strings.Count(err.Error(), "\n") != 3 || strings.Contains(err.Error(), "MARK") {
 		t.Errorf("%v", err)
 	}
@@ -505,7 +488,7 @@ func describe(s *settings) string {
 	}
 	d := fmt.Sprintf("%s tun=%q %s>%s payload=%d buf=%d obfs=%s fec=%d:%d:%d short-min=%d gso=%d/%d pipeline=%d/%d timeout=%v stats=%v sockbuf=%d status=%q trace=%s:%s drop=%v local=%s allow=%v",
 		role, s.tun, s.listen.text, s.remote.text, s.size.payload, s.size.buf, obfs, s.k, s.min, s.max, s.minPar, s.gsoTx, s.gsoRx, s.pipelineTx, s.pipeline,
-		s.timeout, s.stats, s.rcvBuf, s.status, s.traceLeg, s.trace, s.drop, s.localPeer.text, s.tunAllow)
+		s.timeout, s.stats, s.sockBuf, s.status, s.traceLeg, s.trace, s.drop, s.localPeer.text, s.tunAllow)
 	if s.adaptive {
 		d += fmt.Sprintf(" target=%v %s short=%v", s.target, steer, s.shortEps)
 	}
@@ -518,8 +501,8 @@ func describe(s *settings) string {
 	return d
 }
 
-// Old command lines, their results as of v0.4.1, and the new form. want is fixed: it stays when
-// the old parser goes.
+// Command lines of v0.4.1, what they gave there (want; the old parser was tested against it before
+// it was removed), and the new form.
 //
 // Different on purpose, so not in describe:
 //   - pace's queue limit is calculated (-pace-max was 8 MiB unless given)
@@ -530,8 +513,6 @@ func describe(s *settings) string {
 //   - a TUN client bound to an address or port with -l has no replacement: the port is always free
 func TestConfigConversion(t *testing.T) {
 	dir := configDir(t)
-	const oldKeys = " -tun t0 -tun-private-key @/c.private -tun-peer-key @/s.public -tun-auth-keyfile @/psk"
-	const oldHub = " -tun t0 -tun-private-key @/s.private -tun-peer-key @/c.public -tun-auth-keyfile @/psk -tun-allow-src 10.0.0.0/8"
 	for _, c := range []struct{ name, old, args, file, want string }{
 		{"UDP client", "-c -l 127.0.0.1:5400 -r hub.invalid:51831", udpClient, "",
 			`client tun="" 127.0.0.1:5400>hub.invalid:51831 payload=1500 buf=1529 obfs=off fec=20:10:10 short-min=0 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[]`},
@@ -543,28 +524,20 @@ func TestConfigConversion(t *testing.T) {
 			`server tun="" :51831>127.0.0.1:51820 payload=1500 buf=1529 obfs=key secret fec=20:2:20 short-min=2 gso=1/64 pipeline=2/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] target=1 average short=0`},
 		{"UDP client, -maxpkt without -k", "-c -l :5400 -r hub.invalid:1 -maxpkt 1452 -f 20:0:20", "udp::5400 hub.invalid:1", "mtu = 1490\nfec = 20:0:20\nshort-target = off",
 			`client tun="" :5400>hub.invalid:1 payload=1452 buf=1481 obfs=off fec=20:0:20 short-min=2 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] target=0.1 most short=0`},
-		{"TUN client without -k", "-c -l :0 -r hub.invalid:51840" + oldKeys, tunClient, "obfs = off",
+		{"TUN client without -k", "-c -l :0 -r hub.invalid:51840 -tun t0 (keys)", tunClient, "obfs = off",
 			`client tun="t0" :0>hub.invalid:51840 payload=1422 buf=1473 obfs=off fec=20:10:10 short-min=0 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] mode=` + fmt.Sprint(tunMode("gmac"))},
-		{"TUN client with -k -", "-c -l :0 -r hub.invalid:51840 -k - -tun-auth-alg gcm -tun-path-mtu 1492 -wire-gso -f 20:0:25 -target 1 -steer -shorteps 1" + oldKeys, tunClient, "cipher = gcm\nmtu = 1492\ngso = 64/\nfec = 20:0:25\ntarget = 1",
+		{"TUN client with -k -", "-c -l :0 -r hub.invalid:51840 -k - -tun-auth-alg gcm -tun-path-mtu 1492 -wire-gso -f 20:0:25 -target 1 -steer -shorteps 1 -tun t0 (keys)", tunClient, "cipher = gcm\nmtu = 1492\ngso = 64/\nfec = 20:0:25\ntarget = 1",
 			`client tun="t0" :0>hub.invalid:51840 payload=1396 buf=1465 obfs=derived fec=20:0:25 short-min=2 gso=64/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] target=1 average short=1 mode=` + fmt.Sprint(tunMode("gcm"))},
-		{"TUN server with a key", "-s -l :51840 -k secret -pipeline 2 -pipeline-tx 3 -tun-auth-alg chacha20poly1305" + oldHub, tunServer, "cipher = chacha20poly1305\nobfs = secret\npipeline = 3/2",
+		{"TUN server with a key", "-s -l :51840 -k secret -pipeline 2 -pipeline-tx 3 -tun-auth-alg chacha20poly1305 -tun t0 -tun-allow-src 10.0.0.0/8 (keys)", tunServer, "cipher = chacha20poly1305\nobfs = secret\npipeline = 3/2",
 			`server tun="t0" :51840> payload=1404 buf=1473 obfs=key secret fec=20:10:10 short-min=0 gso=1/1 pipeline=3/2 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[10.0.0.0/8] mode=` + fmt.Sprint(tunMode("chacha20poly1305"))},
-		{"TUN server, small MTU", "-s -l 10.0.0.1:51840 -kfile @/obfs -tun-path-mtu 400" + oldHub, strings.Replace(tunServer, ":51840", "10.0.0.1:51840", 1), "obfs = file:@/obfs\nmtu = 400",
+		{"TUN server, small MTU", "-s -l 10.0.0.1:51840 -kfile @/obfs -tun-path-mtu 400 -tun t0 -tun-allow-src 10.0.0.0/8 (keys)", strings.Replace(tunServer, ":51840", "10.0.0.1:51840", 1), "obfs = file:@/obfs\nmtu = 400",
 			`server tun="t0" 10.0.0.1:51840> payload=304 buf=373 obfs=key a key fec=20:10:10 short-min=0 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[10.0.0.0/8] mode=` + fmt.Sprint(tunMode("gmac"))},
 	} {
-		old, err := parseArgs(strings.ReplaceAll(c.old, "@", dir))
-		if err != nil {
-			t.Errorf("%s: old: %v", c.name, err)
-		} else if got := describe(old); got != c.want {
-			t.Errorf("%s: old\n got %s\nwant %s", c.name, got, c.want)
-		}
 		s, err := loadLine(dir, c.args, c.file)
 		if err != nil {
-			t.Errorf("%s: new: %v", c.name, err)
+			t.Errorf("%s: %v", c.name, err)
 		} else if got := describe(s.settings); got != c.want {
-			t.Errorf("%s: new\n got %s\nwant %s", c.name, got, c.want)
-		} else if old != nil && old.tunKeys != nil && fmt.Sprint(old.tunKeys) != fmt.Sprint(s.tunKeys) {
-			t.Errorf("%s: other keys", c.name)
+			t.Errorf("%s: from %s\n got %s\nwant %s", c.name, c.old, got, c.want)
 		}
 	}
 }
@@ -709,6 +682,9 @@ largest UDP payload from the local program: 1444 bytes; if it is WireGuard, its 
 	if err != nil || out != want {
 		t.Errorf("%v\n got %s\nwant %s", err, out, want)
 	}
+	if o, err := check("mtu = 100\nobfs = x", "udp::1 a:1 -config @/x.conf"); err != nil || !strings.Contains(o, "local program: 44 bytes\n") {
+		t.Errorf("small mtu: %v\n%s", err, o) // no WireGuard MTU fits
+	}
 	if left, _ := filepath.Glob(filepath.Join(dir, ".fecfwd*")); left != nil {
 		t.Errorf("left %v", left)
 	}
@@ -816,7 +792,7 @@ func FuzzConfigFile(f *testing.F) {
 			}
 			z := s.size
 			if s.k < 2 || s.min < 0 || s.min > s.max || s.k+s.max > maxShards || z.payload < 1 || z.inner+obfsOvh*min(1, len(s.key)) > 65507 || z.buf <= z.inner ||
-				s.target <= 0 || s.target >= 100 || s.shortEps < 0 || s.shortEps >= 100 || s.minPar < 0 || s.timeout <= 0 || s.rcvBuf < 1 || s.traceBuf < traceChunk ||
+				s.target <= 0 || s.target >= 100 || s.shortEps < 0 || s.shortEps >= 100 || s.minPar < 0 || s.timeout <= 0 || s.sockBuf < 1 || s.traceBuf < traceChunk ||
 				s.maxSessions < 1 || s.maxSessionsIP < 1 || s.serverRXBytes < z.buf || s.pace != nil && s.pace.Check() != nil || (s.tun != "") != (s.tunKeys != nil) {
 				t.Fatalf("%+v", s.settings)
 			}

@@ -40,7 +40,7 @@ var (
 	tunBadIP atomic.Uint64
 )
 
-// tunMode is the wire mode byte of a -tun-auth-alg value, 0 if there is none.
+// tunMode is the wire mode byte of a cipher value, 0 if there is none.
 func tunMode(alg string) byte {
 	switch alg {
 	case "gmac":
@@ -182,18 +182,7 @@ func (r *replayBitmap) accept(seq uint64, c *tunCounters) bool {
 	return fresh
 }
 
-func readTunKey(path string) ([]byte, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if len(b) != 32 {
-		return nil, fmt.Errorf("%s must contain exactly 32 binary bytes", path)
-	}
-	return b, nil
-}
-
-// pskObfsKey derives -k -'s obfuscation key from the link's preshared key, domain-separated
+// pskObfsKey derives the default obfuscation key from the link's preshared key, domain-separated
 // from the Noise and admission keys.
 func pskObfsKey(psk []byte) string {
 	mac := hmac.New(sha256.New, psk)

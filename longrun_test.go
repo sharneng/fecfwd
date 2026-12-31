@@ -227,7 +227,7 @@ func TestLongRuns(t *testing.T) {
 	}
 }
 
-// Without -peer-max, or with only short losses, the report is the decoder's counters.
+// Without the peer's max, or with only short losses, the report is the decoder's counters.
 func TestLongRunsReportUnchanged(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	on, off := newLossSim(t, 20), newLossSim(t, 0)
@@ -502,9 +502,9 @@ func TestLongRunsController(t *testing.T) {
 	clean := last(parityLoop(t, 0, 0, 0.02, 0, 60))
 	without := last(parityLoop(t, 0, 0, 0.02, 200, 60))
 	with := last(parityLoop(t, 25, 0, 0.02, 200, 60))
-	t.Logf("2 percent loss: m %d; with holes %d, with -peer-max %d", clean, without, with)
+	t.Logf("2 percent loss: m %d; with holes %d, with the peer's max %d", clean, without, with)
 	if without != 25 || with > clean+3 {
-		t.Errorf("holes: m %d without -peer-max, %d with, %d without holes", without, with, clean)
+		t.Errorf("holes: m %d without the peer's max, %d with, %d without holes", without, with, clean)
 	}
 	// From max parity it comes down although the holes go on.
 	down := parityLoop(t, 25, 25, 0.02, 200, 400)
@@ -512,15 +512,15 @@ func TestLongRunsController(t *testing.T) {
 	if last(down) > clean+3 {
 		t.Errorf("from max: m ends at %d", last(down))
 	}
-	// Line loss raises parity as without -peer-max, high loss included.
+	// Line loss raises parity as without the peer's max, high loss included.
 	for _, p := range []float64{0.05, 0.2, 0.45} {
 		if a, b := last(parityLoop(t, 0, 0, p, 0, 20)), last(parityLoop(t, 25, 0, p, 0, 20)); a != b || a == 0 {
-			t.Errorf("loss %v: m %d without, %d with -peer-max", p, a, b)
+			t.Errorf("loss %v: m %d without, %d with the peer's max", p, a, b)
 		}
 	}
 	// So do holes that more parity repairs.
 	if a, b := last(parityLoop(t, 0, 2, 0, 20, 60)), last(parityLoop(t, 25, 2, 0, 20, 60)); a != b || a <= 2 {
-		t.Errorf("holes of 20: m %d without, %d with -peer-max", a, b)
+		t.Errorf("holes of 20: m %d without, %d with the peer's max", a, b)
 	}
 }
 
@@ -672,7 +672,7 @@ func TestLongRunsClassesRestart(t *testing.T) {
 	}
 }
 
-// With -peer-max both corrections of -steer ignore an overflow: the parity is that of the line
+// With the peer's max both corrections of steering ignore an overflow: the parity is that of the line
 // without it, and the blocks that no run cut meet their goals.
 func TestSteerClassesLongRuns(t *testing.T) {
 	if testing.Short() {
@@ -686,17 +686,17 @@ func TestSteerClassesLongRuns(t *testing.T) {
 			l.ch, l.inRun = longRunsOn(l.ch, every, lo, hi, &nr)
 		}
 		r := l.run(t, 0.02, 0.02)
-		t.Logf("runs %d-%d, %d, -peer-max %2d: outside runs full lost %.2f%%, short failed %.2f%% | all lost %.2f%%, parity %.0f%%, full m %.1f, Z %.1f, x%.2f (at most %.2f)",
+		t.Logf("runs %d-%d, %d, the peer's max %2d: outside runs full lost %.2f%%, short failed %.2f%% | all lost %.2f%%, parity %.0f%%, full m %.1f, Z %.1f, x%.2f (at most %.2f)",
 			lo, hi, nr, peerMax, 100*r.fullLost, 100*r.shortFailed, 100*r.lost, 100*r.parity, r.fullM, r.z, math.Exp(r.zs), math.Exp(r.zsMax))
 		return r
 	}
 	clean, without := run(0, 0, 0, 0), run(5000, 150, 500, 0)
 	if without.parity < 1.5*clean.parity {
-		t.Errorf("without -peer-max the runs don't raise parity: %.0f%%, %.0f%%", 100*without.parity, 100*clean.parity)
+		t.Errorf("without the peer's max the runs don't raise parity: %.0f%%, %.0f%%", 100*without.parity, 100*clean.parity)
 	}
 	long := run(20000, 600, 1500, 25)
 	if math.Abs(long.parity-clean.parity) > 0.08*clean.parity {
-		t.Errorf("parity %.1f%% with long runs and -peer-max, %.1f%% without runs", 100*long.parity, 100*clean.parity)
+		t.Errorf("parity %.1f%% with long runs and the peer's max, %.1f%% without runs", 100*long.parity, 100*clean.parity)
 	}
 	for _, x := range []float64{long.fullLost, long.shortFailed} {
 		if x < 0.75*0.02 || x > 1.25*0.02 {
@@ -707,7 +707,7 @@ func TestSteerClassesLongRuns(t *testing.T) {
 	// judged too short to leave out (lossReport.end). They still raise parity a little.
 	mid := run(5000, 150, 500, 25)
 	if mid.parity > 1.3*clean.parity {
-		t.Errorf("parity %.1f%% with shorter runs and -peer-max, %.1f%% without runs", 100*mid.parity, 100*clean.parity)
+		t.Errorf("parity %.1f%% with shorter runs and the peer's max, %.1f%% without runs", 100*mid.parity, 100*clean.parity)
 	}
 	for _, x := range []float64{mid.fullLost, mid.shortFailed} {
 		if x > 1.25*0.02 {

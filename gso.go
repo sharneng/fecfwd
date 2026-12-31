@@ -1,9 +1,9 @@
 package main
 
-// -gso (issue #46): send the decoded packets to local WireGuard with UDP segmentation offload.
+// local GSO (issue #46): send the decoded packets to local WireGuard with UDP segmentation offload.
 //
 // The writer's batches to local WireGuard are runs of equal-size packets to one address (a
-// decoded burst of full-size WireGuard packets). gsoWriter turns each such run, up to -gso-limit
+// decoded burst of full-size WireGuard packets). gsoWriter turns each such run, up to gso's limit
 // packets and 64 KiB, into one datagram with a UDP_SEGMENT control message: the kernel splits it
 // back into the same packets, but the send path runs once per run instead of once per packet.
 // It pays off only when packets arrive in bursts (a saturated line); behind a smooth shaper the
@@ -11,7 +11,7 @@ package main
 //
 // Linux only (4.18+). Startup probes the option on a socket: a kernel without it would ignore the
 // control message and send the run as one large datagram. A send the kernel refuses as a group
-// (EIO: the route can't checksum it; EINVAL) turns -gso off for the process, logs once, and sends
+// (EIO: the route can't checksum it; EINVAL) turns local GSO off for the process, logs once, and sends
 // the batch as plain packets.
 
 import (
@@ -27,32 +27,28 @@ import (
 
 const gsoMaxBytes = 65507 // a UDP datagram's payload, the group's limit
 
-var gsoOn bool // -gso or -wire-gso is on and the kernel has it (startGSO)
+var gsoOn bool // local GSO or wire GSO is on and the kernel has it (startGSO)
 
-// gctr counts -gso's work, for the stats line.
+// gctr counts local GSO's work, for the stats line.
 var gctr struct {
 	pkts, sends, grouped atomic.Uint64 // packets sent, datagrams sent, packets that went in a group of 2+
 	off                  atomic.Bool   // turned off by a refused send
 }
 
-// startGSO asks the kernel whether it has what -gso or -wire-gso needs. -gso fails without it;
-// -wire-gso then does ordinary sends.
-func startGSO() error {
+// startGSO asks the kernel, with probe, whether it has what gso needs. Without it, both directions
+// send their packets one by one.
+func startGSO(probe func() error) {
 	if conf.gsoRx == 1 && conf.gsoTx == 1 {
-		return nil
+		return
 	}
-	if err := gsoProbe(); err != nil {
-		if conf.gsoRx > 1 {
-			return fmt.Errorf("-gso: %v", err)
-		}
-		log.Printf("-wire-gso unavailable: %v; using ordinary UDP sends", err)
-		return nil
+	if err := probe(); err != nil {
+		log.Printf("gso: not available here (%v): sending packets one by one", err)
+		return
 	}
 	gsoOn = true
-	return nil
 }
 
-// newLocalWriter is the writer towards local WireGuard: with -gso, through a gsoWriter.
+// newLocalWriter is the writer towards local WireGuard: with local GSO, through a gsoWriter.
 func newLocalWriter(s sock) *writer {
 	w := newWriter(s, nil)
 	if conf.gsoRx > 1 && gsoOn && w.mmsg {
@@ -138,7 +134,7 @@ func (g *gsoWriter) WriteBatch(ms []ipv4.Message, flags int) (int, error) {
 	if err != nil && k <= 0 && len(g.out) > 0 && g.ends[0] > 1 && g.gsoBad(err) {
 		// The first datagram was a group the kernel won't take: plain packets from here on.
 		if gctr.off.CompareAndSwap(false, true) {
-			log.Printf("-gso: the kernel refused a group (%v): sending plain packets from now on", err)
+			log.Printf("local GSO: the kernel refused a group (%v): sending plain packets from now on", err)
 		}
 		return g.bw.WriteBatch(ms, flags)
 	}
@@ -170,7 +166,7 @@ func gsoRefused(err error) bool {
 	return errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EINVAL)
 }
 
-// gsoLine is -gso's part of the stats line.
+// gsoLine is local GSO's part of the stats line.
 func gsoLine() string {
 	if !gsoOn {
 		return ""

@@ -100,7 +100,7 @@ func TestSenderPacedIntact(t *testing.T) {
 	}
 }
 
-// Without -pace the sender is the writer: pushed packets go out on send, buffers freed.
+// Without pace the sender is the writer: pushed packets go out on send, buffers freed.
 func TestSenderOff(t *testing.T) {
 	t.Cleanup(setConf(func(s *settings) { s.pace = nil }))
 	var got [][]byte
@@ -210,8 +210,8 @@ func TestSenderWaitAtSendCall(t *testing.T) {
 
 // fectrace pace makes the live sender's decisions (review of #28): fed what a TX trace records
 // of the live run (times, Len, charged as fectrace does), pace.Replay releases every packet when
-// the live sender did, and the trace's wire length matches the wire, here with -k (obfs) and
-// mixed sizes. The charge covers the largest -k overhead, so it is never below the wire's.
+// the live sender did, and the trace's wire length matches the wire, here with obfs and
+// mixed sizes. The charge covers the largest obfs overhead, so it is never below the wire's.
 func TestWrapMaxOvh(t *testing.T) {
 	if tf.WrapMaxOvh != obfsOvh {
 		t.Fatalf("tracefmt.WrapMaxOvh %d, obfsOvh %d", tf.WrapMaxOvh, obfsOvh)
@@ -243,7 +243,7 @@ func TestReplayMatchesLive(t *testing.T) {
 		tm += rng.Int64N(3e6)
 		c := rng.IntN(64) + 1
 		if rng.IntN(40) == 0 {
-			c = 400 // now and then a clump over -pace-max: size escapes
+			c = 400 // now and then a clump over pace's queue limit: size escapes
 		}
 		for j := c; j > 0; j-- {
 			n := 40 + rng.IntN(1361)

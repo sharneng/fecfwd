@@ -1,7 +1,7 @@
 package main
 
-// -pipe-prof (test only, issue #46): where the client's decode direction spends its time, with
-// or without -pipeline. Off, none of it runs: pm is nil and every stageProf method is a no-op
+// -debug pipe-prof (test only, issue #46): where the client's decode direction spends its time, with
+// or without pipeline rx. Off, none of it runs: pm is nil and every stageProf method is a no-op
 // on its nil receiver.
 //
 // Per stage (each locked to its OS thread, so the thread's CPU clock is the stage's):
@@ -23,7 +23,7 @@ package main
 //     rebuilt packet, the batch that completed its block) to the start of the send call that
 //     settled it (sent or given up), p50/p99/max. The inline loop measures it the same way.
 //
-// The stats line only; -status doesn't carry these (deferred, see #47).
+// The stats line only; status-file doesn't carry these (deferred, see #47).
 
 import (
 	"fmt"
@@ -34,7 +34,7 @@ import (
 	"time"
 )
 
-var pm *pipeMetrics // set from -pipe-prof (nil: off)
+var pm *pipeMetrics // set from -debug pipe-prof (nil: off)
 
 var monoBase = time.Now()
 
@@ -70,7 +70,7 @@ var (
 )
 
 // profStage locks the calling goroutine to its thread and starts measuring it as stage name
-// (nil without -pipe-prof).
+// (nil without -debug pipe-prof).
 func profStage(name string) *stageProf {
 	if pm == nil {
 		return nil
@@ -237,7 +237,7 @@ func us(ns int64) string {
 	return fmt.Sprintf("%dus", ns/1000)
 }
 
-// profLine: the -pipe-prof part of the stats line (see the top of this file).
+// profLine: the -debug pipe-prof part of the stats line (see the top of this file).
 func profLine() string {
 	if pm == nil {
 		return ""

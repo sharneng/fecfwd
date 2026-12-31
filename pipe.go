@@ -1,10 +1,10 @@
 package main
 
-// -pipeline (issue #46): the client's decode direction (server -> local WireGuard) split
+// pipeline rx (issue #46): the client's decode direction (server -> local WireGuard) split
 // into goroutines, so it can use more than one core.
 //
-//	-pipeline 2: reader+decoder | writer
-//	-pipeline 3: reader | decoder | writer
+//	pipeline rx 2: reader+decoder | writer
+//	pipeline rx 3: reader | decoder | writer
 //
 // The reader fills a slot (a recvmmsg batch with its buffers, read time and the WireGuard
 // endpoint sampled for it). The decoder runs today's batch code (rxPath.batch) on it and puts
@@ -113,7 +113,7 @@ type rxSlot struct {
 	to   *net.UDPAddr // WireGuard's endpoint, sampled after the read
 	now  time.Time
 	tnow int64
-	at   int64 // -pipe-prof: now on the profiling clock (mono)
+	at   int64 // -debug pipe-prof: now on the profiling clock (mono)
 }
 
 // rxMsg is packets for the writer to send, then buffers to retire.
@@ -121,7 +121,7 @@ type rxMsg struct {
 	b      [][]byte
 	to     []net.Addr
 	retire [][]byte
-	// -pipe-prof: per packet, the read time (mono) of the batch that released it; when the
+	// -debug pipe-prof: per packet, the read time (mono) of the batch that released it; when the
 	// message was published, and its bytes
 	at    []int64
 	pub   int64
@@ -147,11 +147,11 @@ type rxPipe struct {
 	cur  *rxMsg // being filled (nil: stopped while publishing)
 	dead bool   // stopped while publishing
 	slot *rxSlot
-	// the reader's slot (and, in -pipeline 2, the decoder's), reclaimed after stop
+	// the reader's slot (and, in pipeline rx 2, the decoder's), reclaimed after stop
 	rslot *rxSlot
 	wcur  []*rxMsg // the writer's, while sending
 
-	dprof *stageProf // the decoding stage's (-pipe-prof; nil: off)
+	dprof *stageProf // the decoding stage's (-debug pipe-prof; nil: off)
 
 	retireLimit int64         // outstanding retirement buffers allowed before backpressure
 	retired     atomic.Int64  // published retirement buffers, until the writer settles them
@@ -231,7 +231,7 @@ func (p *rxPipe) fill(s *rxSlot) bool {
 		}
 		a := p.peer()
 		if a == nil {
-			continue // as without -pipeline: nowhere to send yet
+			continue // as without pipeline rx: nowhere to send yet
 		}
 		s.n, s.to, s.now, s.tnow = n, a, time.Now(), traceNow()
 		if pm != nil {
@@ -293,7 +293,7 @@ func (p *rxPipe) decodeLoop() {
 	}
 }
 
-// readDecodeLoop is -pipeline 2's first stage.
+// readDecodeLoop is pipeline rx 2's first stage.
 func (p *rxPipe) readDecodeLoop() {
 	defer p.wg.Done()
 	prof := profStage("rd+dec")
@@ -591,8 +591,8 @@ func (p *rxPipe) reclaim() [][]byte {
 	return slices.Clip(all)
 }
 
-// pipeLine is the stats line's -pipeline part: buffers made and free, slots and messages
-// queued, and with -pipe-prof each stage's share of the interval on CPU and waiting.
+// pipeLine is the stats line's pipeline rx part: buffers made and free, slots and messages
+// queued, and with -debug pipe-prof each stage's share of the interval on CPU and waiting.
 func pipeLine() string {
 	s := ""
 	if p := curPipe.Load(); p != nil {

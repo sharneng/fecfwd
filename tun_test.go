@@ -18,7 +18,7 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-// Every protection mode, by -tun-auth-alg name.
+// Every protection mode, by cipher name.
 var tunModes = []struct {
 	name string
 	mode byte
@@ -711,7 +711,7 @@ func TestTunChaChaKnownAnswer(t *testing.T) {
 	}
 }
 
-// What one packet costs in each mode: -bench TunProtect. Two bytes of offset are -k's.
+// What one packet costs in each mode: -bench TunProtect. Two bytes of offset are obfs's.
 func BenchmarkTunProtect(b *testing.B) {
 	inner := make([]byte, 1404)
 	for _, m := range tunModes {

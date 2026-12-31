@@ -11,11 +11,11 @@ import (
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
-// -pace (issue #24): space the FEC packets an encode loop sends at a rate ceiling, so a clump
+// pace (issue #24): space the FEC packets an encode loop sends at a rate ceiling, so a clump
 // (a stalled vCPU's backlog, a read batch, a block's parity) leaves spread out instead of at
 // line rate. See package pace.
 
-// Pacer counters, all encode loops (shown in the stats line with -pace).
+// Pacer counters, all encode loops (shown in the stats line with pace).
 var sctr struct {
 	// Waits measured at the send call (writer.settle): queue entry to the start of the call
 	// that sent the packet, or gave up on it.
@@ -46,7 +46,7 @@ type qpkt struct {
 	at int64 // queued at, ns (sender.now)
 }
 
-// sender is an encode loop's way out: packets go to the writer at once, or with -pace through a
+// sender is an encode loop's way out: packets go to the writer at once, or with pace through a
 // queue the pacer drains.
 type sender struct {
 	w         *writer
@@ -59,14 +59,14 @@ type sender struct {
 	qh        int
 	enq, sent uint64
 	last      pace.Stats // counters already added to sctr
-	// -status: wire packets and bytes pushed since the last send (added to stc there), of them
-	// the bytes of -shorteps parity, and the queue's gauges as of the last send.
+	// status-file: wire packets and bytes pushed since the last send (added to stc there), of them
+	// the bytes of short-target parity, and the queue's gauges as of the last send.
 	wPkts, wBytes, wEps uint64
 	qmu                 sync.Mutex // guards the queue sample below, for the status writer
 	qBytes              int64      // queued bytes
 	qOld                int64      // oldest queued packet's time (valid when qAny)
 	qAny                bool       // something is queued
-	obs                 *paceObs   // -pace-obs (nil: off)
+	obs                 *paceObs   // -debug pace-obs (nil: off)
 }
 
 func newSender(w *writer, p *pool) *sender {
@@ -122,11 +122,11 @@ func (s *sender) queue() (bytes, oldest int64, any bool) {
 func (s *sender) clock() int64 { return s.now() }
 
 // push queues b (a pool buffer, or a slice of one) to be sent to to. The pacer is charged
-// pace.Charge: the inner length (a TX trace's Len) plus -k's largest overhead and IPv4/UDP
+// pace.Charge: the inner length (a TX trace's Len) plus obfs's largest overhead and IPv4/UDP
 // headers; fectrace pace charges the same from a trace.
 func (s *sender) push(b []byte, to net.Addr) { s.pushAs(b, to, false) }
 
-// pushEps is push for a parity packet the block carries only because of -shorteps (issue #40):
+// pushEps is push for a parity packet the block carries only because of short-target (issue #40):
 // charged to eps_wire_bytes too, at the same point as to wire_bytes.
 func (s *sender) pushEps(b []byte, to net.Addr) { s.pushAs(b, to, true) }
 

@@ -407,7 +407,7 @@ func TestEncodeLoopEndsOnClose(t *testing.T) {
 	}
 }
 
-// k:0 (no parity, e.g. -f 20:0 for an upload): every packet that arrives is delivered once,
+// k:0 (no parity, e.g. fec 20:0 for an upload): every packet that arrives is delivered once,
 // nothing is rebuilt, a lost one stays lost, and the decoder still frees its buffers.
 func TestNoParity(t *testing.T) {
 	for _, k := range []int{20, 1} {

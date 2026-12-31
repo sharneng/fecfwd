@@ -16,36 +16,6 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-func TestResolveLocalPeer(t *testing.T) {
-	for _, tc := range []struct {
-		value       string
-		client, tun bool
-		valid       bool
-	}{
-		{"", true, false, true},
-		{"127.0.0.1:51820", true, false, true},
-		{"[::ffff:127.0.0.1]:51820", true, false, true},
-		{"127.0.0.1:51820", false, false, false},
-		{"127.0.0.1:51820", true, true, false},
-		{"127.0.0.1:0", true, false, false},
-		{"127.0.0.1", true, false, false},
-		{"0.0.0.0:51820", true, false, false},
-		{":51820", true, false, false},
-		{"224.0.0.1:51820", true, false, false},
-		{"255.255.255.255:51820", true, false, false},
-		{"[::1]:51820", true, false, false},
-	} {
-		e, err := parseLocalPeer(tc.value, tc.client, tc.tun)
-		var a *net.UDPAddr
-		if err == nil {
-			a, err = resolveLocalPeer(e)
-		}
-		if (err == nil) != tc.valid || (tc.value != "" && tc.valid && (a == nil || unmapped(a) != netip.MustParseAddrPort("127.0.0.1:51820"))) {
-			t.Errorf("resolveLocalPeer(%q, client=%v, tun=%v) = %v, %v", tc.value, tc.client, tc.tun, a, err)
-		}
-	}
-}
-
 func TestLocalPeerPolicy(t *testing.T) {
 	a := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:51820"))
 	b := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:51821"))
@@ -143,14 +113,14 @@ func TestLocalPeerClientHelper(t *testing.T) {
 }
 
 func TestLocalPeerClientForwarding(t *testing.T) {
-	for _, mode := range []string{"off", "2", "3"} {
+	for _, mode := range []string{"1", "2", "3"} {
 		t.Run(mode, func(t *testing.T) {
 			wg, unrelated, server, reserved := udp(t), udp(t), udp(t), udp(t)
 			listen := reserved.LocalAddr().(*net.UDPAddr)
 			reserved.Close()
 			cmd := exec.Command(os.Args[0], "-test.run=^TestLocalPeerClientHelper$", "--",
-				"-c", "-l", listen.String(), "-r", server.LocalAddr().String(),
-				"-local-peer", wg.LocalAddr().String(), "-f", "2:0", "-pipeline", mode, "-pipeline-tx", mode)
+				"-f", "2:0", "-o", "local-endpoint="+wg.LocalAddr().String(), "-o", "pipeline="+mode+"/"+mode,
+				"udp:"+listen.String(), server.LocalAddr().String())
 			cmd.Env = append(os.Environ(), "FECFWD_TEST_LOCAL_PEER_CLIENT=1")
 			var output bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &output, &output

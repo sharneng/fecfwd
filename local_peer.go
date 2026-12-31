@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -21,38 +20,18 @@ func localAddrPort(a *net.UDPAddr) (netip.AddrPort, bool) {
 	return ap, true
 }
 
-// parseLocalPeer checks -local-peer as far as that takes no lookup (see parseEndpoint).
-func parseLocalPeer(value string, client, tun bool) (endpoint, error) {
-	if value == "" {
-		return endpoint{}, nil
-	}
-	if !client || tun {
-		return endpoint{}, fmt.Errorf("-local-peer requires UDP client mode (-c without -tun)")
-	}
-	e, err := parseEndpoint(value)
-	if err != nil {
-		return e, fmt.Errorf("-local-peer %q: %w", value, err)
-	}
-	_, err = checkLocalPeer(value, e.known)
-	return e, err
-}
-
-// resolveLocalPeer is -local-peer's address, nil if it isn't set.
+// resolveLocalPeer is local-endpoint's address, nil if it isn't set.
 func resolveLocalPeer(e endpoint) (*net.UDPAddr, error) {
 	if e.text == "" {
 		return nil, nil
 	}
-	a, err := e.resolve()
+	a, err := e.resolve("local-endpoint")
 	if err != nil {
-		return nil, fmt.Errorf("-local-peer %q: %w", e.text, err)
+		return nil, err
 	}
-	return checkLocalPeer(e.text, a)
-}
-
-func checkLocalPeer(value string, a *net.UDPAddr) (*net.UDPAddr, error) {
 	ap, ok := localAddrPort(a)
 	if !ok {
-		return nil, fmt.Errorf("-local-peer %q: want a unicast IPv4 address and nonzero UDP port", value)
+		return nil, &inputError{"local-endpoint", "its host isn't a unicast IPv4 address"}
 	}
 	return net.UDPAddrFromAddrPort(ap), nil
 }

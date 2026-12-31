@@ -1,7 +1,7 @@
 package main
 
 // Each loss report also carries the sender's parity target, k and max (issue #62). The receiver's own
-// reports go by k and max (peerlink.go), and it publishes all three in -status (peer_*), for a load balancer that sizes the
+// reports go by k and max (peerlink.go), and it publishes all three in status-file (peer_*), for a load balancer that sizes the
 // peer's class cap. An approximate signal: reports are receive-triggered (at most every
 // reportEvery, only while receiving from that peer), so an idle leg sends none.
 //
@@ -9,7 +9,7 @@ package main
 //
 //	[0]      tReportT
 //	[1:7]    the counters, exactly as tReport
-//	[7]      t: the process-wide target, as -status par_target
+//	[7]      t: the process-wide target, as status-file par_target
 //	[8]      k: data packets per full block
 //	[9]      max: the profile's max parity (the fixed m)
 //	[10:18]  generation: random, nonzero, per process (TUN: the transport instance)
@@ -61,7 +61,7 @@ func reportGen() uint64 {
 	return rtSend.gen
 }
 
-// processTarget is -status par_target at wall: the highest target across live encode loops
+// processTarget is status-file par_target at wall: the highest target across live encode loops
 // (adaptive; max with none), or the fixed m.
 func processTarget(wall time.Time) int {
 	senders.Lock()
@@ -122,7 +122,7 @@ func readMeta(b []byte) peerMeta {
 		gen: binary.BigEndian.Uint64(b[10:18]), seq: binary.BigEndian.Uint32(b[18:22])}
 }
 
-// valid: the -f limits, a nonzero generation and a sequence from 1.
+// valid: the fec limits, a nonzero generation and a sequence from 1.
 func (m *peerMeta) valid() bool {
 	return m.k >= 2 && m.t <= m.max && m.k+m.max <= maxShards && m.gen != 0 && m.seq != 0
 }

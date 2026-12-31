@@ -7,5 +7,7 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-func openTun(string) (*tunDevice, error)                 { return nil, errors.New("-tun requires Linux") }
-func (*tunDevice) readBatch([]ipv4.Message) (int, error) { return 0, errors.New("-tun requires Linux") }
+func openTun(string) (*tunDevice, error) { return nil, errors.New("TUN mode requires Linux") }
+func (*tunDevice) readBatch([]ipv4.Message) (int, error) {
+	return 0, errors.New("TUN mode requires Linux")
+}

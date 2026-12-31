@@ -38,7 +38,7 @@ func openTun(name string) (*tunDevice, error) {
 	}
 	if iface.Flags&net.FlagUp == 0 || iface.MTU > maxPayload {
 		f.Close()
-		return nil, fmt.Errorf("TUN %s must be up and have MTU <= %d (current MTU %d)", name, maxPayload, iface.MTU)
+		return nil, fmt.Errorf("LOCAL: the device %s must be up and have an MTU of at most %d with these settings (it has %d)", name, maxPayload, iface.MTU)
 	}
 	return &tunDevice{f}, nil
 }

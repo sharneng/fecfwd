@@ -72,9 +72,6 @@ func (d *decoder) setPeer(k, max int) {
 	}
 	p.k, p.max = k, max
 	d.cls.setK(k)
-	if conf.keepLongRuns {
-		max = 0
-	}
 	d.rep.limit = 2 * max
 	p.tr.peerMax(max, p.trT)
 }

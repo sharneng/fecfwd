@@ -2,17 +2,12 @@ package main
 
 import (
 	"bytes"
-	"crypto/ecdh"
 	"crypto/hmac"
-	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -20,7 +15,7 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-// tunObfsPeers is a client and hub with -k - (the key derived from their PSK), and the
+// tunObfsPeers is a client and hub with the obfs key derived from their PSK, and the
 // datagrams each sends on its control path.
 type tunObfsPeers struct {
 	c, s         *tunTransport
@@ -84,7 +79,7 @@ func tunObfsData(i, n int) []byte {
 	return b
 }
 
-// With -k in TUN mode, the handshake and data round-trip through the outermost mask, in both
+// With obfs in TUN mode, the handshake and data round-trip through the outermost mask, in both
 // modes and both directions; the receiver unmasks and then checks the tag.
 func TestTunObfsRoundTrip(t *testing.T) {
 	for _, m := range tunModes {
@@ -213,7 +208,7 @@ func TestTunObfsNoFixedBytes(t *testing.T) {
 	}
 }
 
-// Through the encode loop's writer in TUN mode with -k and -wire-gso: the writer chooses the
+// Through the encode loop's writer in TUN mode with obfs and wire GSO: the writer chooses the
 // padding per run, the TUN writer seals and then wraps with it, the runs group, and every
 // packet opens. The trace's wire length formula and the pacer's charge cover the real size.
 func TestTunObfsWriterGSO(t *testing.T) {
@@ -225,14 +220,14 @@ func TestTunObfsWriterGSO(t *testing.T) {
 	gsoOn = true
 	w := newWriter(sock{wire: true}, ob)
 	if w.ob != nil || w.tw == nil || w.tw.ob != ob || w.pads == nil {
-		t.Fatal("TUN writer: -k should move to the TUN writer")
+		t.Fatal("TUN writer: obfs should move to the TUN writer")
 	}
 	f := &fakeGSOSend{}
 	w.tw.bw = f
 	w.mmsg = true
 	wireGSO(w)
 	if w.run == nil {
-		t.Fatal("no padRun with -k -wire-gso in TUN mode")
+		t.Fatal("no padRun with obfs wire GSO in TUN mode")
 	}
 	if s := newSender(w, &pool{}); s.wrapOvh != tunOverhead+obfsOvh {
 		t.Fatalf("charged overhead %d, want %d", s.wrapOvh, tunOverhead+obfsOvh)
@@ -269,7 +264,7 @@ func TestTunObfsWriterGSO(t *testing.T) {
 	}
 }
 
-// -k -'s key is derived from the PSK: the same for both ends, different for another PSK, and
+// The default obfs key is derived from the PSK: the same for both ends, different for another PSK, and
 // not the PSK itself.
 func TestTunObfsKey(t *testing.T) {
 	c, s := tunTestPeers(t, tunGMAC)
@@ -291,52 +286,19 @@ func TestTunObfsKey(t *testing.T) {
 	}
 }
 
-// -tun accepts -k now (not local -gso), and refuses -k - without a PSK (-tun-unsafe).
-func TestTunObfsFlags(t *testing.T) {
-	const ends = "-c -l :9 -r 127.0.0.1:9 -tun tun0 "
-	if _, err := parseArgs(ends + "-tun-unsafe -gso"); err == nil {
-		t.Error("-tun -gso accepted")
-	}
-	if _, err := parseArgs(ends + "-tun-unsafe -k -"); err == nil || !strings.Contains(err.Error(), "-k -") {
-		t.Errorf("-tun-unsafe -k -: %v, want -k -'s refusal", err)
-	}
-	plain, withK := mustSettings(ends+"-tun-unsafe"), mustSettings(ends+"-tun-unsafe -k x")
-	if d := plain.size.payload - withK.size.payload; d != obfsOvh {
-		t.Errorf("-k takes %d bytes off the default payload, want %d", d, obfsOvh)
-	}
-}
-
-// In authenticated mode the path MTU must fit the largest control datagram, the initiation
-// (144 bytes, plus -k's 18, plus 28 of IPv4/UDP), not only the largest data packet.
+// The path MTU must fit the largest control datagram, the initiation (144 bytes, plus 18 of obfs,
+// plus 28 of IPv4/UDP), not only the largest data packet.
 func TestTunObfsHandshakeMTU(t *testing.T) {
-	dir := t.TempDir()
-	write := func(name string, b []byte) string {
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, b, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-	c, err := ecdh.X25519().GenerateKey(crand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := ecdh.X25519().GenerateKey(crand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// a small data packet: the initiation is the larger datagram
-	line := "-c -l :0 -r 127.0.0.1:9 -tun tun0 -maxpkt 68 -tun-private-key " + write("c.private", c.Bytes()) +
-		" -tun-peer-key " + write("s.public", s.PublicKey().Bytes()) + " -tun-auth-keyfile " + write("psk", bytes.Repeat([]byte{9}, 32))
+	dir := configDir(t)
 	for _, k := range []struct {
-		flag string
+		obfs string
 		min  int
-	}{{"", tunInitLen + 28}, {" -k -", tunInitLen + obfsOvh + 28}} {
-		if _, err := parseArgs(fmt.Sprintf("%s%s -tun-path-mtu %d", line, k.flag, k.min)); err != nil {
-			t.Errorf("%q: path MTU %d refused: %v", k.flag, k.min, err)
+	}{{"obfs = off\n", tunInitLen + 28}, {"", tunInitLen + obfsOvh + 28}} {
+		if _, err := loadLine(dir, tunClient, fmt.Sprintf("%smtu = %d", k.obfs, k.min)); err != nil {
+			t.Errorf("%q: mtu %d refused: %v", k.obfs, k.min, err)
 		}
-		if _, err := parseArgs(fmt.Sprintf("%s%s -tun-path-mtu %d", line, k.flag, k.min-1)); err == nil || !strings.Contains(err.Error(), "handshake") {
-			t.Errorf("%q: path MTU %d: %v, want the handshake refusal", k.flag, k.min-1, err)
+		if _, err := loadLine(dir, tunClient, fmt.Sprintf("%smtu = %d", k.obfs, k.min-1)); err == nil {
+			t.Errorf("%q: mtu %d accepted", k.obfs, k.min-1)
 		}
 	}
 }

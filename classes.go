@@ -1,8 +1,8 @@
 package main
 
 // The class report (issue #82): with each loss report the receiver also sends what it accounted in
-// full blocks and in short ones, so that a peer with -steer can hold full blocks to -target and
-// short blocks to -shorteps, each by its own result.
+// full blocks and in short ones, so that a peer with steering can hold full blocks to target and
+// short blocks to short-target, each by its own result.
 //
 // tReportC, 42 bytes, integers big endian:
 //

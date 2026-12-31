@@ -152,7 +152,7 @@ func TestLossLateAndRestart(t *testing.T) {
 }
 
 // Reports pass obfuscation, and a decoder of a version before adaptive FEC (which sees a
-// 7-byte packet without -k; with -k its unwrap rejected anything under 8) only counts it bad.
+// 7-byte packet without obfs; with obfs its unwrap rejected anything under 8) only counts it bad.
 func TestReportWire(t *testing.T) {
 	d := newDecoder(&pool{})
 	d.rep.expected, d.rep.lost, d.rep.unrecovered = 70000, 1234, 56
@@ -290,7 +290,7 @@ func closedLoop(t *testing.T, k, lo, hi int, ch channel, pps int, warm, dur time
 }
 
 // loopOpts are closedLoopWith's extras: at most short packets per block (each block's limit drawn
-// from 1 to short; 0: full blocks) with -minpar minpar, reports delayed, and lost more often.
+// from 1 to short; 0: full blocks) with short-min minpar, reports delayed, and lost more often.
 type loopOpts struct {
 	short, minpar int
 	delay         time.Duration
@@ -413,7 +413,7 @@ func TestAdaptClosedLoop(t *testing.T) {
 	}
 }
 
-// -target: a stricter target picks more parity for the same loss, never beyond max.
+// target: a stricter target picks more parity for the same loss, never beyond max.
 func TestTargetOption(t *testing.T) {
 	loose, strict := newAdapt(20, 0, 10, 0.001), newAdapt(20, 0, 10, 0.0001)
 	for _, p := range []float64{0.01, 0.03, 0.05, 0.08} {
@@ -456,7 +456,7 @@ func TestLateBeforeFirstBlock(t *testing.T) {
 	}
 }
 
-// An adaptive encoder with k = 1 (refused by -f, but the encoder must still be right) sends
+// An adaptive encoder with k = 1 (refused by fec, but the encoder must still be right) sends
 // the parity the controller asks for: max before any report (PR #2 review).
 func TestAdaptiveK1Parity(t *testing.T) {
 	ep := &pool{}

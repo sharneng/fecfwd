@@ -194,7 +194,7 @@ func TestStatusCountersAcrossSessionChurn(t *testing.T) {
 
 	s1 := open()
 	send(s1, 4)
-	// Read from WireGuard but not encoded: an empty datagram, and one over -maxpkt (counted as
+	// Read from WireGuard but not encoded: an empty datagram, and one over mtu (counted as
 	// read, at most the read buffer).
 	for _, n := range []int{0, maxPayload + 100} {
 		if _, err := wg.WriteTo(make([]byte, n), s1.local.c.LocalAddr()); err != nil {
@@ -224,7 +224,7 @@ func TestStatusCountersAcrossSessionChurn(t *testing.T) {
 	}
 }
 
-// With -pace, the gauges give the queued bytes and the oldest queued packet's age, across
+// With pace, the gauges give the queued bytes and the oldest queued packet's age, across
 // encode loops, and fall to zero when the queues drain.
 func TestStatusPaceGauges(t *testing.T) {
 	t.Cleanup(setConf(func(s *settings) {
@@ -289,7 +289,7 @@ func (b *blockSend) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 	return len(ms), nil
 }
 
-// Without -pace, packets pushed are counted before a send call can block, including the
+// Without pace, packets pushed are counted before a send call can block, including the
 // writer's implicit flush when its buffer fills mid-batch.
 func TestStatusWireCountedBeforeBlockedSend(t *testing.T) {
 	t.Cleanup(setConf(func(s *settings) { s.pace = nil }))
@@ -324,7 +324,7 @@ func TestStatusWireCountedBeforeBlockedSend(t *testing.T) {
 	}
 }
 
-// With -pace, the queue left after a release is published before the released packets go to
+// With pace, the queue left after a release is published before the released packets go to
 // the writer, so a blocked first send shows the backlog and its age.
 func TestStatusQueueBeforeBlockedSend(t *testing.T) {
 	t.Cleanup(setConf(func(s *settings) {

@@ -12,7 +12,7 @@ import (
 	"github.com/sharneng/fecfwd/internal/tracejoin"
 )
 
-// Short-block parity bound, -shorteps (issue #31).
+// Short-block parity bound, short-target (issue #31).
 
 // The failed-block model counts blocks, not data: at 16.7% loss, 4 data + 5 parity loses about
 // 0.078% of data but fails 0.115% of blocks, so a 0.1% failed-block goal needs 6.
@@ -39,7 +39,7 @@ func TestShortFailedModel(t *testing.T) {
 			t.Errorf("mε(%d) at 16.7%% = %d, want %d", k, got, m)
 		}
 	}
-	// It binds beyond k = 4: at the full-block t the 0.1% -target picks, proportional parity is
+	// It binds beyond k = 4: at the full-block t the 0.1% target picks, proportional parity is
 	// below mε for every k up to 18 (issue #31, third review).
 	tf := a.pick(p)
 	if tf != 12 {
@@ -64,7 +64,7 @@ func TestShortFailedModel(t *testing.T) {
 	}
 }
 
-// shortRig is an adaptive 20:0:20 encoder with -minpar 2 on a test clock.
+// shortRig is an adaptive 20:0:20 encoder with short-min 2 on a test clock.
 type shortRig struct {
 	c  *clock
 	a  *adapt
@@ -125,7 +125,7 @@ func (r *shortRig) settle(p float64) {
 	}
 }
 
-// With -shorteps off the encoder gives exactly parityCount; with it on, never less, and never
+// With short-target off the encoder gives exactly parityCount; with it on, never less, and never
 // more where the bound doesn't apply: t = 0 (no parity), full blocks.
 func TestShortBoundEquivalence(t *testing.T) {
 	for _, eps := range []float64{0, 0.001} {
@@ -156,11 +156,11 @@ func TestShortBoundEquivalence(t *testing.T) {
 		t.Fatalf("clean: target %d, want 0", tg)
 	}
 	if got := r.block(1, time.Millisecond, nil); got != 0 {
-		t.Fatalf("t = 0 with -shorteps: %d parity, want 0", got)
+		t.Fatalf("t = 0 with short-target: %d parity, want 0", got)
 	}
 }
 
-// An explicit -minpar still applies when mε is smaller.
+// An explicit short-min still applies when mε is smaller.
 func TestShortBoundKeepsMinPar(t *testing.T) {
 	r := newShortRig(0.001)
 	r.e.minpar = 4
@@ -169,7 +169,7 @@ func TestShortBoundKeepsMinPar(t *testing.T) {
 		t.Fatalf("mε(1) %d at low loss, want below the floor 4", me)
 	}
 	if got := r.block(1, time.Millisecond, nil); got != 4 {
-		t.Fatalf("k 1: m %d, want -minpar 4", got)
+		t.Fatalf("k 1: m %d, want short-min 4", got)
 	}
 }
 
@@ -253,7 +253,7 @@ func TestShortBoundAvailability(t *testing.T) {
 }
 
 // Compatibility: t is the target read at close (target(e.opened)), so a report between a block's
-// open and its close changes its count, with or without -shorteps.
+// open and its close changes its count, with or without short-target.
 func TestShortIntervening(t *testing.T) {
 	for _, eps := range []float64{0, 0.001} {
 		r := newShortRig(eps)

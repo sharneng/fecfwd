@@ -1,12 +1,12 @@
 package main
 
-// Adaptive FEC (-f k:min:max). The receiver of a direction measures its wire loss (decoder
+// Adaptive FEC (fec k:min:max). The receiver of a direction measures its wire loss (decoder
 // accounting, fec.go) and sends it back in report packets; the sender picks the parity per
 // block within [min, max] from them. See https://github.com/sharneng/fecfwd/issues/1.
 //
 // Report packet (tReportT, a longer form with the sender's target: reportmeta.go), 7 bytes: deliberately shorter than the 8-byte header, so versions before
-// adaptive FEC drop it without touching their decoder (with -k their unwrap rejects it as
-// too short; without -k packet() counts it as bad).
+// adaptive FEC drop it without touching their decoder (with obfs their unwrap rejects it as
+// too short; without obfs packet() counts it as bad).
 //
 //	[0]   tReport
 //	[1:3] shards expected, cumulative, mod 2^16
@@ -26,7 +26,7 @@ const (
 	tReport     = 0xA7
 	reportLen   = 7
 	reportEvery = 100 * time.Millisecond
-	// The default target (-target, in %): at most this share of data lost after repair.
+	// The default target (target, in %): at most this share of data lost after repair.
 	defaultTarget = 0.001
 	floorDecay    = 10 * time.Second
 	// Unrecovered loss is judged over windows of floorWindow data packets (10 lost at the
@@ -65,7 +65,7 @@ type adapt struct {
 	pmax        []float64 // pmax[m]: the highest random loss at which k:m meets target
 
 	cur atomic.Int32 // chosen m
-	// With -steer, for its data share: data packets and all shards sent in closed blocks, mod 2^32
+	// With steering, for its data share: data packets and all shards sent in closed blocks, mod 2^32
 	// each. The encode goroutine counts and publishes both as one value (data<<32 | shards), so a
 	// reader never sees one without the other.
 	sent                 atomic.Uint64
@@ -76,19 +76,19 @@ type adapt struct {
 
 	last atomic.Int64 // unix nanoseconds of the last report: the peer is there
 
-	// -shorteps (issue #31): a lower bound on the parity of short blocks, sized for a
+	// short-target (issue #31): a lower bound on the parity of short blocks, sized for a
 	// failed-block goal at the loss estimate. eps 0: off.
 	eps   float64
 	pfail fm.ShortTable              // the highest random loss at which k:m fails at most eps of blocks
 	short atomic.Pointer[shortTable] // the bound per short block size; nil: no valid estimate
-	tr    *stream                    // -trace: adapt records when m changes (nil: off)
+	tr    *stream                    // trace: adapt records when m changes (nil: off)
 
 	// decode goroutine only
 	fb     *fm.Feedback // the report counters and the loss estimate
-	steer  *fm.Steer    // -steer: corrects the model's m by the result, instead of floor (nil: off)
+	steer  *fm.Steer    // steering: corrects the model's m by the result, instead of floor (nil: off)
 	share  fm.Share
 	shareQ uint16 // the data share the next report is judged at (takeShare); 0: unknown
-	// With class reports (classes.go), -steer corrects full blocks and short ones separately.
+	// With class reports (classes.go), steering corrects full blocks and short ones separately.
 	classes    fm.Classes
 	shortSteer fm.ShortSteer
 	floor      int
@@ -114,7 +114,7 @@ func newAdapt(k, min, max int, target float64) *adapt {
 	return a
 }
 
-// setSteer turns on -steer. Call before the adapt is in use.
+// setSteer turns on steering. Call before the adapt is in use.
 func (a *adapt) setSteer() {
 	a.steer = &fm.Steer{Goal: a.goal, Min: a.min, Max: a.max}
 	a.shortSteer.Goal = a.eps
@@ -159,7 +159,7 @@ func (s *shortTable) alone(last int, now time.Time) bool {
 	return s != nil && s.fresh(now) && s.bound(last, now) > 0
 }
 
-// setShortEps turns on the short-block bound (-shorteps) with failed-block goal eps (0: off),
+// setShortEps turns on the short-block bound (short-target) with failed-block goal eps (0: off),
 // building its table. Call before the adapt is in use.
 func (a *adapt) setShortEps(eps float64) {
 	var t fm.ShortTable
@@ -258,7 +258,7 @@ func (a *adapt) count(m, n int) {
 }
 
 // restartPeer forgets the previous process's cumulative report baseline while
-// preserving the loss estimate and the floor (or -steer's correction) for this path. Decode goroutine only.
+// preserving the loss estimate and the floor (or steering's correction) for this path. Decode goroutine only.
 func (a *adapt) restartPeer() {
 	a.fb = fm.NewFeedback(a.fb.Est)
 	a.last.Store(0)
@@ -268,7 +268,7 @@ func (a *adapt) restartPeer() {
 }
 
 // takeShare brings the data share up to now, for the next report, and returns it for the trace's
-// record of that report. 0 without -steer. Decode goroutine only.
+// record of that report. 0 without steering. Decode goroutine only.
 func (a *adapt) takeShare(now time.Time) uint16 {
 	if a == nil || a.steer == nil {
 		return 0
@@ -336,7 +336,7 @@ func (a *adapt) report(b []byte, now time.Time) {
 }
 
 // judgeFloor adds a report's data packets, accounted and unrecovered, to the current window, and
-// moves the burst floor when the window is judged. Without -steer only.
+// moves the burst floor when the window is judged. Without steering only.
 func (a *adapt) judgeFloor(cur int, data, unrec float64, now time.Time) {
 	a.dAcc += data
 	a.uAcc += unrec

@@ -115,7 +115,7 @@ type tunTransport struct {
 
 	remote                    *net.UDPAddr // configured rendezvous for the initiator
 	send                      func([]byte, *net.UDPAddr)
-	ob                        *obfs // -k: control packets (handshakes, keepalives) are wrapped too
+	ob                        *obfs // obfs: control packets (handshakes, keepalives) are wrapped too
 	active, previous, pending *tunSession
 	previousUntil             time.Time
 
@@ -132,8 +132,7 @@ type tunTransport struct {
 	responseSent           time.Time
 	lastKeepalive          time.Time
 
-	c     tunCounters
-	trace *tunWireTrace
+	c tunCounters
 }
 
 func newTunTransport(client bool, mode byte, key noise.DHKey, peer, psk []byte) *tunTransport {
@@ -310,7 +309,7 @@ func (t *tunTransport) tick(now time.Time) {
 func (t *tunTransport) sendControl(p []byte, dst *net.UDPAddr) {
 	if len(p) != 0 && dst != nil {
 		if t.ob != nil {
-			// -k: wrapped like data, with random padding, so the handshakes' fixed sizes vary too
+			// obfs: wrapped like data, with random padding, so the handshakes' fixed sizes vary too
 			p = t.ob.wrap(make([]byte, len(p)+obfsOvh+1), p)
 		}
 		t.c.controlTx.Add(1)
@@ -331,7 +330,6 @@ func (t *tunTransport) start(c *net.UDPConn, remote *net.UDPAddr) {
 		t.tick(time.Now())
 		for now := range ticker.C {
 			t.tick(now)
-			t.trace.flush()
 		}
 	}()
 }
@@ -458,7 +456,7 @@ func (t *tunTransport) processQueuedInit(now time.Time) ([]byte, *net.UDPAddr) {
 	return response, addr
 }
 
-// openWire is open for a datagram as received: with -k (issue #52) it unmasks it first.
+// openWire is open for a datagram as received: with obfs (issue #52) it unmasks it first.
 // The mask only hides fixed bytes; open's tag check is what authenticates.
 // The byte counters count the datagram as received, as the TX counters count it as sent.
 func (t *tunTransport) openWire(b []byte, n int, addr *net.UDPAddr, now time.Time) int {
@@ -478,7 +476,7 @@ func (t *tunTransport) open(b []byte, n int, addr *net.UDPAddr, now time.Time) i
 	return t.openLen(b, n, n, addr, now)
 }
 
-// openLen is open for b[:n] that arrived as a datagram of wire bytes (n, or more with -k).
+// openLen is open for b[:n] that arrived as a datagram of wire bytes (n, or more with obfs).
 func (t *tunTransport) openLen(b []byte, n, wire int, addr *net.UDPAddr, now time.Time) int {
 	if n < 8 || n > len(b) {
 		t.c.badSize.Add(1)
@@ -505,11 +503,6 @@ func (t *tunTransport) openLen(b []byte, n, wire int, addr *net.UDPAddr, now tim
 	}
 	id := binary.BigEndian.Uint64(b[8:16])
 	seq := binary.BigEndian.Uint64(b[16:24])
-	traceRX := func(inner []byte, result string) {
-		if t.trace != nil {
-			t.trace.record("rx", now.UnixNano(), time.Now().UnixNano(), id, seq, inner, result)
-		}
-	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.collect(now)
@@ -520,19 +513,16 @@ func (t *tunTransport) openLen(b []byte, n, wire int, addr *net.UDPAddr, now tim
 			s = t.previous
 			if s == nil || id != s.id {
 				t.c.badSession.Add(1)
-				traceRX(nil, "unknown-session")
 				return -1
 			}
 		}
 	}
 	if !s.replay.admissible(seq, &t.c) {
-		traceRX(nil, "replay-rejected")
 		return -1
 	}
 	inner, ok := tunOpen(s.rx, t.mode, b, seq)
 	if !ok {
 		t.c.badTag.Add(1)
-		traceRX(nil, "invalid-tag")
 		return -1
 	}
 	fresh := s.replay.accept(seq, &t.c)
@@ -548,7 +538,6 @@ func (t *tunTransport) openLen(b []byte, n, wire int, addr *net.UDPAddr, now tim
 			t.c.migrations.Add(1)
 		}
 	}
-	traceRX(inner, "accepted")
 	if len(inner) == 0 {
 		t.c.controlRx.Add(1)
 		t.c.controlRxBytes.Add(uint64(wire + 28))
@@ -571,7 +560,7 @@ func (t *tunTransport) endpoint() net.Addr {
 
 // Each writer owns its scratch buffers. Protection is performed immediately
 // before the kernel/GSO batch rather than when the packet enters the pacer.
-// With -k (issue #52) the sealed datagram is then wrapped, outermost: its
+// With obfs (issue #52) the sealed datagram is then wrapped, outermost: its
 // 24-byte header is exactly the masked span, so no byte of it is fixed.
 type tunWireWriter struct {
 	t    *tunTransport
@@ -622,10 +611,6 @@ func (w *tunWireWriter) WriteBatch(ms []ipv4.Message, flags int) (int, error) {
 		}
 		w.msgs[i].Addr = addr
 	}
-	var start int64
-	if w.t.trace != nil {
-		start = time.Now().UnixNano()
-	}
 	count, err := w.bw.WriteBatch(w.msgs[:len(ms)], flags)
 	var sentBytes uint64
 	for i := 0; i < max(0, min(count, len(ms))); i++ {
@@ -633,15 +618,5 @@ func (w *tunWireWriter) WriteBatch(ms []ipv4.Message, flags int) (int, error) {
 	}
 	w.t.c.wireTx.Add(uint64(max(0, min(count, len(ms)))))
 	w.t.c.wireTxBytes.Add(sentBytes)
-	if w.t.trace != nil {
-		end := time.Now().UnixNano()
-		for i, m := range ms {
-			result := "unsent"
-			if i < count {
-				result = "sent"
-			}
-			w.t.trace.record("tx", start, end, s.id, first+uint64(i), m.Buffers[0], result)
-		}
-	}
 	return count, err
 }
