@@ -1,23 +1,23 @@
 package main
 
-// -pipeline-tx (issue #46, phase 2): the encode direction (WireGuard -> wire), client and
+// pipeline tx (issue #46, phase 2): the encode direction (WireGuard -> wire), client and
 // server, split into goroutines.
 //
-//	-pipeline-tx 2: reader+encoder | writer
-//	-pipeline-tx 3: reader | encoder | writer
+//	pipeline tx 2: reader+encoder | writer
+//	pipeline tx 3: reader | encoder | writer
 //
-// The encoder runs today's loop code (encPath): blocks, parity, -shorteps. Its sender's writer
+// The encoder runs today's loop code (encPath): blocks, parity, short-target. Its sender's writer
 // doesn't send: its send call hands the packets, in order, to the writing stage (handoff), which
-// wraps them (-k) and sends them with sendmmsg, so the wrap and the send calls move off the
-// encoder's core. -status counts are the encoder's, to the handoff, with the -k overhead charged.
+// wraps them (obfs) and sends them with sendmmsg, so the wrap and the send calls move off the
+// encoder's core. status-file counts are the encoder's, to the handoff, with the obfs overhead charged.
 //
 // Unpaced only: a pacer before the handoff would pace the handoff, not the wire (a held writer
-// sends what it releases in one clump), so -pipeline-tx refuses -pace until the writing stage owns
-// the pacer (#46). Also not with -trace (its stream would be written from two stages).
+// sends what it releases in one clump), so pipeline tx refuses pace until the writing stage owns
+// the pacer (#46). Also not with trace (its stream would be written from two stages).
 //
 // Buffers. A packet handed off points into a buffer the encoder's pool owns (a data buffer kept
 // for its block, or a parity buffer). The pool runs in retire mode: a buffer it releases (the
-// block closed and every packet pointing at it handed off: release, or releaseTo with -pace)
+// block closed and every packet pointing at it handed off: release, or releaseTo with pace)
 // is retired, not reused. After each send the encoder puts its retirements in the message
 // being filled, after the packets that may point at them, and publishes it; the writer gives
 // them to the shared pool once it has sent the message. Reader and encoder refill from there.
@@ -59,7 +59,7 @@ type txPipe struct {
 	w   *writer // the wire writer (the writing stage's)
 	p   *pool   // the encoder's
 	sp  *spool
-	rp  pool // the reader's (-pipeline-tx 3)
+	rp  pool // the reader's (pipeline tx 3)
 
 	freeSlot, fullSlot chan *txSlot
 	freeMsg, fullMsg   chan *txMsg
@@ -172,7 +172,7 @@ func (t *txPipe) run(x *encPath) {
 		t.after()
 	}
 	close(t.fullMsg)
-	t.wg.Wait() // the writer, and -pipeline-tx 3's reader: done means every stage has ended
+	t.wg.Wait() // the writer, and pipeline tx 3's reader: done means every stage has ended
 }
 
 func (t *txPipe) readLoop() {
@@ -210,7 +210,7 @@ func (t *txPipe) readLoop() {
 	}
 }
 
-// encodeLoop is -pipeline-tx 3's encoder: batches from the reader, or the deadline. A due
+// encodeLoop is pipeline tx 3's encoder: batches from the reader, or the deadline. A due
 // deadline goes first: a block that has expired closes before queued input can join it.
 func (t *txPipe) encodeLoop(x *encPath) {
 	tm := time.NewTimer(time.Hour)

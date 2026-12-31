@@ -9,7 +9,7 @@ type PeerMaxSpan struct {
 	Max      int
 }
 
-// PeerMaxLog is what the receiver's reports left out over a capture. Until issue #93 -peer-max set
+// PeerMaxLog is what the receiver's reports left out over a capture. Until issue #93 an option set
 // that for the whole process. Since then the receiver learns it from the peer's reports, so it can
 // change, and is 0 until the first one.
 type PeerMaxLog struct {

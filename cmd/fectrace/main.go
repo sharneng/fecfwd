@@ -1,4 +1,4 @@
-// fectrace reads fecfwd's per-packet traces (fecfwd -trace DIR, issue #14).
+// fectrace reads fecfwd's per-packet traces (its key trace, issue #14).
 //
 //	fectrace ls FILE...                 the streams in the files, with their spans and gaps
 //	fectrace dump FILE                  one file's header and records, as text
@@ -11,7 +11,7 @@
 // for its absence to count as lost) and -csv FILE (one row per packet sent). floor takes -n, the
 // floors to try (issue #16: m = max(m, min(N, mmax)) for blocks shorter than k that have parity),
 // -min, adaptive minimum targets to try with each (k:min:max; 0: as recorded), and -timeout, the
-// sender's, which -min needs to re-form zero-target blocks. -eps adds -shorteps goals to try with
+// sender's block-timeout, which -min needs to re-form zero-target blocks. -eps adds short-target goals to try with
 // each (issue #31; %, 0: off): short blocks get at least the parity for that failed-block rate at
 // the loss estimate the sender had at their close, from the reports it recorded. Those reports
 // come from the recorded run: the replay can't show how extra parity would have changed them.
@@ -21,9 +21,9 @@
 //	fectrace rise [flags] FILE...       per -episode: onset, first eligible loss sample, first full block at max (#33)
 //	fectrace cap [flags] FILE...        forced parity in the episodes, the controller with other maxima, and the wire load (#33)
 //	fectrace target [flags] FILE...     the controller with other loss targets: residual loss, wire, by block size, windows, runs (#36)
-//	fectrace pacelat FILE...            -pace-obs traces: each paced packet's wait split into ideal, service and writer parts (#44)
+//	fectrace pacelat FILE...            traces with -debug pace-obs: each paced packet's wait split into ideal, service and writer parts (#44)
 //
-// ctl, rise and cap take -minpar (the sender's; not in the header), -warm and -quiet (when a
+// ctl, rise and cap take -minpar (the sender's short-min; not in the header), -warm and -quiet (when a
 // mid-session replay counts as in step). rise and cap take -episode FROM/TO (repeatable) and
 // -min-shards; rise the -onset-* rule; cap -forced, -caps and -rise. target takes -targets,
 // -maxes, -tie-shorteps, and -episode for per-episode totals. See the README.
@@ -65,18 +65,18 @@ func main() {
 	csv := fs.String("csv", "", "write one row per packet sent to this file")
 	window := fs.Duration("window", 10*time.Minute, "stats: window length")
 	floors := fs.String("n", "0,1,2,3", "floor: parity floors to replay, comma-separated")
-	timeout := fs.Duration("timeout", 4*time.Millisecond, "floor: the sender's -timeout, for re-forming blocks under -min")
+	timeout := fs.Duration("timeout", 4*time.Millisecond, "floor: the sender's block-timeout, for re-forming blocks under -min")
 	mins := fs.String("min", "0", "floor: adaptive minimum targets to replay with each floor, comma-separated (0: as recorded)")
-	epss := fs.String("eps", "0", "floor: -shorteps goals to replay with each, in %, comma-separated (0: off)")
+	epss := fs.String("eps", "0", "floor: short-target goals to replay with each, in %, comma-separated (0: off)")
 	paceRate := &rateFlag{v: 500e6, set: true}
-	fs.Var(paceRate, "pace", "pace: rate ceiling, bit/s, as fecfwd's -pace takes it (500M, 1.5G, 500000000)")
+	fs.Var(paceRate, "pace", "pace: rate ceiling, bit/s, as fecfwd's key pace takes it (500M, 1.5G, 500000000)")
 	paceDelay := fs.Duration("pace-delay", 100*time.Millisecond, "pace: queue-age bound")
 	paceBurst := fs.Int("pace-burst", 16<<10, "pace: burst credit, bytes")
 	paceMax := fs.Int("pace-max", 8<<20, "pace: queue-size bound, bytes")
 	limit, spoke := &rateFlag{}, &rateFlag{}
 	fs.Var(limit, "limit", "pace: count 10 ms bins above this rate, bit/s (default: the ceiling)")
 	fs.Var(spoke, "spoke", "pace: with several legs, the rate of the link they share, bit/s: report time above it")
-	minpar := fs.Int("minpar", 2, "ctl, rise, cap: the sender's -minpar (not in the trace header)")
+	minpar := fs.Int("minpar", 2, "ctl, rise, cap: the sender's short-min (not in the trace header)")
 	quiet := fs.Duration("quiet", 10*time.Minute, "ctl, rise, cap: a mid-session replay is in step once its m matched the recording for this long")
 	warm := fs.Duration("warm", 2*time.Minute, "ctl, rise, cap: a trace that starts mid-session is checked and replayed from this long after its first report")
 	var episodes multi
@@ -91,7 +91,7 @@ func main() {
 	forced := fs.String("forced", "20,25,30,40", "cap: parity counts to force on full blocks in the episodes' minutes")
 	targets := fs.String("targets", "0.1,0.3,0.5,1,2", "target: loss targets to replay, % (the recorded one, the control, is always replayed)")
 	maxes := fs.String("maxes", "", "target: maxima to replay each target with, comma-separated (empty: the recorded max)")
-	tie := fs.Bool("tie-shorteps", false, "target: set each setting's -shorteps to its target (default: keep the recorded -shorteps)")
+	tie := fs.Bool("tie-shorteps", false, "target: set each setting's short-target to its target (default: keep the recorded one)")
 	riseAbove := fs.Float64("rise", 0, "cap: also replay each max with a faster rise: a sample of at least -min-shards shards this many points above the estimate sets it (0: off)")
 	fs.Parse(args)
 	files := fs.Args()
@@ -363,7 +363,7 @@ func pctf(a float64, b int) string {
 }
 
 // legTotal sums one leg's replays over its sessions, row by row: by setting (block size and
-// max included) and model, not by position, since sessions of one leg can differ in -f and so
+// max included) and model, not by position, since sessions of one leg can differ in fec and so
 // in which settings they replay.
 type legTotal struct {
 	sessions int
@@ -384,7 +384,7 @@ func (t *legTotal) add(fs []tracejoin.FloorResult) {
 	t.sessions++
 	for _, f := range fs {
 		s := f.Setting
-		s.Est0 = 0 // where the estimator starts depends on -f and -target, not on the setting
+		s.Est0 = 0 // where the estimator starts depends on fec and target, not on the setting
 		k := rowKey{s, f.Model}
 		if _, ok := t.rows[k]; !ok {
 			t.keys = append(t.keys, k)
@@ -549,7 +549,7 @@ func join(files []string, explicit []string, grace time.Duration, csvPath string
 		for _, key := range lt.keys {
 			floorRow(lt.rows[key])
 			if n := lt.seen[key]; mixed || n < lt.sessions {
-				fmt.Printf("         ^ -f %d:..:%d, %d of %d sessions\n", key.BK, key.Max, n, lt.sessions)
+				fmt.Printf("         ^ fec %d:..:%d, %d of %d sessions\n", key.BK, key.Max, n, lt.sessions)
 			}
 		}
 		if floors.anyEps() {
@@ -576,7 +576,7 @@ func floor(r *tracejoin.Result, fec, target string, rp *replay) ([]tracejoin.Flo
 	if err != nil {
 		return nil, err
 	}
-	fmt.Printf("   parity floor replay, -f %s. Added packets are MODELED, not observed: both-lost and either-lost\n", fec)
+	fmt.Printf("   parity floor replay, fec %s. Added packets are MODELED, not observed: both-lost and either-lost\n", fec)
 	fmt.Printf("   judge them by their two neighbours; chain continues a loss chain measured per minute over\n")
 	fmt.Printf("   back-to-back recorded packets (expected values; fallback: blocks with too few transitions to estimate it,\n")
 	fmt.Printf("   whose added packets count as lost). Under -min, zero-target blocks are re-formed as the encoder would.\n")
@@ -589,13 +589,13 @@ func floor(r *tracejoin.Result, fec, target string, rp *replay) ([]tracejoin.Flo
 	adaptive := strings.Count(fec, ":") == 2
 	for _, lo := range rp.mins {
 		if lo > 0 && !adaptive {
-			fmt.Printf("   -min %d: skipped, -f %s isn't adaptive\n", lo, fec)
+			fmt.Printf("   -min %d: skipped, fec %s isn't adaptive\n", lo, fec)
 			continue
 		}
 		for _, n := range rp.ns {
 			for _, eps := range rp.eps {
 				if eps > 0 && !adaptive {
-					fmt.Printf("   -eps %g: skipped, -f %s isn't adaptive\n", 100*eps, fec)
+					fmt.Printf("   -eps %g: skipped, fec %s isn't adaptive\n", 100*eps, fec)
 					continue
 				}
 				s := tracejoin.Setting{BK: bk, Max: mmax, Min: lo, N: n, Timeout: rp.timeout, Eps: eps, Est0: est0}

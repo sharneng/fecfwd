@@ -60,22 +60,31 @@ func (c *config) print(w io.Writer) {
 	if c.tun != "" {
 		fmt.Fprintf(w, "largest MTU for %s: %d\n", c.tun, c.size.payload)
 	} else {
-		fmt.Fprintf(w, "largest UDP payload from the local program: %d bytes; if it is WireGuard, its MTU can be at most %d\n",
-			c.size.payload, c.size.payload-32)
+		fmt.Fprintf(w, "largest UDP payload from the local program: %d bytes", c.size.payload)
+		if mtu := c.size.payload - 32; mtu >= 68 { // the least IPv4 allows
+			fmt.Fprintf(w, "; if it is WireGuard, its MTU can be at most %d", mtu)
+		}
+		fmt.Fprintln(w)
 	}
 	if c.pace != nil {
 		fmt.Fprintf(w, "pace queue: %d bytes\n", c.pace.MaxBytes)
 	}
 }
 
+// secretWarnings is about a config file with a secret that everyone can read.
+func (c *config) secretWarnings() []string {
+	if c.secretFile != "" {
+		if st, err := os.Stat(c.secretFile); err == nil && st.Mode().Perm()&0o004 != 0 {
+			return []string{c.secretFile + ": it has a secret and everyone can read it; use chmod o-r"}
+		}
+	}
+	return nil
+}
+
 // machine compares the settings with this machine: an error if fecfwd wouldn't start, and
 // warnings.
 func (c *config) machine() (warnings []string, err error) {
-	if c.secretFile != "" {
-		if st, err := os.Stat(c.secretFile); err == nil && st.Mode().Perm()&0o004 != 0 {
-			warnings = append(warnings, c.secretFile+": it has a secret and everyone can read it; use chmod o-r")
-		}
-	}
+	warnings = c.secretWarnings()
 	if c.status != "" {
 		// As the status file is written: a new file, renamed.
 		f, err := os.CreateTemp(filepath.Dir(c.status), ".fecfwd-check-*")

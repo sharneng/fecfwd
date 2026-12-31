@@ -1,13 +1,13 @@
 // fecfwd: a lean forward-error-correction forwarder for UDP tunnels such as WireGuard.
 //
-// Client (-c): local WireGuard sends to -l; packets go FEC-encoded to the server at -r,
-// and the server's packets come back decoded to whoever last sent to -l.
-// Server (-s): clients reach it at -l; each client gets its own local socket towards
-// -r (WireGuard), so WireGuard sees one endpoint per client.
+// Client: local WireGuard sends to LOCAL; packets go FEC-encoded to the server at WIRE,
+// and the server's packets come back decoded to whoever last sent to LOCAL.
+// Server (-s): clients reach it at WIRE; each client gets its own local socket towards
+// LOCAL (WireGuard), so WireGuard sees one endpoint per client.
 //
-// -f k:m sets the FEC this end adds to what it sends: m parity packets per k data
+// fec k:m sets the FEC this end adds to what it sends: m parity packets per k data
 // packets. Each end chooses its own, e.g. 20:10 towards the lossy side, 20:1 back.
-// -f k:min:max adapts m to the loss the other end reports (adapt.go).
+// fec k:min:max adapts m to the loss the other end reports (adapt.go).
 //
 // Per direction it is one goroutine, with batched socket I/O (recvmmsg/sendmmsg on
 // Linux) and SIMD Reed-Solomon (github.com/klauspost/reedsolomon).
@@ -25,7 +25,6 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/metrics"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -72,8 +71,7 @@ type sock struct {
 }
 
 func newSock(c *net.UDPConn) sock {
-	c.SetReadBuffer(conf.rcvBuf)
-	c.SetWriteBuffer(conf.rcvBuf)
+	setSockBuf(c, conf.sockBuf)
 	return sock{c: c, pc: ipv4.NewPacketConn(c)}
 }
 
@@ -166,38 +164,38 @@ type writer struct {
 	msgs    []ipv4.Message
 	n       int
 	ob      *obfs   // set on the wire side: packets are copied in wire form into obuf
-	run     *padRun // with ob and -wire-gso: padding per run of equal-size packets (nil: per packet)
+	run     *padRun // with ob and wire GSO: padding per run of equal-size packets (nil: per packet)
 	authOvh int
 	obuf    [][]byte
-	// -trace, on the wire writer of an encode loop: per queued packet, its record until sent
+	// trace, on the wire writer of an encode loop: per queued packet, its record until sent
 	tr     *stream
 	meta   []txMeta
 	failed []byte
-	// -pace: per queued message, when it entered the pacer's queue (ns, clock). Each message's
+	// pace: per queued message, when it entered the pacer's queue (ns, clock). Each message's
 	// wait is told to waited, measured to the start of the send call that settles it (sent or
 	// given up), so write time and stalls before the call count.
 	enq    []int64
 	clock  func() int64
 	waited func(ns int64)
-	// -status: called before the send calls of every flush, implicit ones (add with a full
+	// status-file: called before the send calls of every flush, implicit ones (add with a full
 	// buffer) included, so the sender's counts are published before a send can block.
 	beforeFlush func()
-	// -pace-obs: told when a flush with packets begins and ends, and of each send call: its
+	// -debug pace-obs: told when a flush with packets begins and ends, and of each send call: its
 	// start and return (clock), the packets it settled and how (tf.Settle* | errno class << 4).
 	flushing func(begin bool)
 	called   func(start, end int64, n int, flags byte)
-	// -pipeline-tx: the encoding stage's writer, whose "send" hands packets to the writing stage;
+	// pipeline tx: the encoding stage's writer, whose "send" hands packets to the writing stage;
 	// that stage's writer counts them out
-	handoff bool        // -pipeline-tx: hands packets to the writing stage; no ctr.out
-	wraps   bool        // handoff: the writing stage wraps (-k): charge the obfs overhead
-	halt    func() bool // -pipeline-tx's wire writer: true once reaped; no new send call starts
-	// TUN mode: the TUN writer (bw, unless a test replaced it) and, with -k, each queued
+	handoff bool        // pipeline tx: hands packets to the writing stage; no ctr.out
+	wraps   bool        // handoff: the writing stage wraps (obfs): charge the obfs overhead
+	halt    func() bool // pipeline tx's wire writer: true once reaped; no new send call starts
+	// TUN mode: the TUN writer (bw, unless a test replaced it) and, with obfs, each queued
 	// packet's padding, which tw applies after sealing (issue #52)
 	tw   *tunWireWriter
 	pads []int8
 }
 
-// obfuscates reports whether what this writer sends gets -k's wrapping, here or later.
+// obfuscates reports whether what this writer sends gets obfs's wrapping, here or later.
 func (w *writer) obfuscates() bool { return w.ob != nil || w.wraps || w.pads != nil }
 
 // addAt is add for a message queued since at (ns, w.clock).
@@ -237,7 +235,7 @@ func newWriter(s sock, o *obfs) *writer {
 		w.bw, w.mmsg = s.tun, false
 	}
 	if s.wire && tunAuth != nil {
-		// -k in TUN mode (issue #52) is applied outermost, after sealing, by the TUN writer at
+		// obfs in TUN mode (issue #52) is applied outermost, after sealing, by the TUN writer at
 		// the send call. This writer only chooses each packet's padding (pads).
 		w.authOvh = tunOverhead
 		w.tw = &tunWireWriter{t: tunAuth, bw: w.bw, ob: o}
@@ -268,7 +266,7 @@ func (w *writer) add(b []byte, to net.Addr) {
 	pad := 0
 	if w.ob != nil || w.pads != nil {
 		p := -1
-		if w.run != nil && !gctr.off.Load() { // a refused group turned -wire-gso off: per packet
+		if w.run != nil && !gctr.off.Load() { // a refused group turned wire GSO off: per packet
 			p = w.run.pad(len(b), to)
 		}
 		if w.ob != nil {
@@ -329,7 +327,7 @@ func (w *writer) flush() {
 	retried := -1 // the message already sent again after a socket error
 	for off := 0; off < w.n; {
 		if w.halt != nil && w.halt() {
-			break // -pipeline-tx: the session was reaped; the rest is dropped (a call under way finished)
+			break // pipeline tx: the session was reaped; the rest is dropped (a call under way finished)
 		}
 		var t, end int64
 		if w.enq != nil {
@@ -412,8 +410,8 @@ func (w *writer) drop() {
 
 // ------------------------------------------------------------ the two directions
 
-// wireGSO sets up -wire-gso on an encode loop's wire writer: its sends go through a gsoWriter
-// and, with -k, its padding is chosen per run (issue #52).
+// wireGSO sets up wire GSO on an encode loop's wire writer: its sends go through a gsoWriter
+// and, with obfs, its padding is chosen per run (issue #52).
 func wireGSO(w *writer) {
 	if conf.gsoTx == 1 || !gsoOn || !w.mmsg {
 		return
@@ -431,9 +429,9 @@ func wireGSO(w *writer) {
 // encodeLoop reads plain packets from src, encodes, and writes them to dst towards *to.
 // acceptSrc, if set, checks the source of a valid local payload before it is encoded.
 // The client uses this to authorize or learn WireGuard's local endpoint.
-// tx, if set, records what is sent (-trace).
+// tx, if set, records what is sent (trace).
 //
-// stop, if set, is closed by the server's reaper before it closes src: with -pipeline-tx,
+// stop, if set, is closed by the server's reaper before it closes src: with pipeline tx,
 // nothing more is sent after it, and what is queued is dropped.
 func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, acceptSrc func(net.Addr) bool, tx *stream, stop <-chan struct{}) {
 	p := &pool{}
@@ -446,7 +444,7 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, acceptSrc
 	wireGSO(w)
 	var tp *txPipe
 	if conf.pipelineTx > 1 {
-		// -pipeline-tx: the encoder's writer only hands packets to the writing stage, which
+		// pipeline tx: the encoder's writer only hands packets to the writing stage, which
 		// sends them with w (issue #46)
 		tp = newTxPipe(src, w, p, stop)
 		w = tp.capture()
@@ -466,7 +464,7 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, acceptSrc
 	x.inline(src, newReader(src, hdrLen), p, nil, nil)
 }
 
-// encPath is an encode loop's state and steps: the inline loop and -pipeline-tx's encoding
+// encPath is an encode loop's state and steps: the inline loop and pipeline tx's encoding
 // stage run the same code.
 type encPath struct {
 	e         *encoder
@@ -506,7 +504,7 @@ func (x *encPath) idle() {
 func (x *encPath) batch(msgs []ipv4.Message, bufs [][]byte, n int, take func(i int)) {
 	x.addr = x.to()
 	e := x.e
-	// -status: every datagram read from WireGuard, whether encoded or not (oversize, empty,
+	// status-file: every datagram read from WireGuard, whether encoded or not (oversize, empty,
 	// no peer yet). A truncated read counts the bytes read, at most the buffer.
 	var rb uint64
 	for i := 0; i < n; i++ {
@@ -553,11 +551,11 @@ func (x *encPath) batch(msgs []ipv4.Message, bufs [][]byte, n int, take func(i i
 }
 
 // inline is the encode loop on one goroutine: read with the deadline set, encode, send. after,
-// if set, runs after every send (-pipeline-tx 2: publish to the writing stage).
+// if set, runs after every send (pipeline tx 2: publish to the writing stage).
 // stopped, if set, ends the loop when true (checked after each step).
 func (x *encPath) inline(src sock, r *reader, p *pool, after func(), stopped func() bool) {
 	snd := x.snd
-	o := snd.obs // -pace-obs: the loop's phases (nil: off)
+	o := snd.obs // -debug pace-obs: the loop's phases (nil: off)
 	if o != nil {
 		o.hold() // the loop's first observations
 		defer o.free()
@@ -605,7 +603,7 @@ func (x *encPath) inline(src sock, r *reader, p *pool, after func(), stopped fun
 	}
 }
 
-// readHow classifies a read's return for -pace-obs (tf.Read*).
+// readHow classifies a read's return for -debug pace-obs (tf.Read*).
 func readHow(err error) uint32 {
 	switch {
 	case err == nil:
@@ -618,7 +616,7 @@ func readHow(err error) uint32 {
 	return tf.ReadError
 }
 
-var testDrops atomic.Uint64 // packets -drop dropped (shown in the stats line when -drop is set)
+var testDrops atomic.Uint64 // packets -debug drop dropped (shown in the stats line when -debug drop is set)
 
 func lossy() bool {
 	if conf.drop > 0 && rand.Float64() < conf.drop {
@@ -630,15 +628,10 @@ func lossy() bool {
 
 // ------------------------------------------------------------ client
 
-func client(k, mmin, mmax int, configuredPeer *net.UDPAddr) {
-	la, err := conf.listen.resolve()
-	check(err)
-	ra, err := conf.remote.resolve()
-	check(err)
+func client(la, ra *net.UDPAddr, k, mmin, mmax int, configuredPeer *net.UDPAddr) {
 	var local sock
 	var wireAddr *net.UDPAddr
 	if conf.tun != "" {
-		check(conf.checkTunEnds(la, ra))
 		tun, err := openTun(conf.tun)
 		check(err)
 		local.tun = tun
@@ -703,7 +696,7 @@ func client(k, mmin, mmax int, configuredPeer *net.UDPAddr) {
 	r := newReader(remote, 0)
 	w := newLocalWriter(local)
 	var to net.Addr
-	var at int64 // -pipe-prof: the batch's read time
+	var at int64 // -debug pipe-prof: the batch's read time
 	out := func(b []byte) { w.add(b, to) }
 	if pm != nil {
 		pm.latency(w)
@@ -755,7 +748,7 @@ func client(k, mmin, mmax int, configuredPeer *net.UDPAddr) {
 }
 
 // rxPath is the client's decode of received wire packets: unwire, reports, FEC decode, and
-// the reports it sends back. The inline loop and the -pipeline decoder share it.
+// the reports it sends back. The inline loop and the pipeline rx decoder share it.
 type rxPath struct {
 	d           *decoder
 	rxs, txs    *stream
@@ -868,7 +861,7 @@ type session struct {
 	active  atomic.Int64  // unix seconds of the last packet either way (unixNow)
 	done    chan struct{} // closed when the encode loop has ended (the socket was closed)
 	stop    chan struct{} // closed by the reaper, before it closes the socket
-	tx, rx  *stream       // -trace: what this session sends, and receives (nil: off)
+	tx, rx  *stream       // trace: what this session sends, and receives (nil: off)
 }
 
 // newSession starts a session for the client at peer on its own socket c towards WireGuard:
@@ -978,11 +971,7 @@ func (t *sessionTable) admit(ap netip.AddrPort, buf []byte, n int, now time.Time
 	return s, nil
 }
 
-func server(k, mmin, mmax int) {
-	la, err := conf.listen.resolve()
-	check(err)
-	wgAddr, err := conf.remote.resolve()
-	check(err)
+func server(la, wgAddr *net.UDPAddr, k, mmin, mmax int) {
 	pc, err := net.ListenUDP("udp4", la)
 	check(err)
 	pub := newWireSock(pc)
@@ -1118,7 +1107,7 @@ func server(k, mmin, mmax int) {
 				}
 				rw.add(rb[:buildReport(s.d, rb, built)], s.peer)
 				s.rx.traceReport(tf.KReportTx, rb, 0, ttr)
-				rw.flush() // rb and cb are reused: one session's reports per send (without -k, add keeps a reference)
+				rw.flush() // rb and cb are reused: one session's reports per send (without obfs, add keeps a reference)
 				s.lastRep = tnow
 			}
 			s.got = false
@@ -1159,7 +1148,7 @@ func reapIdle(mu *sync.Mutex, sessions *sessionTable, now int64) {
 	defer mu.Unlock()
 	for ap, s := range sessions.live {
 		if s.active.Load() < cut {
-			close(s.stop) // -pipeline-tx: send nothing more
+			close(s.stop) // pipeline tx: send nothing more
 			s.local.c.Close()
 			s.tx.close()
 			s.rx.close()
@@ -1184,7 +1173,7 @@ func decLine(c dcount) string {
 		c.delivered, c.rebuilt, c.dups, c.stale, c.bad, c.codecLimited, c.rxLimited(), c.rxEvict, c.rxSkip)
 }
 
-// stats logs the counters every -stats. dec returns the decoder counters (on a server,
+// stats logs the counters every log-interval. dec returns the decoder counters (on a server,
 // summed over its live and reaped sessions) and the number of sessions (-1 on a client).
 func stats(dec func() (dcount, int)) {
 	if conf.stats <= 0 {
@@ -1212,6 +1201,7 @@ func stats(dec func() (dcount, int)) {
 		s += pipeLine()
 		s += gsoLine()
 		s += authLine()
+		s += statusProblem()
 		if conf.paceObs && trc != nil {
 			paceMarkReq.Add(1) // each paced loop notes this line in its trace (EvPaceMark)
 		}
@@ -1297,7 +1287,7 @@ func unmapped(a *net.UDPAddr) netip.AddrPort {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }
 
-var shortTbl fm.ShortTable // -shorteps: built once in start, before any session, and shared
+var shortTbl fm.ShortTable // short-target: built once in start, before any session, and shared
 
 func adaptFor(k, mmin, mmax int) *adapt {
 	if mmin == mmax {
@@ -1319,48 +1309,53 @@ func check(err error) {
 
 func main() {
 	log.SetFlags(0)
-	o, err := parseOptions(os.Args[0], os.Args[1:], os.Stderr)
+	c, err := parseCommand(os.Args[1:])
 	if err == errHelp {
-		os.Exit(0)
-	}
-	if err != nil {
-		os.Exit(2)
-	}
-	s, err := o.validate()
-	if err == errUsage {
-		fmt.Fprintln(os.Stderr, "usage: fecfwd -c|-s -l host:port -r host:port [-f k:m | k:min:max]")
-		o.flags.PrintDefaults()
-		os.Exit(2)
+		fmt.Print(help())
+		return
 	}
 	check(err)
-	start(s)
+	if c.check {
+		check(c.runCheck(os.Stdout))
+		return
+	}
+	cfg, err := c.load()
+	check(err)
+	start(cfg)
 }
 
-// start runs the process with these settings and doesn't return. What can still fail here
-// depends on the machine: names to look up, the kernel's GSO, files to write, sockets, the device.
-func start(s *settings) {
+// start runs the process with this configuration and doesn't return. What can still fail here
+// depends on the machine: names to look up, files to write, sockets, the device.
+func start(c *config) {
+	s := c.settings
 	conf = s
 	setSizes(s.size)
+	ignoreSignals()
+	for _, w := range append(c.warnings, c.secretWarnings()...) {
+		log.Print("warning: ", w)
+	}
+	near, far := "LOCAL", "WIRE" // what listen and remote are, for errors
+	if s.server {
+		near, far = far, near
+	}
+	la, err := s.listen.resolve(near)
+	check(err)
+	ra, err := s.remote.resolve(far)
+	check(err)
+	if s.client && (ra.IP == nil || ra.IP.IsUnspecified()) {
+		check(c.wire.from.errorf("WIRE: its host has no usable address"))
+	}
 	localPeer, err := resolveLocalPeer(s.localPeer)
 	check(err)
+	wireInUse = la.String()
+	if s.client {
+		wireInUse = ra.String()
+	}
+	c.logStart()
 	if t := s.tunKeys; t != nil {
 		tunAuth = newTunTransport(s.client, t.mode, t.own, t.peer, t.psk)
-		if s.tunWireTrace != "" {
-			tunAuth.trace, err = openTunWireTrace(s.tunWireTrace, s.tunTraceMax)
-			check(err)
-		}
 	}
-	if len(s.ignored) > 0 {
-		log.Printf("%s: ignored, the loss reports carry what they were for", strings.Join(s.ignored, ", "))
-	}
-	if s.keepLongRuns {
-		log.Print("-peer-max 0: the loss reports have the long loss runs too")
-	}
-	if p := s.pace; p != nil {
-		log.Printf("pace: ceiling %.0f Mbit/s (IPv4 packets, -k overhead counted at its largest), burst %d bytes, queue bounds %v and %d bytes",
-			p.Rate*8/1e6, int(p.Burst), time.Duration(p.MaxAge), p.MaxBytes)
-	}
-	check(startGSO())
+	startGSO(gsoProbe)
 	if s.pipeProf {
 		pm = &pipeMetrics{}
 	}
@@ -1378,25 +1373,47 @@ func start(s *settings) {
 		startDebug(s.pprof)
 	}
 	traceStart()
-	check(statusStart(s.status, s.statusOptional, nil))
-	if trc != nil || tunAuth != nil && tunAuth.trace != nil {
+	statusStart(s.status, nil)
+	if trc != nil {
 		// Close the trace files cleanly (close events, buffers written) on SIGTERM or SIGINT.
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 		go func() {
 			<-sig
-			if trc != nil {
-				trc.stop()
-			}
-			if tunAuth != nil {
-				tunAuth.trace.close()
-			}
+			trc.stop()
 			os.Exit(0)
 		}()
 	}
 	if s.client || s.tun != "" {
-		client(s.k, s.min, s.max, localPeer)
+		client(la, ra, s.k, s.min, s.max, localPeer)
 	} else {
-		server(s.k, s.min, s.max)
+		server(la, ra, s.k, s.min, s.max)
+	}
+}
+
+// logStart logs what runs. WIRE is shown as the address in use, because the command line may only
+// have a name or a file.
+func (c *config) logStart() {
+	s := c.settings
+	role := "client"
+	if s.server {
+		role = "server"
+	}
+	log.Printf("%s: LOCAL %s, WIRE %s", role, c.local.text, wireInUse)
+	if s.adaptive {
+		how, short := "at most", "off"
+		if s.steer {
+			how = "on average"
+		}
+		if s.shortEps > 0 {
+			short = fmt.Sprintf("%v%%", s.shortEps)
+		}
+		log.Printf("fec %s, target %v%% %s, short-target %s", s.fec, s.target, how, short)
+	} else {
+		log.Printf("fec %s, fixed", s.fec)
+	}
+	if p := s.pace; p != nil {
+		log.Printf("pace: ceiling %.0f Mbit/s (IPv4 packets, obfs overhead counted at its largest), burst %d bytes, queue bounds %v and %d bytes",
+			p.Rate*8/1e6, int(p.Burst), time.Duration(p.MaxAge), p.MaxBytes)
 	}
 }

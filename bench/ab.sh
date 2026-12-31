@@ -17,7 +17,7 @@ repo=$(cd "$here/.." && pwd)
 # Settings that narrow or change the matrix, when set: the plan records them, so a subset run is
 # identifiable as one.
 SUBSET=""
-for v in SCENARIOS PROFILES STEADY_CASES RUNS DUR SOAK SOAK_DUR SOAK_CASE SOAK_LABELS; do
+for v in SCENARIOS PROFILES STEADY_CASES RUNS DUR SOAK SOAK_DUR SOAK_CASE SOAK_LABELS OBFS; do
     [ -n "${!v+x}" ] && SUBSET="$SUBSET $v=${!v}"
 done
 SUBSET=${SUBSET# }
@@ -42,11 +42,12 @@ OVERFLOW_BURST=${OVERFLOW_BURST:-48}   # tuned on v0.3.0: about 3 % loss over TU
 SPIKE=${SPIKE:-200}                 # spikes, night-spikes, day-spikes: this many packets back to back once a second as well, which overflows the bottleneck in one long run
 STREAMS=${STREAMS:-4}               # parallel TCP streams
 ATTACK_PPS=${ATTACK_PPS:-2000}
-OLD_OPTS=${OLD_OPTS:--report-target} # mixed, -opt: report options of the old side
-BIDI_UP=${BIDI_UP:-"-f 20:0:10 -minpar 2 -target 1 -shorteps 1"} # tun-bidi: the spoke sends parity too
+OLD_OPTS=${OLD_OPTS:--report-target} # mixed, -opt: report options of A, if it takes the old form
+BIDI_UP=${BIDI_UP:-"-f 20:0:10 -minpar 2 -target 1 -shorteps 1"} # tun-bidi (reports-* only, old form): the spoke sends parity too
 REPORTS_HUB=${REPORTS_HUB:-}; REPORTS_SPOKE=${REPORTS_SPOKE:-} # reports-*: more flags for both labels
 NET=${NET:-10.73.0}                # the containers' /24: runs side by side need different ones
-TUN_MTU=${TUN_MTU:-1384}            # production with -k: 1402 - 18
+TUN_MTU=${TUN_MTU:-1384}            # production with obfs: 1402 - 18
+OBFS=${OBFS:-1}                    # 0: no obfuscation, with the same device MTU
 OUT=${OUT:-$repo/bench/out/ab-$(date +%Y%m%d-%H%M%S)}
 
 # ---- loss profiles: netem on the hub's egress (the downlink that carries the parity) ----
@@ -60,15 +61,36 @@ TBF_OVERFLOW=${TBF_OVERFLOW:-"rate 150mbit burst 32kb latency 5ms"} # shallow bo
 NETEM_UP=${NETEM_UP:-"delay 75ms reorder 0.1%"}
 NETEM_SEED=${NETEM_SEED:-7300} # run n uses NETEM_SEED+n on both versions
 
-# ---- command lines: production flags, in one place ----
+# ---- command lines: production settings, in one place, in both option forms (issue #94) ----
+# old: up to v0.4.1. new: "fecfwd [-s] [options] LOCAL WIRE". The script finds out which form each
+# binary takes, and stops if the two forms don't come to the same settings. If you set one of these
+# and the other side takes the other form, set its counterpart too.
+for v in HUB SPOKE COMMON; do
+    old=${v}_FLAGS new=${v}_NEW
+    [ -n "${!old+x}" ] && GIVEN_OLD="${GIVEN_OLD:-} $old"
+    [ -n "${!new+x}" ] && GIVEN_NEW="${GIVEN_NEW:-} $new"
+done
 HUB_FLAGS=${HUB_FLAGS:-"-s -f 20:0:10 -minpar 2 -target 1 -shorteps 1 -wire-gso"}
 SPOKE_FLAGS=${SPOKE_FLAGS:-"-c -f 20:0 -pipeline 2"}
 COMMON_FLAGS=${COMMON_FLAGS:-"-stats 1s"}
-UDP_KEY=${UDP_KEY:-ab-harness-key}  # UDP mode: -k UDP_KEY; TUN mode: -k - (derived from the PSK)
-TUN_HUB="-tun fec0 -maxpkt $TUN_MTU -l :41000 -tun-private-key /out/keys/s.private -tun-peer-key /out/keys/c.public -tun-auth-keyfile /out/keys/psk -tun-auth-alg gcm -tun-allow-src 10.91.0.2/32 -k -"
-TUN_SPOKE="-tun fec0 -maxpkt $TUN_MTU -l :0 -r $NET.10:41000 -tun-private-key /out/keys/c.private -tun-peer-key /out/keys/s.public -tun-auth-keyfile /out/keys/psk -tun-auth-alg gcm -k -"
-UDP_HUB="-l :41000 -r 127.0.0.1:5301 -k $UDP_KEY"
-UDP_SPOKE="-l 127.0.0.1:5301 -r $NET.10:41000 -k $UDP_KEY"
+HUB_NEW=${HUB_NEW:-"-s -f 20:0:10 -o short-min=2 -o target=1! -o short-target=1 -o gso=64/"}
+SPOKE_NEW=${SPOKE_NEW:-"-f 20:0 -o pipeline=/2"}
+COMMON_NEW=${COMMON_NEW:-"-log-interval 1s"}
+UDP_KEY=${UDP_KEY:-ab-harness-key}  # UDP mode's obfuscation key; in TUN mode it is derived from the PSK
+if [ "$OBFS" = 1 ]; then
+    TUN_K="-k -" UDP_K="-k $UDP_KEY" TUN_O="" UDP_O="-o obfs=file:/out/keys/obfs" TUN_OVH=96 # IPv4/UDP, FEC, authentication, obfs
+else
+    TUN_K="" UDP_K="" TUN_O="-o obfs=off" UDP_O="-o obfs=off" TUN_OVH=78
+fi
+TUN_HUB="-tun fec0 -maxpkt $TUN_MTU -l :41000 -tun-private-key /out/keys/s.private -tun-peer-key /out/keys/c.public -tun-auth-keyfile /out/keys/psk -tun-auth-alg gcm -tun-allow-src 10.91.0.2/32 $TUN_K"
+TUN_SPOKE="-tun fec0 -maxpkt $TUN_MTU -l :0 -r $NET.10:41000 -tun-private-key /out/keys/c.private -tun-peer-key /out/keys/s.public -tun-auth-keyfile /out/keys/psk -tun-auth-alg gcm $TUN_K"
+UDP_HUB="-l :41000 -r 127.0.0.1:5301 $UDP_K"
+UDP_SPOKE="-l 127.0.0.1:5301 -r $NET.10:41000 $UDP_K"
+TUN_NEW="$TUN_O -o mtu=$((TUN_MTU + TUN_OVH)) -o psk=file:/out/keys/psk -o cipher=gcm"
+TUN_HUB_NEW="$TUN_NEW -o private-key=file:/out/keys/s.private -o peer-key=file:/out/keys/c.public -o tun-allow=10.91.0.2/32 tun:fec0 :41000"
+TUN_SPOKE_NEW="$TUN_NEW -o private-key=file:/out/keys/c.private -o peer-key=file:/out/keys/s.public tun:fec0 $NET.10:41000"
+UDP_HUB_NEW="$UDP_O udp:127.0.0.1:5301 :41000"
+UDP_SPOKE_NEW="$UDP_O udp:127.0.0.1:5301 $NET.10:41000"
 
 # ---- addresses ----
 NET_SUBNET=$NET.0/24
@@ -138,6 +160,7 @@ for peer in s c; do
     openssl pkey -in "$OUT/keys/$peer.pem" -pubout -outform DER | tail -c 32 >"$OUT/keys/$peer.public"
 done
 openssl rand 32 >"$OUT/keys/psk"
+printf '%s\n' "$UDP_KEY" >"$OUT/keys/obfs"
 umask 022
 
 if ! docker image inspect "$image" >/dev/null 2>&1; then
@@ -153,6 +176,75 @@ docker exec "$spoke" ip addr add "$SPOKE_IP2/24" dev eth0
 docker exec "$attacker" sh -c "for a in \$(echo $ATTACK_ALIASES | tr , ' '); do ip addr add \$a/24 dev eth0; done"
 
 x() { docker exec "$@"; }
+
+# form LABEL: which options LABEL's binary takes, by its help: old or new.
+form() {
+    local h
+    h=$(x "$hub" "/out/bin/$1/fecfwd" -h 2>&1) || true
+    case $h in
+    "usage: fecfwd [-s] [options] LOCAL WIRE"*) echo new ;;
+    *"  -tun-auth-keyfile "*) echo old ;;
+    *) echo "$1: can't tell which options it takes: its -h shows neither form" >&2; return 1 ;;
+    esac
+}
+
+# options LABEL SIDE LEG: the options of SIDE (hub, spoke) in the form that LABEL takes.
+options() {
+    local f=form_$1
+    case ${!f}-$2-$3 in
+    old-hub-tun) echo "$HUB_FLAGS $COMMON_FLAGS $TUN_HUB" ;;
+    old-hub-udp) echo "$HUB_FLAGS $COMMON_FLAGS $UDP_HUB" ;;
+    old-spoke-tun) echo "$SPOKE_FLAGS $COMMON_FLAGS $TUN_SPOKE" ;;
+    old-spoke-udp) echo "$SPOKE_FLAGS $COMMON_FLAGS $UDP_SPOKE" ;;
+    new-hub-tun) echo "$HUB_NEW $COMMON_NEW $TUN_HUB_NEW" ;;
+    new-hub-udp) echo "$HUB_NEW $COMMON_NEW $UDP_HUB_NEW" ;;
+    new-spoke-tun) echo "$SPOKE_NEW $COMMON_NEW $TUN_SPOKE_NEW" ;;
+    new-spoke-udp) echo "$SPOKE_NEW $COMMON_NEW $UDP_SPOKE_NEW" ;;
+    esac
+}
+
+# effective LABEL OPTIONS: the settings in effect, one per line, in the same words for both forms.
+effective() {
+    local f=form_$1
+    if [ "${!f}" = old ]; then
+        x "$hub" sh -c "exec /out/bin/abtool settings old $2"
+    else
+        x "$hub" sh -c "set -o pipefail; /out/bin/$1/fecfwd -check $2 | /out/bin/abtool settings new"
+    fi
+}
+
+form_A=$(form A)
+form_B=$(form B)
+for pair in "old:${GIVEN_NEW:-}:_FLAGS:_NEW" "new:${GIVEN_OLD:-}:_NEW:_FLAGS"; do
+    IFS=: read -r f given want other <<<"$pair"
+    [ "$form_A" = "$f" ] || [ "$form_B" = "$f" ] || continue
+    for v in $given; do
+        w=${v%"$other"}$want
+        case " ${GIVEN_OLD:-} ${GIVEN_NEW:-} " in
+        *" $w "*) ;;
+        *) echo "$v is set, but A or B takes the $f option form: set $w too" >&2; exit 2 ;;
+        esac
+    done
+done
+case " $OBFS $SCENARIOS " in
+" 0 "*hostile*) echo "hostile: the attacker wraps its packets, so it needs OBFS=1" >&2; exit 2 ;;
+esac
+case " $SCENARIOS " in
+*" reports-"*) [ "$form_B" = old ] || { echo "reports-*: B needs -peer-max 0, which only builds from before the new option form have" >&2; exit 2; } ;;
+esac
+mkdir "$OUT/settings"
+for leg in tun udp; do
+    for side in hub spoke; do
+        for lb in A B; do
+            effective $lb "$(options $lb $side $leg)" >"$OUT/settings/$lb-$side-$leg"
+        done
+        if ! diff "$OUT/settings/A-$side-$leg" "$OUT/settings/B-$side-$leg" >&2; then
+            echo "the $side's settings of A (<) and B (>) differ on the $leg leg" >&2
+            exit 1
+        fi
+    done
+done
+echo "option form: A $form_A, B $form_B; the same settings on both" | tee -a "$OUT/versions.txt"
 
 netem_of() {
     case $1 in
@@ -243,16 +335,15 @@ run_case() {
     reset
     profile "$prof"
     [ "$traffic" = bidi ] && profile_on "$spoke" "$prof" $((seed + 1000))
-    local hf sf iv=1
+    local hf sf hform=form_$hb sform=form_$sb iv=1
     [ "$sc" = soak ] && iv=60
-    if [ "$leg" = tun ]; then
-        tun_up
-        hf="$HUB_FLAGS $COMMON_FLAGS $TUN_HUB $hx"
-        sf="$SPOKE_FLAGS $COMMON_FLAGS $TUN_SPOKE $sx"
-    else
-        hf="$HUB_FLAGS $COMMON_FLAGS $UDP_HUB $hx"
-        sf="$SPOKE_FLAGS $COMMON_FLAGS $UDP_SPOKE $sx"
-    fi
+    [ "$leg" = tun ] && tun_up
+    # hx and sx, more options, are in the old form: only runs of old builds have any
+    hf="$(options "$hb" hub "$leg") $hx"
+    sf="$(options "$sb" spoke "$leg") $sx"
+    local hs ss
+    hs=$(effective "$hb" "$hf" | paste -sd ' ' -)
+    ss=$(effective "$sb" "$sf" | paste -sd ' ' -)
     cat >"$hd/meta" <<EOF
 scenario=$sc
 case=$cs
@@ -269,8 +360,12 @@ plan_id=$PLAN_ID
 leg=$leg
 action=$action
 baseline=steady-$BASE
+hub_form=${!hform}
+spoke_form=${!sform}
 hub_flags=$hf
 spoke_flags=$sf
+hub_settings=$hs
+spoke_settings=$ss
 EOF
     x -d "$hub" sh -c "exec /out/bin/abtool sample -i ${iv}s -o $d/hub.samples"
     x -d "$spoke" sh -c "exec /out/bin/abtool sample -i ${iv}s -o $d/spoke.samples"
@@ -381,10 +476,11 @@ for sc in $SCENARIOS; do
                 for lb in A B; do run_case churn $cs $lb $lb $lb "$n" clean churn; done
             done ;;
         mixed)
-            # -opt: the old side (A) with its own report options
+            # -opt: A with its own report options, which the new form doesn't have or need
             for cs in tun-tcp udp-udp; do
                 run_case mixed $cs hubA-spokeB A B "$n" "$BASE"
                 run_case mixed $cs hubB-spokeA B A "$n" "$BASE"
+                [ "$form_A" = old ] || continue
                 run_case mixed $cs hubA-spokeB-opt A B "$n" "$BASE" "" "$OLD_OPTS" ""
                 run_case mixed $cs hubB-spokeA-opt B A "$n" "$BASE" "" "" "$OLD_OPTS"
             done ;;

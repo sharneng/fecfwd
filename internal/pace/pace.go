@@ -69,7 +69,7 @@ func ParseRate(s string) (bitsPerSec float64, err error) {
 const IPUDP = 28
 
 // Charge is the bytes a packet is charged: its largest UDP payload (inner length plus wrapOvh,
-// the most -k adds) plus IPv4/UDP headers, so Rate is in the units shapers and links count.
+// the most obfs adds) plus IPv4/UDP headers, so Rate is in the units shapers and links count.
 func Charge(inner, wrapOvh int) int { return inner + wrapOvh + IPUDP }
 
 // minStep is the shortest wait Next gives while the credit is spent, ns: waking again a few ns
@@ -117,7 +117,7 @@ type Pacer struct {
 	bytes  int
 	since  int64 // when the queue last became non-empty (valid while n > 0 and Detail)
 	S      Stats
-	// Detail turns on the per-packet release reasons, Backlog and Clipped in S (-pace-obs,
+	// Detail turns on the per-packet release reasons, Backlog and Clipped in S (-debug pace-obs,
 	// replays). Off, the pacer does only what it needs to pace. Set it before the first Push.
 	Detail bool
 }

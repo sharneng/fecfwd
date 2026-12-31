@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"net"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -105,8 +103,8 @@ func TestReportTFormat(t *testing.T) {
 	}
 }
 
-// The reported t is -status par_target: process-wide, the highest live target, max when reports
-// are lost, the fixed m (including 0); -minpar and -shorteps don't change it.
+// The reported t is status-file par_target: process-wide, the highest live target, max when reports
+// are lost, the fixed m (including 0); short-min and short-target don't change it.
 func TestReportTTargetIsParTarget(t *testing.T) {
 	reported := func(wall time.Time) int {
 		b := make([]byte, reportMax)
@@ -145,7 +143,7 @@ func TestReportTTargetIsParTarget(t *testing.T) {
 
 	t.Cleanup(setConf(func(s *settings) { s.minPar = 5 }))
 	a.setShortEps(0.001)
-	check("-minpar and -shorteps", now, 0)
+	check("short-min and short-target", now, 0)
 
 	// Two server sessions: the old one at max (its client re-dialled, no reports), the new at 0.
 	old := newAdapt(20, 0, 20, defaultTarget)
@@ -367,7 +365,7 @@ func TestPeerTargetStatus(t *testing.T) {
 	}
 }
 
-// Client (and -pipeline) receive path, with and without -k: both report types apply their
+// Client (and pipeline rx) receive path, with and without obfs: both report types apply their
 // counters; a tReportT's target is accepted. A receiver that doesn't know tReportT (an older
 // build) gets it as a bad packet: the deploy order the README documents.
 func TestReportTClientPath(t *testing.T) {
@@ -432,7 +430,7 @@ func TestReportTServerPath(t *testing.T) {
 	wantShown(t, "server path", 9, 2, 2, t0.Add(2*reportEvery))
 }
 
-// TUN path (client side of a TUN link, with and without -k): the hub's tReportT, sealed with its
+// TUN path (client side of a TUN link, with and without obfs): the hub's tReportT, sealed with its
 // instance as the generation, is accepted with no confirmation; a remote restart (new instance)
 // clears it and rejects the old instance's reports.
 func TestReportTTunPath(t *testing.T) {
@@ -464,7 +462,7 @@ func TestReportTTunPath(t *testing.T) {
 		t0 := p.now
 		send(metaReport(100, 0, 0, 3, 20, 20, p.s.instance, 1), t0)
 		if a.last.Load() != t0.UnixNano() {
-			t.Fatalf("-k %v: counters not applied", withK)
+			t.Fatalf("obfs %v: counters not applied", withK)
 		}
 		wantShown(t, "TUN path", p.s.instance, 1, 3, t0)
 		send(metaReport(200, 0, 0, 4, 20, 20, p.s.instance^1, 2), t0.Add(reportEvery))
@@ -474,33 +472,6 @@ func TestReportTTunPath(t *testing.T) {
 		p.c.remoteInstance.Store(p.s.instance ^ 0xFF)
 		send(metaReport(300, 0, 0, 5, 20, 20, p.s.instance, 3), t0.Add(2*reportEvery))
 		wantHidden(t, "after a remote restart")
-	}
-}
-
-// -status-optional: a failing first write is logged and forwarding goes on; the writer recovers
-// once writes succeed. Without it, the failure is an error (fatal in main), as before.
-func TestStatusOptional(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "missing")
-	path := filepath.Join(dir, "status")
-	if err := statusStart(path, false, nil); err == nil {
-		t.Fatal("first write failed without -status-optional: no error")
-	}
-	stop := make(chan struct{})
-	defer close(stop)
-	if err := statusStart(path, true, stop); err != nil {
-		t.Fatalf("-status-optional: %v", err)
-	}
-	if err := os.Mkdir(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if b, err := os.ReadFile(path); err == nil {
-			parseStatus(t, b)
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("no status line after the directory appeared")
-		}
 	}
 }
 
@@ -548,8 +519,8 @@ func TestReportTClientSends(t *testing.T) {
 	step("again", 2, metaReport(1, 0, 0, 3, 16, 8, 5, 3))
 }
 
-// A receiver takes both report types whatever its data MTU: with -maxpkt 1 (an inner limit of
-// 11 bytes), plain and with -k, a 7- and a 22-byte report arrive whole; data and parity keep
+// A receiver takes both report types whatever its data MTU: with mtu 1 (an inner limit of
+// 11 bytes), plain and with obfs, a 7- and a 22-byte report arrive whole; data and parity keep
 // their limit (counted oversize).
 func TestReportSmallMaxpkt(t *testing.T) {
 	defer func(o *obfs, mp int) { ob = o; setMaxPayload(mp) }(ob, maxPayload)
@@ -583,9 +554,9 @@ func TestReportSmallMaxpkt(t *testing.T) {
 		send(metaReport(20, 0, 0, 1, 20, 20, 5, 1), t0.Add(reportEvery))
 		send(metaReport(30, 0, 0, 1, 20, 20, 5, 2), t0.Add(2*reportEvery))
 		if a.last.Load() != t0.Add(2*reportEvery).UnixNano() {
-			t.Fatalf("k %q: reports not applied at -maxpkt 1", key)
+			t.Fatalf("k %q: reports not applied at mtu 1", key)
 		}
-		wantShown(t, "-maxpkt 1", 5, 2, 1, t0.Add(2*reportEvery))
+		wantShown(t, "mtu 1", 5, 2, 1, t0.Add(2*reportEvery))
 
 		// A data packet over maxInner (and the report's length) is still refused by unwire.
 		for _, n := range []int{maxInner + 1, reportTLen} {

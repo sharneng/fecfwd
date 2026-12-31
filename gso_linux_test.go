@@ -8,14 +8,14 @@ import (
 	"time"
 )
 
-// On real sockets, -gso delivers exactly the packets sent, in order, as separate datagrams: to
+// On real sockets, local GSO delivers exactly the packets sent, in order, as separate datagrams: to
 // an address (the client's writers) and on a connected socket with no address (a server
 // session's socket to WireGuard).
 func TestGSOLoopback(t *testing.T) {
 	defer func(on bool) { gsoOn = on }(gsoOn)
 	t.Cleanup(setConf(func(s *settings) { s.gsoRx = 64 }))
-	if err := startGSO(); err != nil {
-		t.Skipf("no UDP_SEGMENT here: %v", err)
+	if startGSO(gsoProbe); !gsoOn {
+		t.Skip("no UDP_SEGMENT here")
 	}
 	for _, connected := range []bool{false, true} {
 		lo := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
@@ -53,7 +53,7 @@ func TestGSOLoopback(t *testing.T) {
 		}
 		w.flush()
 		if gctr.off.Load() {
-			t.Fatalf("connected %v: -gso turned itself off", connected)
+			t.Fatalf("connected %v: local GSO turned itself off", connected)
 		}
 		if gctr.grouped.Load() == grouped0 {
 			t.Fatalf("connected %v: nothing was grouped", connected)

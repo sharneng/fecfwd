@@ -180,7 +180,7 @@ func (a *adapt) steer0() float64 {
 	return a.steer.Z
 }
 
-// Block sizes as recorded on a link of about 3,000 packets/s at -timeout 4ms (#82): at full load,
+// Block sizes as recorded on a link of about 3,000 packets/s at block-timeout 4ms (#82): at full load,
 // a fifth to two fifths of the data in full blocks, most of the rest in blocks of 13 to 19.
 func bulkSizes() int {
 	switch x := rand.IntN(100); {
@@ -210,8 +210,8 @@ func withRuns(ch channel) channel {
 	}
 }
 
-// With class reports (issue #82), -steer holds full blocks to -target and short blocks to
-// -shorteps, each measured on the blocks really sent.
+// With class reports (issue #82), steering holds full blocks to target and short blocks to
+// short-target, each measured on the blocks really sent.
 func TestSteerClasses(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")
@@ -345,7 +345,7 @@ func TestClassCount(t *testing.T) {
 	if got := readClassReport(b); got != r || !isClassReport(b, len(b)) || isReport(b, len(b)) {
 		t.Fatalf("read back %+v, want %+v", got, r)
 	}
-	// What a peer without -report-classes does with it: bad, and nothing else.
+	// What a peer without class reports (before v0.4.0) does with it: bad, and nothing else.
 	bad := d.bad
 	if validFrame(b, len(b)) || d.packet(b, len(b), func([]byte) { t.Fatal("delivered") }) || d.bad != bad+1 {
 		t.Fatal("a class report passed as a data or parity packet")
@@ -359,12 +359,12 @@ func b2i(b bool) byte {
 	return 0
 }
 
-// Without class reports, or for another block size, or once they stop, -steer does what it did.
+// Without class reports, or for another block size, or once they stop, steering does what it did.
 func TestClassesFallback(t *testing.T) {
-	for _, tc := range []string{"other k", "stopped", "no -shorteps"} {
+	for _, tc := range []string{"other k", "stopped", "no short-target"} {
 		t.Run(tc, func(t *testing.T) {
 			eps := 0.02
-			if tc == "no -shorteps" {
+			if tc == "no short-target" {
 				eps = 0
 			}
 			mk := func() *adapt {
@@ -398,7 +398,7 @@ func TestClassesFallback(t *testing.T) {
 	}
 }
 
-// Class reports through an authenticated TUN link, with and without -k: the client seals them
+// Class reports through an authenticated TUN link, with and without obfs: the client seals them
 // ahead of the loss report and the hub reads them back; the hub's reach the client's controller,
 // and a hub restart ends the old hub's.
 func TestClassReportTun(t *testing.T) {
@@ -438,14 +438,14 @@ func TestClassReportTun(t *testing.T) {
 		cls(1, 1, 0)
 		cls(1, 2, 100)
 		if s, ok := a.classes.Take(now); !ok || s.FullData != 100 || s.FullLost != 10 {
-			t.Fatalf("-k %v: the client's controller got %+v, %v", withK, s, ok)
+			t.Fatalf("obfs %v: the client's controller got %+v, %v", withK, s, ok)
 		}
 		p.c.remoteInstance.Store(p.s.instance ^ 0xFF) // the hub restarts
 		cls(2, 1, 500)
 		cls(1, 3, 900)
 		cls(2, 2, 520)
 		if s, ok := a.classes.Take(now); !ok || s.FullData != 20 {
-			t.Fatalf("-k %v: after a restart %+v, %v", withK, s, ok)
+			t.Fatalf("obfs %v: after a restart %+v, %v", withK, s, ok)
 		}
 		// Up: a data packet makes the client report, with its classes once it knows the hub's k.
 		send(metaReport(1, 0, 0, 3, 20, 25, p.s.instance^0xFF, 1), now)
@@ -453,12 +453,12 @@ func TestClassReportTun(t *testing.T) {
 		send(pipeWire(1, -1)[0], now)
 		x.rw.flush()
 		if len(up.packets) != 2 {
-			t.Fatalf("-k %v: %d packets sent, want a class report and a report", withK, len(up.packets))
+			t.Fatalf("obfs %v: %d packets sent, want a class report and a report", withK, len(up.packets))
 		}
 		for i, w := range up.packets {
 			n := p.s.openWire(w, len(w), p.cAddr, now)
 			if i == 0 && (!isClassReport(w, n) || readClassReport(w).K != 20 || readClassReport(w).Seq != 1) || i == 1 && !isReport(w, n) {
-				t.Fatalf("-k %v: packet %d: %x", withK, i, w[:max(0, n)])
+				t.Fatalf("obfs %v: packet %d: %x", withK, i, w[:max(0, n)])
 			}
 		}
 	}

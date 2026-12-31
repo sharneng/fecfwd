@@ -5,7 +5,7 @@ package main
 //
 // A run of consecutive lost shards can be repaired in full only if it splits over two blocks that
 // each lose at most as many as they have parity. So a run longer than twice the peer's largest
-// parity (its -f k:min:max) always breaks a block, whatever parity the peer picks. When such a run
+// parity (its fec k:min:max) always breaks a block, whatever parity the peer picks. When such a run
 // is a full queue or receive buffer, the parity it would bring adds to the overload.
 //
 // The report's three counters leave the run out together: the shards expected, the shards lost,

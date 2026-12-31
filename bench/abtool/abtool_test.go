@@ -297,10 +297,14 @@ func TestMixedVerdict(t *testing.T) {
 		{"hubA-spokeB-opt", "tun", 106, 0, false},
 		{"hubA-spokeB-opt", "udp", 0, 40, true},
 		{"hubA-spokeB-opt", "udp", 40, 40, false},
+		{"hubA-spokeB-opt", "udp obfs=off", 40, 40, true},
+		{"hubA-spokeB", "udp obfs=off", 40, 40, false},
 	}
 	for _, c := range cases {
-		cs := c.leg + "-tcp"
-		rs := []run{mk(c.leg, c.aBad, c.aRep)}
+		leg, set, _ := strings.Cut(c.leg, " ")
+		cs := leg + "-tcp"
+		rs := []run{mk(leg, c.aBad, c.aRep)}
+		rs[0].meta["hub_settings"] = set
 		got := mixedVerdict(onePlan("mixed", cs, c.lb, 1), cs, c.lb, rs)
 		if (got == "pass") != c.pass {
 			t.Errorf("%s %s bad %v reports %v: %q", c.lb, c.leg, c.aBad, c.aRep, got)

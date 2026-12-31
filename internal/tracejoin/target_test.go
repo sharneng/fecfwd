@@ -212,7 +212,7 @@ func TestTallyCapWireBins(t *testing.T) {
 	}
 }
 
-// Variant's -shorteps goal sets the short-block bound: none with 0, as fecfwd's table with eps.
+// Variant's short-target goal sets the short-block bound: none with 0, as fecfwd's table with eps.
 func TestVariantShortEps(t *testing.T) {
 	off, on := NewCtl(sweepCfg.Variant(0.005, 0, 20)), NewCtl(sweepCfg.Variant(0.005, 0.005, 20))
 	for _, a := range []*Ctl{off, on} {
@@ -220,11 +220,11 @@ func TestVariantShortEps(t *testing.T) {
 		a.Report(ReportRx{At: 100 * ms, E: 1000, L: 50})
 	}
 	if off.ShortBound(5, 100*ms) != 0 {
-		t.Errorf("bound without -shorteps: %d", off.ShortBound(5, 100*ms))
+		t.Errorf("bound without short-target: %d", off.ShortBound(5, 100*ms))
 	}
 	want := fm.NewShortTable(20, 20, 0.005).Min(5, on.Est())
 	if got := on.ShortBound(5, 100*ms); got != want || got == 0 {
-		t.Errorf("bound with -shorteps 0.5%%: %d, want %d", got, want)
+		t.Errorf("bound with short-target 0.5%%: %d, want %d", got, want)
 	}
 }
 

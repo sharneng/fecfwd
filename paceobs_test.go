@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -105,7 +106,7 @@ func TestPaceObsSettleOutcomes(t *testing.T) {
 	}
 }
 
-// withPaceObs turns on -pace with -pace-obs and a tracer for a test.
+// withPaceObs turns on pace with -debug pace-obs and a tracer for a test.
 func withPaceObs(t *testing.T, cfg pace.Config) *tracer {
 	t.Helper()
 	ot, restore := trc, setConf(func(s *settings) { s.pace, s.paceObs = &cfg, true })
@@ -204,7 +205,7 @@ func arrivals(seed uint64, n int) ([]int64, []int) {
 		tm += rng.Int64N(3e6)
 		c := rng.IntN(64) + 1
 		if rng.IntN(40) == 0 {
-			c = 400 // over -pace-max now and then: size escapes
+			c = 400 // over pace's queue limit now and then: size escapes
 		}
 		for j := c; j > 0; j-- {
 			arr = append(arr, tm)
@@ -517,7 +518,7 @@ func TestPaceObsFenceRotation(t *testing.T) {
 	}
 }
 
-// Without -pace-obs (or on RX streams), headers and base choice are v1's: no pace fields, and a
+// Without -debug pace-obs (or on RX streams), headers and base choice are v1's: no pace fields, and a
 // fence (were one set) is ignored.
 func TestPaceObsV1Unchanged(t *testing.T) {
 	cfg := pace.Config{Rate: 20e6 / 8, Burst: 16 << 10, MaxAge: 8e6, MaxBytes: 300 << 10}
@@ -646,22 +647,26 @@ func (l *loopSim) runPart(arr []int64, size []int) {
 	}
 }
 
-// -status gets the cumulative -pace-obs counters only with -pace-obs.
-func TestPaceObsStatusKeys(t *testing.T) {
+// The pacer's observations are in the summary line and the trace (the tests above), never in the
+// status file: its fields don't depend on a -debug switch.
+func TestPaceObsNotInStatus(t *testing.T) {
 	t.Cleanup(setConf(func(s *settings) {
 		s.pace = &pace.Config{Rate: 1e6, Burst: 3000, MaxAge: 1e7, MaxBytes: 1 << 20}
 	}))
-	st := snapshot(monoNow())
-	if strings.Contains(string(st.line()), "pace_late_pkts") {
-		t.Fatal("pace-obs keys without -pace-obs")
-	}
-	setConf(func(s *settings) { s.paceObs = true })
-	st = snapshot(monoNow())
-	l := string(st.line())
-	for _, k := range []string{"pace_credit_pkts=", "pace_age_pkts=", "pace_size_pkts=", "pace_late_pkts=", "pace_backlog_ns=", "pace_clipped_bytes="} {
-		if !strings.Contains(l, k) {
-			t.Fatalf("missing %s in %s", k, l)
+	fields := func() (names []string) {
+		st := snapshot(monoNow())
+		for _, f := range strings.Fields(string(st.line())) {
+			names = append(names, f[:strings.Index(f, "=")])
 		}
+		return names
+	}
+	before := fields()
+	setConf(func(s *settings) { s.paceObs = true })
+	if after := fields(); !slices.Equal(after, before) {
+		t.Errorf("fields %v, without the switch %v", after, before)
+	}
+	if l := paceObsLine(); !strings.Contains(l, "pace-obs") && !strings.Contains(l, "late") {
+		t.Errorf("summary line part %q", l)
 	}
 }
 

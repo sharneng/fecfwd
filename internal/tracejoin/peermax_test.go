@@ -40,7 +40,7 @@ func TestPeerMaxLog(t *testing.T) {
 		one    int // -1: none held throughout
 	}{
 		{"old, off", []part{{base: 5000}}, [][2]int64{{5000, 0}}, false, 0},
-		{"old, -peer-max 25", []part{{base: 5000, old: 25}, {base: 7000, old: 25}}, [][2]int64{{5000, 25}}, false, 25},
+		{"old, the peer's max 25", []part{{base: 5000, old: 25}, {base: 7000, old: 25}}, [][2]int64{{5000, 25}}, false, 25},
 		{"never known", []part{{base: 5000, l: learned(0, 0)}}, [][2]int64{{5000, 0}}, false, 0},
 		{"known throughout, over a new file", []part{{base: 5000, l: learned(25, 1)}, {base: 7000, l: learned(25, 1)}}, [][2]int64{{5000, 25}}, false, 25},
 		{"learned at once", []part{{base: 5000, l: learned(0, 0), evs: []ev{{0, 25, 1}}}}, [][2]int64{{5000, 25}}, false, 25},

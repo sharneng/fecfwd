@@ -10,7 +10,7 @@ import (
 	"github.com/sharneng/fecfwd/internal/tracejoin"
 )
 
-// rateFlag is a rate in bit/s, written as fecfwd's -pace takes it (500M, 1.5G, 800k, 500000000).
+// rateFlag is a rate in bit/s, written as fecfwd's key pace takes it (500M, 1.5G, 800k, 500000000).
 type rateFlag struct {
 	v   float64
 	set bool
@@ -32,7 +32,7 @@ func (r *rateFlag) Set(s string) error {
 	return nil
 }
 
-// paceConfig is the pacer setting fectrace pace replays, checked as fecfwd checks -pace.
+// paceConfig is the pacer setting fectrace pace replays, checked as fecfwd checks pace.
 func paceConfig(rate float64, delay time.Duration, burst, maxBytes int) (pace.Config, error) {
 	c := pace.Config{Rate: rate / 8, Burst: float64(burst), MaxAge: int64(delay), MaxBytes: maxBytes}
 	if err := c.Check(); err != nil {
@@ -98,7 +98,7 @@ func merge(legs []series) series {
 
 func mbit(bytes int, w int64) float64 { return float64(bytes) * 8 / (float64(w) / 1e9) / 1e6 }
 
-// paceReplay (fectrace pace, issue #24) runs the packets of TX trace files through the -pace
+// paceReplay (fectrace pace, issue #24) runs the packets of TX trace files through the pace
 // pacer and compares their sends with what was recorded: bytes per 10 ms (fixed bins and a
 // sliding window), how long packets wait, and escapes. Each stream is one leg with its own pacer,
 // as each fecfwd session has: the rotated parts of a stream (same Header.StreamID) are joined on
@@ -108,10 +108,10 @@ func mbit(bytes int, w int64) float64 { return float64(bytes) * 8 / (float64(w) 
 // add up to at a link they share.
 //
 // The recorded send times stand in for when the encoder emitted the packets (fecfwd without
-// -pace sends what a read batch produced right away). pace.Replay wakes at each recorded send
+// pace sends what a read batch produced right away). pace.Replay wakes at each recorded send
 // call and when the pacer next has something due, like the encode loop, and charges each packet
 // pace.Charge of the trace's Len, as the live sender does. The rates reported are of wire
-// bytes: the UDP payload (with -k, its salt, padding and length byte) + 28 (IPv4 + UDP).
+// bytes: the UDP payload (with obfs, its salt, padding and length byte) + 28 (IPv4 + UDP).
 func paceReplay(files []string, c pace.Config, limit, spoke float64) error {
 	var recLegs, pacedLegs []series
 	sets, err := tracejoin.Load(files)

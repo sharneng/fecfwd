@@ -435,8 +435,6 @@ func (l *loader) key32(key string) []byte {
 // protection reads the keys, cipher, tun-allow and obfs.
 func (l *loader) protection() {
 	s := l.settings
-	// The old TUN options' defaults, which validate requires without -tun.
-	s.tunPathMTU, s.tunTraceMax = 1500, tunTraceDefaultMax
 	pair := []string{"private-key", "peer-key"}
 	switch {
 	case s.tun == "":
@@ -687,8 +685,6 @@ func (l *loader) outputs() {
 	if v := l.get("status-file", "off"); v != "off" {
 		s.status = v
 	}
-	s.statusOptional = true
-
 	s.traceBuf = int(l.size("trace-buf", "2MiB", traceChunk, 1<<30))
 	s.traceMinFree = l.size("trace-min-free", "1GiB", 0, 1<<50)
 	if v := l.get("trace", "off"); v != "off" {
@@ -732,7 +728,7 @@ func (l *loader) outputs() {
 // limits reads sockbuf and max-sessions.
 func (l *loader) limits() {
 	s := l.settings
-	s.rcvBuf = int(l.size("sockbuf", "4MiB", 1, 1<<30))
+	s.sockBuf = int(l.size("sockbuf", "4MiB", 1, 1<<30))
 	total, per := 32, 8
 	if s.tun != "" || s.client {
 		if l.given("max-sessions") {

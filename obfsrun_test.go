@@ -61,7 +61,7 @@ func TestPadRunBreaks(t *testing.T) {
 	}
 }
 
-// Through a writer with -k and a padRun: each run has one wire size, the salts still differ
+// Through a writer with obfs and a padRun: each run has one wire size, the salts still differ
 // per packet, and every packet unwraps (with the unchanged receiver) to what was sent.
 func TestPadRunWriter(t *testing.T) {
 	o := newObfs("test key")
@@ -100,7 +100,7 @@ func TestPadRunWriter(t *testing.T) {
 	if len(salts) < len(sizes)-5 {
 		t.Errorf("%d distinct salts over %d packets", len(salts), len(sizes))
 	}
-	// without a padRun (no -wire-gso) the padding is per packet: 40 equal inner sizes would all
+	// without a padRun (no wire GSO) the padding is per packet: 40 equal inner sizes would all
 	// share one wire size with probability 16^-39
 	w.run = nil
 	f.pkts = nil
@@ -141,7 +141,7 @@ func TestPadRunMixedRoundTrip(t *testing.T) {
 	}
 }
 
-// With -k and -wire-gso, runs group into datagrams; partial sends resend the rest and a refused
+// With obfs and wire GSO, runs group into datagrams; partial sends resend the rest and a refused
 // group falls back to plain packets, every packet once, in order. After the fallback the
 // padding is per packet again.
 func TestPadRunGSO(t *testing.T) {
@@ -212,7 +212,7 @@ func TestPadRunGSO(t *testing.T) {
 	}
 }
 
-// wireGSO gives an encode loop's wire writer a padRun with -k, and none without -k or GSO.
+// wireGSO gives an encode loop's wire writer a padRun with obfs, and none without obfs or GSO.
 func TestWireGSOSetup(t *testing.T) {
 	defer func(on bool) { gsoOn = on }(gsoOn)
 	t.Cleanup(setConf(func(*settings) {}))
@@ -224,10 +224,10 @@ func TestWireGSOSetup(t *testing.T) {
 		ob            *obfs
 		run, grouping bool
 	}{
-		{"-k -wire-gso", 64, true, o, true, true},
-		{"-wire-gso", 64, true, nil, false, true},
-		{"-k, probe failed", 64, false, o, false, false},
-		{"-k", 1, true, o, false, false},
+		{"obfs wire GSO", 64, true, o, true, true},
+		{"wire GSO", 64, true, nil, false, true},
+		{"obfs, probe failed", 64, false, o, false, false},
+		{"obfs", 1, true, o, false, false},
 	} {
 		setConf(func(s *settings) { s.gsoTx = c.gsoTx })
 		gsoOn = c.on

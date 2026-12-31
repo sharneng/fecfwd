@@ -162,10 +162,10 @@ func (f ChainFit) pDeliver(add, need int, prevLost bool) float64 {
 }
 
 // Setting is what the replay applies: the sender's block size and most parity per block (from
-// its -f), the adaptive minimum target Min (k:Min:max; 0: as recorded), the parity floor N, and
-// the sender's -timeout in µs (0: the default, 4 ms), which Min needs to re-form blocks.
+// its fec), the adaptive minimum target Min (k:Min:max; 0: as recorded), the parity floor N, and
+// the sender's block-timeout in µs (0: the default, 4 ms), which Min needs to re-form blocks.
 //
-// Eps, if above 0, replays -shorteps (issue #31): a short block that gets parity gets at least
+// Eps, if above 0, replays short-target (issue #31): a short block that gets parity gets at least
 // mε(k), the parity for at most Eps of such blocks to fail at the loss estimate the sender had
 // when the block closed. The estimate is the sender's own, run over the reports it received
 // (Result.ReportLog) from Est0, the estimate it starts from. Those reports come from the
@@ -251,19 +251,19 @@ func (f FloorResult) Add(o FloorResult) FloorResult {
 	return f
 }
 
-// ParseFEC returns the block size and the most parity a block can get from an -f value:
+// ParseFEC returns the block size and the most parity a block can get from an fec value:
 // k:m (fixed) or k:lo:hi (adaptive).
 func ParseFEC(s string) (bk, mmax int, err error) {
 	f := strings.Split(s, ":")
 	if len(f) < 2 || len(f) > 3 {
-		return 0, 0, fmt.Errorf("-f %q: want k:m or k:lo:hi", s)
+		return 0, 0, fmt.Errorf("fec %q: want k:m or k:lo:hi", s)
 	}
 	bk, err = strconv.Atoi(f[0])
 	if err == nil {
 		mmax, err = strconv.Atoi(f[len(f)-1])
 	}
 	if err != nil {
-		return 0, 0, fmt.Errorf("-f %q: %v", s, err)
+		return 0, 0, fmt.Errorf("fec %q: %v", s, err)
 	}
 	return bk, mmax, nil
 }
@@ -472,7 +472,7 @@ func Floor(r *Result, s Setting, model Model) FloorResult {
 // LiveEstimate runs the sender's loss estimator (fecmodel.Feedback, from est0) over the reports
 // it received, and gives the estimate at each close time and whether it was valid and fresh
 // then: a loss sample since the last baseline, and a report within ReportsLost. That is when
-// the sender would have applied a -shorteps bound.
+// the sender would have applied a short-target bound.
 func LiveEstimate(r *Result, closes []int64, est0 float64) (est []float64, fresh []bool) {
 	est, fresh = make([]float64, len(closes)), make([]bool, len(closes))
 	idx := make([]int, len(closes))
@@ -494,7 +494,7 @@ func LiveEstimate(r *Result, closes []int64, est0 float64) (est []float64, fresh
 	return est, fresh
 }
 
-// StartEstimate is the loss estimate an adaptive sender with -f fec and -target target (%, as in
+// StartEstimate is the loss estimate an adaptive sender with fec fec and target target (%, as in
 // the trace header) starts from: what the parity halfway between min and max (rounded up) is
 // sized for. 0 for fixed FEC.
 func StartEstimate(fec, target string) (float64, error) {
@@ -508,7 +508,7 @@ func StartEstimate(fec, target string) (float64, error) {
 	tg, e4 := strconv.ParseFloat(target, 64)
 	for _, e := range []error{e1, e2, e3, e4} {
 		if e != nil {
-			return 0, fmt.Errorf("-f %q -target %q: %v", fec, target, e)
+			return 0, fmt.Errorf("fec %q target %q: %v", fec, target, e)
 		}
 	}
 	mid := (lo + hi + 1) / 2

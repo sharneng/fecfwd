@@ -60,7 +60,7 @@ func pipeWire(nb, lateBlock int) [][]byte {
 	return wire
 }
 
-// inlineOut is what the decoder sends for wire, one packet at a time (no -pipeline).
+// inlineOut is what the decoder sends for wire, one packet at a time (no pipeline rx).
 func inlineOut(t *testing.T, wire [][]byte, from *net.UDPAddr) [][]byte {
 	x := &rxPath{d: newDecoder(&pool{}), rw: newWriter(sock{}, nil), rb: make([]byte, reportMax), ra: from, server: unmapped(from)}
 	x.rw.bw = discard{}
@@ -453,7 +453,7 @@ func TestHistBuckets(t *testing.T) {
 	}
 }
 
-// With -pipe-prof, every sent packet gets a read->settle latency, and the stats line reports
+// With -debug pipe-prof, every sent packet gets a read->settle latency, and the stats line reports
 // stages, handoffs, high-water marks and latency.
 func TestPipeProf(t *testing.T) {
 	old := pm

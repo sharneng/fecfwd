@@ -11,15 +11,15 @@ import (
 	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
-// -pace-obs (issue #44): measure where paced packets wait. Opt-in; delivery is unchanged.
+// -debug pace-obs (issue #44): measure where paced packets wait. Opt-in; delivery is unchanged.
 //
-// With -trace, every paced TX stream records, exact to the ns on the trace clock: each packet's
+// With trace, every paced TX stream records, exact to the ns on the trace clock: each packet's
 // enqueue (KEnq), each Release (KRelease), each send call that settles packets (KSettle) and each
 // change of the encode loop's phase (KPhase). fectrace pacelat replays the enqueues through the
 // pacer at ideal service and splits each packet's wait into what an ideal loop would also have
 // waited, the loop's service lateness and the writer's part.
 //
-// Online, with or without -trace, the stats line gets counters whose definitions need no model:
+// Online, with or without trace, the stats line gets counters whose definitions need no model:
 // released packets by reason, backlog time, credit the burst cap took while backlogged, time per
 // loop phase, send calls, and the Go scheduler's latency (process-wide).
 
@@ -48,7 +48,7 @@ var markSnapped func()
 // paceMarkReq moves at every stats line; each loop notes it in its trace at its next wait.
 var paceMarkReq atomic.Uint64
 
-// paceObs is an encode loop's observer (sender.obs; nil without -pace-obs).
+// paceObs is an encode loop's observer (sender.obs; nil without -debug pace-obs).
 type paceObs struct {
 	s   *sender
 	tx  *stream // the loop's TX trace (nil: counters only)
@@ -235,7 +235,7 @@ var obs0 struct {
 	sched []uint64
 }
 
-// paceObsLine is the stats line's -pace-obs part, since the previous line.
+// paceObsLine is the stats line's -debug pace-obs part, since the previous line.
 func paceObsLine() string {
 	if !conf.paceObs || conf.pace == nil {
 		return ""

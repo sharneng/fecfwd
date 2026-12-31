@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/net/ipv4"
 )
@@ -47,7 +50,7 @@ func gsoMsgs(sizes []int, to []net.Addr) []ipv4.Message {
 	return ms
 }
 
-// Runs of equal-size packets to one address group, up to -gso-limit packets and 64 KiB; a
+// Runs of equal-size packets to one address group, up to gso's limit and 64 KiB; a
 // different size, address or an empty packet ends a run.
 func TestGSOGroup(t *testing.T) {
 	a := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
@@ -113,8 +116,8 @@ func TestGSOPartialThroughWriter(t *testing.T) {
 	}
 }
 
-// A group the kernel refuses (EIO) turns -gso off and the same batch goes out as plain packets;
-// later batches are plain too. Other errors (ENOBUFS) leave -gso on.
+// A group the kernel refuses (EIO) turns local GSO off and the same batch goes out as plain packets;
+// later batches are plain too. Other errors (ENOBUFS) leave local GSO on.
 func TestGSOFallback(t *testing.T) {
 	defer gctr.off.Store(false)
 	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}
@@ -139,7 +142,7 @@ func TestGSOFallback(t *testing.T) {
 }
 
 // A refusal after a sent prefix: the writer resends the rest, the kernel refuses its first group,
-// and -gso turns off and sends that rest plain. Every packet goes out once, in order.
+// and local GSO turns off and sends that rest plain. Every packet goes out once, in order.
 func TestGSOFallbackAfterPrefix(t *testing.T) {
 	defer gctr.off.Store(false)
 	f := &fakeGSOSend{take: []int{1, 0}, fail: syscall.EINVAL}
@@ -153,7 +156,7 @@ func TestGSOFallbackAfterPrefix(t *testing.T) {
 	}
 	w.flush()
 	if !gctr.off.Load() {
-		t.Fatal("-gso still on after EINVAL")
+		t.Fatal("local GSO still on after EINVAL")
 	}
 	if !slices.Equal(f.groups, []int{1, 1, 1, 1, 1, 1}) {
 		t.Fatalf("datagrams %v, want the prefix then the rest plain", f.groups)
@@ -165,10 +168,37 @@ func TestGSOFallbackAfterPrefix(t *testing.T) {
 	}
 }
 
-func TestGSOFlagLimits(t *testing.T) {
-	for _, l := range []string{"1", "65"} {
-		if _, err := parseArgs("-c -l :0 -r 127.0.0.1:9 -gso -gso-limit " + l); err == nil {
-			t.Errorf("-gso-limit %s accepted", l)
+// Without GSO in the kernel, each direction that asks for it still sends its packets, one by one.
+func TestGSOProbeFails(t *testing.T) {
+	defer func(on bool) { gsoOn = on }(gsoOn)
+	for _, c := range []struct{ tx, rx int }{{64, 1}, {1, 64}, {64, 64}} {
+		restore := setConf(func(s *settings) { s.gsoTx, s.gsoRx = c.tx, c.rx })
+		gsoOn = false
+		out := captureLog(func() { startGSO(func() error { return errors.New("no such option") }) })
+		if gsoOn || !strings.Contains(out, "gso: not available here (no such option): sending packets one by one") {
+			t.Errorf("%+v: on %v, log %q", c, gsoOn, out)
 		}
+		for _, wire := range []bool{true, false} {
+			src, dst := udp(t), udp(t)
+			var w *writer
+			if wire {
+				w = newWriter(newSock(src), nil)
+				wireGSO(w)
+			} else {
+				w = newLocalWriter(newSock(src))
+			}
+			for i := range 10 {
+				w.add(bytes.Repeat([]byte{byte(i)}, 1000), dst.LocalAddr())
+			}
+			w.flush()
+			b := make([]byte, 2000)
+			for i := range 10 {
+				dst.SetReadDeadline(time.Now().Add(5 * time.Second))
+				if n, err := dst.Read(b); err != nil || n != 1000 || b[0] != byte(i) {
+					t.Fatalf("%+v, wire %v: packet %d: %d bytes, %v", c, wire, i, n, err)
+				}
+			}
+		}
+		restore()
 	}
 }

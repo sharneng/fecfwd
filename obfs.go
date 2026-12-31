@@ -1,6 +1,6 @@
 package main
 
-// Obfuscation of the wire packets (-k KEY). Not encryption: the payload is already
+// Obfuscation of the wire packets (obfs KEY). Not encryption: the payload is already
 // WireGuard ciphertext. It only removes the fixed bytes and the fixed sizes:
 //
 //	wire = salt(2) | inner[0:24] XOR mask[salt] | inner[24:] | padding(p) | p XOR mask[salt][24]
@@ -8,7 +8,7 @@ package main
 // inner is the plain fecfwd packet: its 8-byte header, then the payload, whose first
 // 16 bytes are WireGuard's own header (type, receiver index, counter). salt is random
 // per packet; mask[salt] = SHA-256(key | salt), precomputed for all 65,536 salts.
-// p is 0..obfsMax-1 random bytes, so sizes vary: drawn per packet, or with -wire-gso per run
+// p is 0..obfsMax-1 random bytes, so sizes vary: drawn per packet, or with wire GSO per run
 // of equal-size packets to one address (padRun, issue #52), so that the run has one wire size
 // and UDP segmentation offload can group it. The receiver reads p from each packet either way:
 // the wire format is the same.
@@ -75,13 +75,13 @@ func (o *obfs) wrapPad(dst, inner []byte, p int) []byte {
 	return dst
 }
 
-// padRun chooses the padding per run (-k with -wire-gso, issue #52): consecutive packets of
+// padRun chooses the padding per run (obfs with wire GSO, issue #52): consecutive packets of
 // one inner size to one address keep one p, so they have one wire size, which the GSO writer
 // groups. A new p is drawn when the size or the address changes, or after a run as long as a
-// group can be (-gso-limit packets, gsoMaxBytes). The salt, and so the masked bytes, still
+// group can be (gso's limit, gsoMaxBytes). The salt, and so the masked bytes, still
 // change on every packet. Each writer has its own: runs follow the order of its batches.
 type padRun struct {
-	limit int // -gso-limit
+	limit int // gso's limit
 	ovh   int // bytes added after wrapping (the writer's authOvh)
 	size  int // the run's inner size
 	to    net.Addr

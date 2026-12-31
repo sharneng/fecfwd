@@ -1,13 +1,13 @@
 package main
 
-// Per-packet trace (-trace DIR), issue #14: every wire packet sent and received, with its ID
+// Per-packet trace (trace DIR), issue #14: every wire packet sent and received, with its ID
 // (block sequence, index), header bytes, sizes and times, plus send calls, block closes, FEC
 // changes, reports and events. Format: internal/tracefmt. Analysis: cmd/fectrace.
 //
 // The packet path never waits on the disk. Records go into fixed-size chunks taken from one
-// process-wide pool (-trace-buf); a writer goroutine writes full chunks (and partial ones every
+// process-wide pool (trace-buf); a writer goroutine writes full chunks (and partial ones every
 // traceFlushEvery) and gives them back. With no free chunk, records are dropped and counted, and
-// a gap event says how many and for how long once a chunk is free again. Below -trace-min-free
+// a gap event says how many and for how long once a chunk is free again. Below trace-min-free
 // the streams stop recording, with suspend and resume events.
 //
 // A file proves recording only up to its close or part-end event (tracefmt), the last record of
@@ -44,7 +44,7 @@ const (
 	traceRotateAt = tf.MaxSpanUS - 30_000_000
 )
 
-// tracer is the process-wide trace state; nil when -trace is off.
+// tracer is the process-wide trace state; nil when trace is off.
 type tracer struct {
 	dir     string
 	leg     string
@@ -117,7 +117,7 @@ type stream struct {
 	limit         int
 	limitN, saidN uint32
 
-	// -pace-obs (issue #44), TX streams only: the stream holds exact pace observations, and a new
+	// -debug pace-obs (issue #44), TX streams only: the stream holds exact pace observations, and a new
 	// part's base is never later than one still pending. fence is the earliest trace-clock time
 	// (µs) the encode loop may yet record, fenceNone when nothing is pending: the loop publishes
 	// it before it reads the clock for an observation and clears it once written (paceObs).
@@ -135,13 +135,13 @@ const fenceMax = 15 * 60_000_000
 
 var trc *tracer
 
-// traceStart sets up tracing if -trace is given.
+// traceStart sets up tracing if trace is given.
 func traceStart() {
 	if conf.trace == "" {
 		return
 	}
 	if err := os.MkdirAll(conf.trace, 0o755); err != nil {
-		log.Fatalf("-trace: %v", err)
+		log.Fatalf("trace: %v", err)
 	}
 	n := conf.traceBuf / traceChunk
 	if n < 4 {
@@ -226,7 +226,7 @@ func (s *stream) newSegment(now int64) {
 	s.seg = &segment{hdr: h, baseUS: now}
 }
 
-// baseFor is the base of a part started at µs now: now, or on a -pace-obs stream the pending
+// baseFor is the base of a part started at µs now: now, or on a -debug pace-obs stream the pending
 // observation's fence if earlier (and not older than fenceMax). now must have been read before
 // the fence is: a fence published later is for an observation taken later still, at or after now.
 func (s *stream) baseFor(now int64) int64 {
@@ -700,7 +700,7 @@ type txMeta struct {
 }
 
 // set is called by writer.add for a packet queued on a traced wire writer: inner is the
-// plain packet, pad its -k padding (0 without -k). Its time is the send call's start.
+// plain packet, pad its obfs padding (0 without obfs). Its time is the send call's start.
 func (m *txMeta) set(inner []byte, pad int) {
 	m.kind = tf.KTxData
 	if inner[0] == tParity {
@@ -803,7 +803,7 @@ func (s *stream) traceRx(buf []byte, inner, wireLen int, code byte, at int64) {
 }
 
 // traceReport records a report packet rep (either type: its six counter bytes) sent (tf.KReportTx) or received,
-// with -steer's data share at a received one (adapt.takeShare).
+// with steering's data share at a received one (adapt.takeShare).
 func (s *stream) traceReport(kind byte, rep []byte, share uint16, at int64) {
 	if s == nil {
 		return

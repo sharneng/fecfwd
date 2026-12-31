@@ -13,10 +13,10 @@ import (
 )
 
 // eps_wire_bytes (issue #40): the wire bytes of the parity a block carries only because of the
-// -shorteps bound, charged where and when wire_bytes charges them.
+// short-target bound, charged where and when wire_bytes charges them.
 
-// epsAdapt is an adaptive 20:0:20 controller at target t, with a -shorteps bound of short[k]
-// for short blocks, valid for an hour from now. eps 0: -shorteps off.
+// epsAdapt is an adaptive 20:0:20 controller at target t, with a short-target bound of short[k]
+// for short blocks, valid for an hour from now. eps 0: short-target off.
 func epsAdapt(t int, eps float64, short map[int]int) *adapt {
 	a := newAdapt(20, 0, 20, defaultTarget)
 	if eps > 0 {
@@ -40,7 +40,7 @@ func primeEps(a *adapt, t int, short map[int]int) {
 
 // epsBlock sends one block of k data packets of n bytes through an encoder (adaptive a, or fixed
 // 20:2 if a is nil) and an unpaced sender, and returns the change in the wire totals and which
-// parity indices (j, from 0) were charged as -shorteps parity.
+// parity indices (j, from 0) were charged as short-target parity.
 func epsBlock(t *testing.T, a *adapt, k, n int, wrap bool) (dWire, dEps uint64, epsJ []int) {
 	t.Helper()
 	defer setConf(func(s *settings) { s.pace = nil })()
@@ -108,13 +108,13 @@ func TestEpsWireShortBlock(t *testing.T) {
 			t.Errorf("obfs %v: Δeps %d Δwire %d, want %d and %d", obfs, de, dw, 3*par, k*data+uint64(base+3)*par)
 		}
 		if len(j) != 3 || j[0] != base || j[2] != base+2 {
-			t.Errorf("obfs %v: -shorteps parity at %v, want %d…%d", obfs, j, base, base+2)
+			t.Errorf("obfs %v: short-target parity at %v, want %d…%d", obfs, j, base, base+2)
 		}
 	}
 }
 
 // Both roles run the same encode loop with adaptFor's controller: a server session and a client
-// encode loop each count a short block's extra parity, and nothing with -shorteps off. The
+// encode loop each count a short block's extra parity, and nothing with short-target off. The
 // counters keep the reaped session's bytes.
 func TestEpsWireRoles(t *testing.T) {
 	defer func(tb fm.ShortTable, o *obfs) { shortTbl, ob = tb, o }(shortTbl, ob)
@@ -218,7 +218,7 @@ func TestEpsWireRoles(t *testing.T) {
 }
 
 // The pair is committed and read together: between any two snapshots 0 ≤ Δeps ≤ Δwire, while
-// senders that charge only -shorteps parity and senders that charge none publish concurrently,
+// senders that charge only short-target parity and senders that charge none publish concurrently,
 // paced and unpaced.
 func TestEpsWireCoherent(t *testing.T) {
 	for _, paced := range []bool{false, true} {

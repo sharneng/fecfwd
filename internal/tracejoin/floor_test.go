@@ -250,7 +250,7 @@ func TestParseFEC(t *testing.T) {
 	}
 }
 
-// -shorteps replay (issue #31): only blocks closed with a valid, fresh estimate get the bound.
+// short-target replay (issue #31): only blocks closed with a valid, fresh estimate get the bound.
 func TestFloorShortEps(t *testing.T) {
 
 	full := "...................."

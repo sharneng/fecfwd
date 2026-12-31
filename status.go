@@ -11,15 +11,31 @@ import (
 	"time"
 )
 
-// -status FILE (issue #30): a status line for the hub's shaper controller, rewritten every
+// status-file FILE (issue #30): a status line for the hub's shaper controller, rewritten every
 // statusEvery. Written to a temp file in FILE's directory and renamed over FILE, so a reader
 // sees a whole line or the previous one. The writer only reads atomics and briefly holds the
 // wire totals' lock, never across I/O, so a slow reader or a slow disk can't hold up packet
 // handling.
 //
-// -status-optional (issue #62): a failed first write is logged, not fatal, so telemetry can never
-// stop a working tunnel; the writer keeps retrying every statusEvery.
+// A failed write is logged, not fatal, also the first one, so telemetry can never stop a working
+// tunnel. The writer tries again every statusEvery, and the summary line in the log shows the
+// failure until a write succeeds.
 const statusEvery = 100 * time.Millisecond
+
+// wireInUse is the address that WIRE stands for, for the status file: the server on a client, the
+// local address on a server. start sets it before the status writer runs.
+var wireInUse string
+
+// statusFailing: the status file's last write failed.
+var statusFailing atomic.Bool
+
+// statusProblem is the summary line's part about it.
+func statusProblem() string {
+	if statusFailing.Load() {
+		return " | status-file: can't write"
+	}
+	return ""
+}
 
 // Status counters, process-wide and cumulative: every session's encode loop adds to them, so
 // they stay monotonic when sessions are reaped.
@@ -37,7 +53,7 @@ type wireCtr struct {
 	pkts, bytes, epsByt uint64
 }
 
-// add commits one batch: pkts FEC packets of bytes wire bytes, eps of them -shorteps parity.
+// add commits one batch: pkts FEC packets of bytes wire bytes, eps of them short-target parity.
 func (c *wireCtr) add(pkts, bytes, eps uint64) {
 	c.mu.Lock()
 	c.pkts += pkts
@@ -85,7 +101,7 @@ func unregister(s *sender) {
 type status struct {
 	start, seq, time                         int64
 	dataPkts, dataBytes, wirePkts, wireBytes uint64
-	epsWireBytes                             uint64 // of wireBytes, -shorteps parity (issue #40)
+	epsWireBytes                             uint64 // of wireBytes, short-target parity (issue #40)
 	parityPkts, mSum, escapes, excessBytes   uint64
 	sessions                                 int
 	queueBytes                               int64
@@ -93,10 +109,7 @@ type status struct {
 	// par_target (issue #42): parity shards per full block of parK at sample time, the highest
 	// adapt.target across live encode loops (adaptive; parMax with none), or the fixed m.
 	parTarget, parK, parMax int
-	// -pace-obs (issue #44): cumulative pacer counters, all paced loops.
-	obs                             bool
-	obsCredit, obsAge, obsSize      uint64 // released packets by reason
-	obsLate, obsBacklog, obsClipped uint64 // late packets (wait > -pace-delay); backlog ns; clipped credit bytes
+	wire                    string // WIRE's address in use; "": not shown
 	// peer_* (issue #62): the peer's last accepted target report; nil: none shown.
 	peer *peerMeta
 }
@@ -112,13 +125,9 @@ func snapshotAt(now int64, wall time.Time) status {
 		escapes: sctr.escapes.Load(), excessBytes: sctr.excessBytes.Load(),
 	}
 	st.wirePkts, st.wireBytes, st.epsWireBytes = stc.wire.load()
-	if conf.paceObs && conf.pace != nil {
-		st.obs = true
-		st.obsCredit, st.obsAge, st.obsSize = octr.funded.Load(), octr.age.Load(), octr.size.Load()
-		st.obsLate, st.obsBacklog, st.obsClipped = sctr.late.Load(), octr.backlogNS.Load(), octr.clipped.Load()
-	}
 	st.parK, st.parMax = conf.k, conf.max
 	st.peer = peerT.shown.Load()
+	st.wire = wireInUse
 	senders.Lock()
 	st.sessions = len(senders.set)
 	st.parTarget = parTargetLocked(wall)
@@ -167,6 +176,10 @@ func (s *status) line() []byte {
 	kv("par_target", int64(s.parTarget))
 	kv("par_k", int64(s.parK))
 	kv("par_max", int64(s.parMax))
+	if s.wire != "" {
+		b = append(b, " wire="...)
+		b = append(b, s.wire...)
+	}
 	if p := s.peer; p != nil {
 		kv("peer_par_target", int64(p.t))
 		kv("peer_par_k", int64(p.k))
@@ -175,14 +188,6 @@ func (s *status) line() []byte {
 		b = fmt.Appendf(b, "%016x", p.gen)
 		ku("peer_seq", uint64(p.seq))
 		kv("peer_report_age_ns", max(s.time-p.at, 0))
-	}
-	if s.obs {
-		ku("pace_credit_pkts", s.obsCredit)
-		ku("pace_age_pkts", s.obsAge)
-		ku("pace_size_pkts", s.obsSize)
-		ku("pace_late_pkts", s.obsLate)
-		ku("pace_backlog_ns", s.obsBacklog)
-		ku("pace_clipped_bytes", s.obsClipped)
 	}
 	return append(b, '\n')
 }
@@ -204,9 +209,12 @@ func (w *statusWriter) write(st status, now time.Time) error {
 	st.start, st.seq, st.time = w.start, w.seq, now.UnixNano()
 	err := w.replace(st.line())
 	if err != nil && !w.failing {
-		log.Printf("status %s: %v", w.path, err)
+		log.Printf("status-file: %v; trying again every %v", err, statusEvery)
+	} else if err == nil && w.failing {
+		log.Print("status-file: writing again")
 	}
 	w.failing = err != nil
+	statusFailing.Store(w.failing)
 	return err
 }
 
@@ -238,18 +246,14 @@ func (w *statusWriter) replace(b []byte) error {
 	return err
 }
 
-// statusStart starts -status's writer for path (empty: off) until stop is closed (nil: never).
-// A failed first write is an error, unless optional (-status-optional): then write has logged it,
-// and forwarding goes on while the writer keeps trying.
-func statusStart(path string, optional bool, stop <-chan struct{}) error {
+// statusStart starts status-file's writer for path (empty: off) until stop is closed (nil: never).
+func statusStart(path string, stop <-chan struct{}) {
 	if path == "" {
-		return nil
+		return
 	}
 	w := newStatusWriter(path, time.Now())
-	if err := w.writeNow(); err != nil && !optional {
-		return fmt.Errorf("-status %s: %w", path, err)
-	}
-	log.Printf("status: %s every %v", path, statusEvery)
+	w.writeNow()
+	log.Printf("status-file: %s every %v", path, statusEvery)
 	go func() {
 		tk := time.NewTicker(statusEvery)
 		defer tk.Stop()
@@ -262,5 +266,4 @@ func statusStart(path string, optional bool, stop <-chan struct{}) error {
 			}
 		}
 	}()
-	return nil
 }

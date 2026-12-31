@@ -11,7 +11,7 @@ import (
 )
 
 // fectrace's controller replay (internal/tracejoin, issue #33) must decide as adapt does on the
-// same reports: m, the estimate, the stale-report target and the -shorteps bound.
+// same reports: m, the estimate, the stale-report target and the short-target bound.
 func TestCtlReplayMatchesAdapt(t *testing.T) {
 	for _, tc := range []struct {
 		fec       [3]int

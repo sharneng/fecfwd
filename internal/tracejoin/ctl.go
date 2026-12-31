@@ -11,9 +11,9 @@ import (
 )
 
 // A replay of fecfwd's adaptive controller (adapt.go) over the loss reports a sender received
-// (issue #33): the same estimator (fecmodel.Feedback), pick, burst floor or -steer correction
+// (issue #33): the same estimator (fecmodel.Feedback), pick, burst floor or steering correction
 // (fecmodel.Steer), report-gap rule and
-// -shorteps bound, so the m it gives each recorded block can be checked against the trace's
+// short-target bound, so the m it gives each recorded block can be checked against the trace's
 // KAdapt and block-close records before it is run with other settings. fecfwd's own tests check
 // it against adapt.go on the same reports.
 
@@ -24,12 +24,12 @@ const (
 	ctlFloorEvidence = 20
 )
 
-// CtlConfig is a sender's adaptive setting: -f BK:Min:Max, -target (a share), -minpar, and
-// -shorteps (a share, 0: off). Rise, if set, is a what-if rule for a faster rise.
+// CtlConfig is a sender's adaptive setting: fec BK:Min:Max, target (a share), short-min, and
+// short-target (a share, 0: off). Rise, if set, is a what-if rule for a faster rise.
 type CtlConfig struct {
 	BK, Min, Max, MinPar int
 	Target, Eps          float64
-	Steer                bool // -steer (issue #82), from the trace header
+	Steer                bool // steering (issue #82), from the trace header
 	Rise                 Rise
 	// Rec, if set, is the recorded setting when this one is a what-if (issue #36). A seeded
 	// replay takes the estimate the recorded controller is seeded with (it doesn't depend on the
@@ -37,7 +37,7 @@ type CtlConfig struct {
 	Rec *CtlConfig
 }
 
-// Variant is c with the loss target, the -shorteps goal (shares; eps 0: off) and max
+// Variant is c with the loss target, the short-target goal (shares; eps 0: off) and max
 // overridden: the target sizes parity from the estimate and sets the burst floor's threshold.
 // A seeded replay of it starts from c's seed estimate.
 func (c CtlConfig) Variant(target, eps float64, mmax int) CtlConfig {
@@ -63,12 +63,12 @@ func (r Rise) String() string {
 	return fmt.Sprintf("+%g pts over %d", 100*r.Above, r.MinShards)
 }
 
-// ConfigFrom reads a sender's setting from its trace header values (-f, -target and -shorteps
-// in %) and its -minpar (not in the header).
+// ConfigFrom reads a sender's setting from its trace header values (fec, target and short-target
+// in %) and its short-min (not in the header).
 func ConfigFrom(fec, target, shortEps string, minpar int) (CtlConfig, error) {
 	f := strings.Split(fec, ":")
 	if len(f) != 3 {
-		return CtlConfig{}, fmt.Errorf("-f %q: not adaptive", fec)
+		return CtlConfig{}, fmt.Errorf("fec %q: not adaptive", fec)
 	}
 	var c CtlConfig
 	var err [5]error
@@ -81,7 +81,7 @@ func ConfigFrom(fec, target, shortEps string, minpar int) (CtlConfig, error) {
 	}
 	for _, e := range err {
 		if e != nil {
-			return CtlConfig{}, fmt.Errorf("-f %q -target %q -shorteps %q: %v", fec, target, shortEps, e)
+			return CtlConfig{}, fmt.Errorf("fec %q target %q short-target %q: %v", fec, target, shortEps, e)
 		}
 	}
 	c.Target /= 100
@@ -105,7 +105,7 @@ type Ctl struct {
 	floor      int
 	floorAt    int64
 	uAcc, dAcc float64
-	short      *shortBounds // the -shorteps bounds; nil: no valid estimate
+	short      *shortBounds // the short-target bounds; nil: no valid estimate
 	shortAt    int64
 	shortOwn   int64 // adapt's shortTable.own, in µs
 }
@@ -242,7 +242,7 @@ func (a *Ctl) Report(rp ReportRx) Sample {
 	return s
 }
 
-// shortBounds is the -shorteps bound per short block size, and without the short blocks' own
+// shortBounds is the short-target bound per short block size, and without the short blocks' own
 // correction, for when that has gone stale (adapt's shortTable.m and plain).
 type shortBounds struct{ m, plain [256]uint8 }
 
@@ -297,7 +297,7 @@ func (a *Ctl) Target(open int64) int {
 	return a.Cur
 }
 
-// ShortBound is the -shorteps bound for a short block of k data packets closed at t.
+// ShortBound is the short-target bound for a short block of k data packets closed at t.
 func (a *Ctl) ShortBound(k int, t int64) int {
 	if a.short == nil || k < 1 || k >= a.cfg.BK || t-a.shortAt > fm.ReportsLost.Microseconds() {
 		return 0
@@ -389,7 +389,7 @@ func (c *CtlRun) TargetAt(open, close int64) int {
 // close, as fecfwd's encoder does it: no parity if the target was 0 when it opened (for a
 // short block: and class reports don't give it its own); else
 // parityCount at the target read at close (stale by the open time), and for a short block at
-// least the -shorteps bound fresh at close. ok is false before the first report.
+// least the short-target bound fresh at close. ok is false before the first report.
 func (c *CtlRun) Block(k int, open, close int64) (m, bound int, noPar, ok bool) {
 	io, ic := c.at(open), c.at(close)
 	if io < 0 || ic < 0 {
@@ -443,7 +443,7 @@ type CtlCheck struct {
 
 // Validated says whether the replay reproduces the recording well enough to run what-ifs:
 // from Sync, at least share of reports' m, of recorded m changes, of block closes' m, and of
-// the closes where a -shorteps bound applies (either side above 0) agree. A run with no recorded
+// the closes where a short-target bound applies (either side above 0) agree. A run with no recorded
 // changes or no bounds passes those parts.
 func (c CtlCheck) Validated(share float64) bool {
 	ok := func(n, of int) bool { return float64(n) >= share*float64(of) }

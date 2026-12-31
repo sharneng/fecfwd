@@ -1,10 +1,10 @@
 package main
 
-// The new command line and config file (issue #94; design in issue #88). Not used yet: the next
-// PR makes start take its settings from here and removes the old options (settings.go).
+// The command line and config file (issue #94; design in issue #88).
 //
 //	parseCommand   arguments -> command: the values as given, and where
 //	command.load   reads the config file and validates -> config, which has the settings
+//	start          settings -> a running process (main.go)
 //
 // load can run again with the same command, which is what a reload needs (issue #95). Neither
 // opens sockets, looks up names or sets globals.
@@ -171,6 +171,9 @@ func init() {
 		notInFile[d.name] = "it is a debug switch: use -debug " + d.name + " on the command line"
 	}
 }
+
+// errHelp: -h was given.
+var errHelp = errors.New("help")
 
 // parseCommand reads the arguments after the program's name. Options can stand before and after
 // LOCAL and WIRE; after "--" there are only those two. It returns errHelp for -h.
@@ -360,9 +363,11 @@ func readConfig(file value) (map[string]value, error) {
 func parseConfig(name string, b []byte) (map[string]value, error) {
 	keys := map[string]value{}
 	text := strings.TrimPrefix(string(b), "\ufeff")
-	for i, line := range strings.Split(text, "\n") {
+	for i, full := range strings.Split(text, "\n") {
 		at := source{file: name, line: i + 1}
-		line = strings.TrimSpace(uncomment(line))
+		line := uncomment(full)
+		commented := len(line) < len(full)
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
@@ -381,6 +386,10 @@ func parseConfig(name string, b []byte) (map[string]value, error) {
 		}
 		if err := checkText(k, v); err != nil {
 			return nil, err
+		}
+		if commented && key == "obfs" && k.literal(v.text) {
+			// It may be a key with " #" in it, cut short: the other end would have another one.
+			return nil, v.errorf(key, "a key can't have a comment behind it; if the # is part of the key, use file:PATH")
 		}
 		keys[key] = v
 	}

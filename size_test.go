@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// withMaxPayload runs f with -maxpkt n, then restores the default.
+// withMaxPayload runs f with mtu n, then restores the default.
 func withMaxPayload(n int, f func()) {
 	setMaxPayload(n)
 	defer setMaxPayload(defaultMaxPayload)

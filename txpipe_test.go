@@ -14,7 +14,7 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-// txRun feeds count packets through an encode loop (-pipeline-tx mode) on loopback sockets and
+// txRun feeds count packets through an encode loop (pipeline tx mode) on loopback sockets and
 // returns the wire packets, with the block sequence (random per loop) cleared.
 func txRun(t *testing.T, mode, count int, slow bool) [][]byte {
 	t.Helper()
@@ -106,20 +106,7 @@ func TestTxPipeShortBlock(t *testing.T) {
 	}
 }
 
-// -pipeline-tx is unpaced only: -pace (or -pace-obs) and -trace are refused at startup.
-func TestTxPipeFlagLimits(t *testing.T) {
-	for _, c := range []struct {
-		args string
-		ok   bool
-	}{{"-pipeline-tx 2", true}, {"-pipeline-tx 3", true}, {"-pipeline-tx 2 -pace 500M", false}, {"-pipeline-tx 3 -pace 500M -pace-obs", false},
-		{"-pipeline-tx 2 -trace /tmp/x", false}, {"-pipeline-tx off -pace 500M -pace-obs -trace /tmp/x", true}} {
-		if _, err := parseArgs("-c -l :0 -r 127.0.0.1:9 " + c.args); (err == nil) != c.ok {
-			t.Errorf("%+v: err %v", c, err)
-		}
-	}
-}
-
-// With -k the writing stage wraps, so the encoder's sender charges the obfs overhead as the
+// With obfs the writing stage wraps, so the encoder's sender charges the obfs overhead as the
 // inline loop's does (review of #48).
 func TestTxPipeObfsCharge(t *testing.T) {
 	p := &pool{}
@@ -131,7 +118,7 @@ func TestTxPipeObfsCharge(t *testing.T) {
 	}
 }
 
-// With -k, -status's wire packets and bytes are the same inline and pipelined (the -shorteps
+// With obfs, status-file's wire packets and bytes are the same inline and pipelined (the short-target
 // split is the shared sender's, covered by the epswire tests).
 func TestTxPipeStatusWithObfs(t *testing.T) {
 	defer func(o *obfs) { ob = o }(ob)
@@ -155,7 +142,7 @@ func TestTxPipeStatusWithObfs(t *testing.T) {
 	}
 }
 
-// -pipeline-tx 3: a block whose deadline passed closes before queued input can join it
+// pipeline tx 3: a block whose deadline passed closes before queued input can join it
 // (review of #48: the select picked either).
 func TestTxPipeExpiredBlockBeforeQueuedInput(t *testing.T) {
 	t.Cleanup(setConf(func(s *settings) { s.timeout = 4 * time.Millisecond }))

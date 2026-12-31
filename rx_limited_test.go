@@ -139,7 +139,7 @@ func TestRxLimitedStatsLine(t *testing.T) {
 	}
 }
 
-// With -pipeline the decoder the stats line reads counts its limit in the same way.
+// With pipeline rx the decoder the stats line reads counts its limit in the same way.
 func TestRxLimitedPipeline(t *testing.T) {
 	for _, stages := range []int{2, 3} {
 		t.Run(fmt.Sprintf("stages%d", stages), func(t *testing.T) {

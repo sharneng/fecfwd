@@ -16,7 +16,7 @@ import (
 	"github.com/sharneng/fecfwd/internal/tracejoin"
 )
 
-// fectrace pace takes rates as fecfwd's -pace does (review of #28).
+// fectrace pace takes rates as fecfwd's key pace does (review of #28).
 func TestRateFlag(t *testing.T) {
 	for in, want := range map[string]float64{"500M": 500e6, "1.5G": 1.5e9, "800k": 800e3, "500000000": 500e6} {
 		fs := flag.NewFlagSet("pace", flag.ContinueOnError)

@@ -29,8 +29,8 @@ func uneven(p float64) channel {
 	}
 }
 
-// -steer (issue #82), encoder to controller and back: the data lost after repair averages the
-// target for random and uneven loss, where -target alone leaves far less of it at more parity.
+// steering (issue #82), encoder to controller and back: the data lost after repair averages the
+// target for random and uneven loss, where target alone leaves far less of it at more parity.
 func TestSteerClosedLoop(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")
@@ -76,7 +76,7 @@ func TestSteerClosedLoop(t *testing.T) {
 	}
 }
 
-// When loss goes from 2 to 15 %, m gets to what the model asks for as soon as without -steer, though
+// When loss goes from 2 to 15 %, m gets to what the model asks for as soon as without steering, though
 // it starts lower (within half a report interval, 0.05 s, on average). Both controllers see the same losses, packet by packet. A clean path goes to min.
 func TestSteerStep(t *testing.T) {
 	const goal, k, runs, stepAt = 0.01, 20, 100, 300_000
@@ -151,7 +151,7 @@ func TestSteerStep(t *testing.T) {
 }
 
 // Short blocks carry more parity than the target says: 100 blocks of one data packet and two
-// parity (-minpar 2) at target 4 are 300 shards. Two data packets lost of those 100 are twice a
+// parity (short-min 2) at target 4 are 300 shards. Two data packets lost of those 100 are twice a
 // 1 % target, so the correction goes up; at 20:4 they would pass for two of 250 (PR #83 review).
 func TestSteerShortBlockShare(t *testing.T) {
 	p := &pool{}
@@ -244,6 +244,6 @@ func TestSteerShareConcurrent(t *testing.T) {
 	b := newAdapt(20, 0, 25, 0.01)
 	b.countSent(20, 5)
 	if b.sent.Load() != 0 {
-		t.Error("counted without -steer")
+		t.Error("counted without steering")
 	}
 }

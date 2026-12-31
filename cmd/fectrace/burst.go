@@ -79,7 +79,7 @@ func printCheck(l *legRun) {
 			start = fmt.Sprintf("seeded at m %d; NEVER in step for %v", l.seed, time.Duration(c.Quiet)*time.Microsecond)
 		}
 	}
-	fmt.Printf("   controller replay (-f %s -target %s%% -minpar %d -shorteps %s%s; %s):\n", l.h.FEC, l.h.Target, l.cfg.MinPar, orDash(l.h.ShortEps), map[bool]string{true: " -steer"}[l.cfg.Steer], start)
+	fmt.Printf("   controller replay (fec %s, target %s%%%s, short-min %d, short-target %s; %s):\n", l.h.FEC, l.h.Target, map[bool]string{true: " on average"}[l.cfg.Steer], l.cfg.MinPar, orDash(l.h.ShortEps), start)
 	fmt.Print(peerMaxNote(l.r.PeerMax()))
 	ok := "VALIDATED"
 	if !c.Validated(validShare) {
@@ -88,7 +88,7 @@ func printCheck(l *legRun) {
 	fmt.Printf("     %s\n", ok)
 	fmt.Printf("     m after each report: %d of %d match (%s); KAdapt changes made at the same report: %d of %d (%s)\n",
 		c.ReportsMatch, c.Reports, pc(c.ReportsMatch, c.Reports), c.ChangesMatch, c.Changes, pc(c.ChangesMatch, c.Changes))
-	fmt.Printf("     block closes: m %d of %d (%s), -shorteps bound %d (%s); where a bound applies (either side above 0): %d of %d (%s)",
+	fmt.Printf("     block closes: m %d of %d (%s), short-target bound %d (%s); where a bound applies (either side above 0): %d of %d (%s)",
 		c.CloseM, c.Closes, pc(c.CloseM, c.Closes), c.CloseBound, pc(c.CloseBound, c.Closes), c.BoundMatch, c.BoundN, pc(c.BoundMatch, c.BoundN))
 	if c.FirstMismatch != 0 {
 		fmt.Printf("; mismatches from %s to %s", clock(c.FirstMismatch), clock(c.LastMismatch))
@@ -134,8 +134,8 @@ const (
 	fixedFeedNote = "fixed-feedback estimates: the recorded reports drive the controller, so better repair can't change later unrecovered counts or the burst floor"
 )
 
-// steerNote: why cap and target don't replay other settings on a leg sent with -steer.
-const steerNote = "sent with -steer, which sets parity by the loss left after repair: under the recorded loss another setting's parity would run to a limit"
+// steerNote: why cap and target don't replay other settings on a leg sent with a target on average.
+const steerNote = "sent with a target on average (without !), which sets parity by the loss left after repair: under the recorded loss another setting's parity would run to a limit"
 
 func pctF(a, b float64) string {
 	if b == 0 {

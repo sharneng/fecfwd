@@ -10,12 +10,12 @@ package main
 //	[7]   parity: m (parity packets in this block)
 //
 // A third type, tReport (7 bytes, shorter than the header), carries the receiver's loss
-// counters back to the sender for -f k:min:max; see adapt.go.
+// counters back to the sender for fec k:min:max; see adapt.go.
 //
 // Data packets go out at once, before their block is complete; nothing waits for FEC.
 // A block closes after k data packets or after the timeout, whichever comes first; then
 // its parity packets go out. A short block gets proportionally fewer parity packets, but at
-// least -minpar (see parityCount).
+// least short-min (see parityCount).
 //
 // The Reed-Solomon shard of a data packet is bytes [6:6+size] of its wire buffer: the
 // 2-byte length followed by the payload, zero-padded to the block's largest shard. So a
@@ -37,16 +37,16 @@ import (
 
 const (
 	hdrLen            = 8
-	defaultMaxPayload = 1500 // -maxpkt: largest plain UDP payload forwarded; larger ones are dropped
+	defaultMaxPayload = 1500 // mtu: largest plain UDP payload forwarded; larger ones are dropped
 	maxShards         = 255
 	// ringSize is how many blocks the decoder tracks (seen masks, for dups and staleness); a
-	// packet more than ringSize/2 blocks behind the newest is dropped as stale. With -f k:0 a
+	// packet more than ringSize/2 blocks behind the newest is dropped as stale. With fec k:0 a
 	// block is one packet, so this is also the reordering tolerance in packets: 2048, ~200 ms at
 	// 100 Mbit/s of 1300-byte packets (512 until v0.1.1 gave only 256). ~80 bytes a block.
 	ringSize   = 4096
 	holdBlocks = 64 // an incomplete block keeps its buffers until this many newer blocks exist
 	// Bound the decoder's packet buffers independently of the sequence window,
-	// including at large -maxpkt values. Free receive buffers have their own cap.
+	// including at large mtu values. Free receive buffers have their own cap.
 	receiveBufferBytes = 32 << 20
 	receiveCacheBytes  = 8 << 20
 	receiveRetireBytes = 8 << 20 // released by the decoder, but potentially still used by a writer
@@ -54,11 +54,11 @@ const (
 	tParity            = 0xF2
 )
 
-// sizes are the packet sizes that follow from -maxpkt:
+// sizes are the packet sizes that follow from mtu:
 //
 //	payload  plain payload, as WireGuard sends it
 //	inner    fecfwd packet: header + 2-byte length + payload (parity carries the length too)
-//	recv     longest inner packet received: inner, or a report if longer (a small -maxpkt;
+//	recv     longest inner packet received: inner, or a report if longer (a small mtu;
 //	         issue #62: every receiver takes both report types, whatever its data MTU)
 //	buf      per packet buffer: recv + worst-case obfuscation growth + 1, so wrap fits
 //	         and any datagram longer than the limits (or truncated to the buffer) shows as too long
@@ -87,7 +87,7 @@ type receiveBudget struct {
 
 // pool hands out packet buffers. Buffers given back with put() become reusable only
 // after release(), i.e. after the pending writes that may still point at them are done.
-// With a send queue (-pace), put stamps each buffer with mark, the number of packets queued
+// With a send queue (pace), put stamps each buffer with mark, the number of packets queued
 // so far, and releaseTo(n) frees only buffers stamped n or less: every packet that could point
 // at them has been sent. One pool per goroutine: no locking.
 type pool struct {
@@ -97,8 +97,8 @@ type pool struct {
 	maxFree     int // receive cache limit in buffers; zero means unrestricted
 	pending     []pend
 	mark        uint64
-	src         *spool // -pipeline: refill from this shared pool, in chunks (nil: allocate)
-	// -pipeline-tx: a released buffer goes to ret, not free: a packet the writing stage has yet
+	src         *spool // pipeline rx: refill from this shared pool, in chunks (nil: allocate)
+	// pipeline tx: a released buffer goes to ret, not free: a packet the writing stage has yet
 	// to send may point at it (the encoder hands ret on after the packets it has given up)
 	retire bool
 	ret    [][]byte
@@ -211,10 +211,10 @@ func noTable16(e reedsolomon.Encoder) bool {
 type encoder struct {
 	k, m   int    // block size; parity per k data packets (fixed, when a is nil)
 	bk     int    // size of the open block: k, or 1 when it gets no parity
-	minpar int    // -minpar: parity floor for a short block that gets parity (capped by max)
+	minpar int    // short-min: parity floor for a short block that gets parity (capped by max)
 	noPar  bool   // adaptive: the open block was opened at target 0, so it gets no parity
 	alone  bool   // ... or only if it closes short (adapt.shortAlone)
-	a      *adapt // -f k:min:max: chooses m per block; nil: fixed
+	a      *adapt // fec k:min:max: chooses m per block; nil: fixed
 	seq    uint32
 	n      int      // data packets in the open block
 	size   int      // largest shard so far (length prefix included)
@@ -224,8 +224,8 @@ type encoder struct {
 	now    func() time.Time // the clock (tests replace it)
 	cs     codecs
 	p      *pool
-	tr     *stream // -trace: block-close records (nil: off)
-	// emitEps, if set, emits the parity packets a block carries only because of -shorteps
+	tr     *stream // trace: block-close records (nil: off)
+	// emitEps, if set, emits the parity packets a block carries only because of short-target
 	// (issue #40), instead of the emit flush is given.
 	emitEps func([]byte)
 }
@@ -281,7 +281,7 @@ func (e *encoder) flush(emit func([]byte)) {
 	if k == 0 {
 		return
 	}
-	var m, bound, floor, base int // floor: a short block's parity without the -shorteps bound; base: parity without the -shorteps bound; packets j >= base are its extra (issue #40)
+	var m, bound, floor, base int // floor: a short block's parity without the short-target bound; base: parity without the short-target bound; packets j >= base are its extra (issue #40)
 	if e.a == nil {
 		m = parityCount(e.m, k, e.k, e.minpar, e.m)
 	} else {
@@ -295,7 +295,7 @@ func (e *encoder) flush(emit func([]byte)) {
 		m = parityCount(t, k, e.bk, e.minpar, e.a.max)
 		floor = m
 		if t > 0 && k < e.bk && e.a.eps > 0 {
-			// -shorteps (issue #31): at least mε(k), from a report fresh at close. t stays as
+			// short-target (issue #31): at least mε(k), from a report fresh at close. t stays as
 			// above: the current target, judged stale by the open time.
 			bound = e.a.shortBound(k, e.now())
 			base = m
@@ -307,7 +307,7 @@ func (e *encoder) flush(emit func([]byte)) {
 			m = max(1, min(e.minpar, e.a.max))
 			floor = m
 			bound = s.bound(k, now)
-			m = max(m, bound) // base stays 0: all of it is there for -shorteps
+			m = max(m, bound) // base stays 0: all of it is there for short-target
 		}
 	}
 	if bound <= base {
@@ -352,7 +352,7 @@ func (e *encoder) flush(emit func([]byte)) {
 		}
 	}
 	if e.tr != nil && (e.a != nil || e.m > 0) {
-		// With fixed -f k:0 every block is one data packet: no record needed.
+		// With fixed fec k:0 every block is one data packet: no record needed.
 		e.tr.rec(&tf.Record{Kind: tf.KBlockClose, Seq: e.seq, Idx: byte(k), H0: byte(m), H1: byte(bound)}, trc.now())
 	}
 	for i := 0; i < k; i++ {
@@ -591,7 +591,7 @@ func (d *decoder) discard() {
 	d.cs.clear()
 }
 
-// dropAll lets go of every buffer the decoder holds (-pipeline's reclaim, after stop).
+// dropAll lets go of every buffer the decoder holds (pipeline rx's reclaim, after stop).
 func (d *decoder) dropAll() {
 	for i := range d.ring {
 		d.drop(&d.ring[i])
