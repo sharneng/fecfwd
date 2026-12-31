@@ -51,6 +51,8 @@ func main() {
 		report(args)
 	case "reports":
 		reports(args)
+	case "settings":
+		settings(args)
 	case "now":
 		fmt.Println(time.Now().UnixNano()) // the container's clock, for action times
 	default:
@@ -59,7 +61,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: abtool flow-server|flow-client|attack|sample|report|reports [flags]")
+	fmt.Fprintln(os.Stderr, "usage: abtool flow-server|flow-client|attack|sample|report|reports|settings|now [flags]")
 	os.Exit(2)
 }
 
@@ -279,13 +281,13 @@ func (b *bitset) testSet(i uint64) bool {
 //
 //	garbage    random bytes from one of a few fixed sockets
 //	new        from a fresh source address: a new port, cycling over the -ips addresses. In UDP
-//	           mode a well-formed data frame (with the right -k), so each one asks the hub for a
+//	           mode a well-formed data frame (with the right obfs key), so each one asks the hub for a
 //	           session; in TUN mode a masked FT01 handshake initiation with random contents
 //	odd        passes the first check but is inconsistent. UDP mode: parity frames whose k, m and
 //	           index change for one block, and data frames with sequence numbers far apart.
 //	           TUN mode: masked FT01 data frames with random session IDs, counters and tags
 //
-// The attacker knows the obfuscation key (-k, or -kpsk for TUN's "-k -"), the worst case.
+// The attacker knows the obfuscation key (-k, or -kpsk for a TUN link's default key), the worst case.
 func attack(args []string) {
 	fs := flag.NewFlagSet("attack", flag.ExitOnError)
 	raddr := fs.String("r", "", "hub address")

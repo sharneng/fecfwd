@@ -1,8 +1,9 @@
 package main
 
 // reports compares, run by run, the two labels of ab.sh's reports-<profile> scenarios (issue #93):
-// "leave", where each end leaves the long loss runs out of its loss reports, and "all"
-// (-peer-max 0), where it reports them. Both runs of a pair have the same netem seed.
+// "leave", where each end leaves the long loss runs out of its loss reports, and "all", where it
+// reports them (-peer-max 0, in the builds between v0.4.1 and the new command line). Both runs of a
+// pair have the same netem seed.
 //
 // Everything it shows is counted in full, whatever the reports left out: what the flow's receiver
 // missed, the receiving decoder's wire counters, and the parity the sender counted.

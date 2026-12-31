@@ -115,6 +115,9 @@ func report(args []string) {
 	default:
 		fmt.Fprintf(w, "Runs planned: %d (MODE=%s defaults); found: %d.\n\n", pl.total, pl.mode, found)
 	}
+	if t := optionTable(all); t != "" {
+		fmt.Fprintln(w, t)
+	}
 	fmt.Fprintf(w, "Checks: %d pass, %d FAIL, %d INCOMPLETE.\n\n", count["pass"], count["fail"], count["incomplete"])
 	fmt.Fprintln(w, "Each figure is the median over runs, with [min–max] when there is more than one run. h/s: hub/spoke.")
 	fmt.Fprintln(w, "unrecovered and rebuilt are the spoke's (the downstream direction, which carries the parity), in percent of the data packets it should have delivered (delivered + rebuilt + unrecovered); lost is in percent of the wire packets (data and parity) it expected, a diagnostic. resume: from the restart or redial to the first delivery after it.")
@@ -259,6 +262,42 @@ func load(dir string) map[string]map[string]map[string][]run {
 		all[sc][cs][lb] = append(all[sc][cs][lb], readRun(rd))
 	}
 	return all
+}
+
+// optionTable lists which option form (old: up to v0.4.1, new) each label's hub and spoke took, their
+// options and the settings in effect; labels with the same ones share a row. It is empty for results
+// from before issue #94, whose meta doesn't say.
+func optionTable(all map[string]map[string]map[string][]run) string {
+	rows := map[string]map[string]bool{} // the row's text around the labels
+	for _, cases := range all {
+		for _, labels := range cases {
+			for lb, rs := range labels {
+				for _, r := range rs {
+					for _, side := range []string{"hub", "spoke"} {
+						f := r.meta[side+"_form"]
+						if f == "" {
+							continue
+						}
+						k := fmt.Sprintf("| %s | %s | %s (%s) | `%s` | %s | ", r.meta["leg"], side, r.meta[side], f,
+							strings.Join(strings.Fields(r.meta[side+"_flags"]), " "), cmp.Or(r.meta[side+"_settings"], "?"))
+						if rows[k] == nil {
+							rows[k] = map[string]bool{}
+						}
+						rows[k][lb] = true
+					}
+				}
+			}
+		}
+	}
+	if len(rows) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("| leg | side | version (option form) | options | settings in effect | labels |\n|---|---|---|---|---|---|\n")
+	for _, k := range sortedKeys(rows) {
+		b.WriteString(k + strings.Join(sortedKeys(rows[k]), ", ") + " |\n")
+	}
+	return b.String()
 }
 
 func readRun(rd string) run {
@@ -766,7 +805,7 @@ func limitsOK(miss *evidence, fails *[]string, rs []run, who string, need, check
 // mixedVerdict checks a mixed-version run: the transfer works, and the reports behave as the
 // README says: each side takes the other's. A is v0.4.0 or later. In an -opt run it tells B its k,
 // and B adds its class reports. An A from before those counts them as bad over TUN, at most one
-// per report; in UDP mode with -k the unwrap rejects them, and bad stays 0.
+// per report; in UDP mode with obfs the unwrap rejects them, and bad stays 0.
 func mixedVerdict(pl plan, cs, lb string, rs []run) string {
 	var miss evidence
 	miss.runsOK(pl, "mixed", cs, lb, rs)
@@ -777,6 +816,8 @@ func mixedVerdict(pl plan, cs, lb string, rs []run) string {
 	}
 	opt := strings.HasSuffix(lb, "-opt")
 	tun := !udpCase(cs)
+	// where A sees a class report it doesn't know: not in UDP mode with obfs, which drops it unread
+	seen := func(r run) bool { return tun || strings.Contains(r.meta["hub_settings"], "obfs=off") }
 	// the B end's limit counters, as in an A/B case; the session counters only on a B hub in UDP mode
 	sess := bEnd == "hub" && !tun
 	limitsOK(&miss, &fails, rs, "B "+bEnd, []string{bEnd}, []string{bEnd}, sess, sess)
@@ -790,7 +831,7 @@ func mixedVerdict(pl plan, cs, lb string, rs []run) string {
 	case !allRuns(rs, func(r run) bool { return aSide("reports")(r) > 0 }):
 		fails = append(fails, "A side: reports not taken")
 	case !allRuns(rs, func(r run) bool {
-		return aSide("bad")(r) == 0 || opt && tun && aSide("bad")(r) <= 1.05*aSide("reports")(r)+5
+		return aSide("bad")(r) == 0 || opt && seen(r) && aSide("bad")(r) <= 1.05*aSide("reports")(r)+5
 	}):
 		fails = append(fails, "A side: bad packets")
 	}

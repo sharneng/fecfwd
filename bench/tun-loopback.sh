@@ -1,11 +1,10 @@
 #!/bin/sh
-# Local isolated Linux integration. Usage: bench/tun-loopback.sh LINUX_BINARY IMAGE [CLIENT_BINARY]
-# CLIENT_BINARY: another build for the client end, e.g. an older one (default: the same).
+# Local isolated Linux integration. Usage: bench/tun-loopback.sh LINUX_BINARY IMAGE
+# (bench/ab.sh's mixed scenario runs two versions together.)
 # IMAGE must contain iproute2, ping, and python3, and /dev/net/tun must be available.
 set -eu
 binary=$(realpath "$1")
 image=$2
-client_binary=$(realpath "${3:-$1}")
 tmp=$(mktemp -d)
 name="fec-tun-test-$$"
 server="$name-s"
@@ -17,8 +16,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 umask 077
-cp "$binary" "$tmp/fecfwd-s"
-cp "$client_binary" "$tmp/fecfwd-c"
+cp "$binary" "$tmp/fecfwd"
 for peer in s c; do
     openssl genpkey -algorithm X25519 -out "$tmp/$peer.pem"
     openssl pkey -in "$tmp/$peer.pem" -outform DER | tail -c 32 > "$tmp/$peer.private"
@@ -26,14 +24,15 @@ for peer in s c; do
 done
 openssl rand 32 > "$tmp/psk"
 docker network create --internal "$name" >/dev/null
-for case in "gmac 2 off" "gcm 3 off" "gcm 2 3" "poly1305 2 off" "chacha20poly1305 2 3"; do
+for case in "gmac 2 1" "gcm 3 1" "gcm 2 3" "poly1305 2 1" "chacha20poly1305 2 3"; do
     set -- $case
     mode=$1
     rx=$2
     tx=$3
     echo "TUN $mode RX=$rx TX=$tx"
     for side in "$server" "$client"; do
-        docker run -d --name "$side" --network "$name" --cap-add NET_ADMIN --device /dev/net/tun             --mount "type=bind,source=$tmp,target=/test" "$image" sleep 300 >/dev/null
+        docker run -d --name "$side" --network "$name" --cap-add NET_ADMIN --device /dev/net/tun \
+            --mount "type=bind,source=$tmp,target=/test" "$image" sleep 300 >/dev/null
         docker exec "$side" ip tuntap add dev fec0 mode tun
         docker exec "$side" ip link set fec0 mtu 1340 up
     done
@@ -42,11 +41,16 @@ for case in "gmac 2 off" "gcm 3 off" "gcm 2 3" "poly1305 2 off" "chacha20poly130
     docker exec "$client" ip addr add 10.91.0.3/24 dev fec0
     server_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$server")
     extra=""
-    if [ "$tx" = off ]; then
-        extra="-pace 100M -pace-obs -trace /test/trace-$mode"
+    if [ "$tx" = 1 ]; then
+        extra="-o pace=100M:100ms -debug pace-obs -o trace=bench:/test/trace-$mode"
     fi
-    docker exec -d "$server" sh -c "exec /test/fecfwd-s -s -tun fec0 -maxpkt 1340 -l :41000         -tun-private-key /test/s.private -tun-peer-key /test/c.public -tun-auth-keyfile /test/psk         -tun-allow-src 10.91.0.2/32 -tun-auth-alg $mode -pipeline $rx -pipeline-tx $tx         -wire-gso -f 20:10 -stats 1s -tun-wire-trace /test/$mode-$tx-wire.csv $extra >/test/$mode-$tx-server.log 2>&1"
-    docker exec -d "$client" sh -c "exec /test/fecfwd-c -c -tun fec0 -maxpkt 1340 -l :0 -r $server_ip:41000         -tun-private-key /test/c.private -tun-peer-key /test/s.public -tun-auth-keyfile /test/psk         -tun-auth-alg $mode -pipeline $rx -pipeline-tx $tx -wire-gso -f 20:10 -stats 1s         >/test/$mode-$tx-client.log 2>&1"
+    common="-o cipher=$mode -o psk=file:/test/psk -o pipeline=$tx/$rx -o gso=64/ -f 20:10 -log-interval 1s"
+    docker exec -d "$server" sh -c "exec /test/fecfwd -s $common $extra \
+        -o private-key=file:/test/s.private -o peer-key=file:/test/c.public -o tun-allow=10.91.0.2/32 \
+        tun:fec0 :41000 >/test/$mode-$tx-server.log 2>&1"
+    docker exec -d "$client" sh -c "exec /test/fecfwd $common \
+        -o private-key=file:/test/c.private -o peer-key=file:/test/s.public \
+        tun:fec0 $server_ip:41000 >/test/$mode-$tx-client.log 2>&1"
     if ! docker exec "$client" ping -I 10.91.0.2 -c 10 -i 0.2 -W 1 10.91.0.1; then
         cat "$tmp/$mode-$tx-server.log" "$tmp/$mode-$tx-client.log"
         exit 1
@@ -91,8 +95,14 @@ print("UDP and 1 MiB TCP echo passed")
     docker exec "$server" pkill -TERM fecfwd || true
     docker exec "$client" pkill -TERM fecfwd || true
     sleep 1
-    grep -q '^tx,.*data,.*sent$' "$tmp/$mode-$tx-wire.csv"
-    grep -q '^rx,.*data,.*accepted$' "$tmp/$mode-$tx-wire.csv"
+    # Both ends sent and took authenticated packets, and nothing was refused.
+    for end in server client; do
+        line=$(grep 'wiretx' "$tmp/$mode-$tx-$end.log" | tail -n 1)
+        echo "$line" | grep -Eq ' badsize 0 badseq 0 .* badtag 0 badsession 0 badhandshakemac 0 .* wiretx [1-9][0-9]*/.* wirerx [1-9]' || {
+            echo "$end: wrong counters: $line" >&2
+            exit 1
+        }
+    done
     tail -n 2 "$tmp/$mode-$tx-server.log"
     tail -n 2 "$tmp/$mode-$tx-client.log"
     docker rm -f "$server" "$client" >/dev/null
