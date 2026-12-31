@@ -39,8 +39,13 @@ SOAK_LABELS=${SOAK_LABELS:-"A B"}
 RATE=${RATE:-50}                    # Mbit/s of the UDP flow
 FLOW_BURST=${FLOW_BURST:-1}         # packets back to back (overflow profile: OVERFLOW_BURST)
 OVERFLOW_BURST=${OVERFLOW_BURST:-48}   # tuned on v0.3.0: about 3 % loss over TUN, with holes of 64+ packets
+SPIKE=${SPIKE:-200}                 # spikes, night-spikes, day-spikes: this many packets back to back once a second as well, which overflows the bottleneck in one long run
 STREAMS=${STREAMS:-4}               # parallel TCP streams
 ATTACK_PPS=${ATTACK_PPS:-2000}
+OLD_OPTS=${OLD_OPTS:--report-target} # mixed, -opt: report options of the old side
+BIDI_UP=${BIDI_UP:-"-f 20:0:10 -minpar 2 -target 1 -shorteps 1"} # tun-bidi: the spoke sends parity too
+REPORTS_HUB=${REPORTS_HUB:-}; REPORTS_SPOKE=${REPORTS_SPOKE:-} # reports-*: more flags for both labels
+NET=${NET:-10.73.0}                # the containers' /24: runs side by side need different ones
 TUN_MTU=${TUN_MTU:-1384}            # production with -k: 1402 - 18
 OUT=${OUT:-$repo/bench/out/ab-$(date +%Y%m%d-%H%M%S)}
 
@@ -61,17 +66,17 @@ SPOKE_FLAGS=${SPOKE_FLAGS:-"-c -f 20:0 -pipeline 2"}
 COMMON_FLAGS=${COMMON_FLAGS:-"-stats 1s"}
 UDP_KEY=${UDP_KEY:-ab-harness-key}  # UDP mode: -k UDP_KEY; TUN mode: -k - (derived from the PSK)
 TUN_HUB="-tun fec0 -maxpkt $TUN_MTU -l :41000 -tun-private-key /out/keys/s.private -tun-peer-key /out/keys/c.public -tun-auth-keyfile /out/keys/psk -tun-auth-alg gcm -tun-allow-src 10.91.0.2/32 -k -"
-TUN_SPOKE="-tun fec0 -maxpkt $TUN_MTU -l :0 -r 10.73.0.10:41000 -tun-private-key /out/keys/c.private -tun-peer-key /out/keys/s.public -tun-auth-keyfile /out/keys/psk -tun-auth-alg gcm -k -"
+TUN_SPOKE="-tun fec0 -maxpkt $TUN_MTU -l :0 -r $NET.10:41000 -tun-private-key /out/keys/c.private -tun-peer-key /out/keys/s.public -tun-auth-keyfile /out/keys/psk -tun-auth-alg gcm -k -"
 UDP_HUB="-l :41000 -r 127.0.0.1:5301 -k $UDP_KEY"
-UDP_SPOKE="-l 127.0.0.1:5301 -r 10.73.0.10:41000 -k $UDP_KEY"
+UDP_SPOKE="-l 127.0.0.1:5301 -r $NET.10:41000 -k $UDP_KEY"
 
 # ---- addresses ----
-NET_SUBNET=10.73.0.0/24
-HUB_IP=10.73.0.10
-SPOKE_IP=10.73.0.20
-SPOKE_IP2=10.73.0.21 # redial source
-ATTACK_IP=10.73.0.30
-ATTACK_ALIASES=$(for i in $(seq 100 131); do printf '10.73.0.%d,' "$i"; done)
+NET_SUBNET=$NET.0/24
+HUB_IP=$NET.10
+SPOKE_IP=$NET.20
+SPOKE_IP2=$NET.21 # redial source
+ATTACK_IP=$NET.30
+ATTACK_ALIASES=$(for i in $(seq 100 131); do printf '%s.%d,' "$NET" "$i"; done)
 ATTACK_ALIASES=${ATTACK_ALIASES%,}
 
 if [ $# -ne 2 ]; then
@@ -152,9 +157,9 @@ x() { docker exec "$@"; }
 netem_of() {
     case $1 in
     clean) echo "$NETEM_CLEAN" ;;
-    night-bad) echo "$NETEM_NIGHT_BAD" ;;
-    day) echo "$NETEM_DAY" ;;
-    overflow) echo "$NETEM_OVERFLOW" ;;
+    night-bad | night-spikes) echo "$NETEM_NIGHT_BAD" ;;
+    day | day-spikes) echo "$NETEM_DAY" ;;
+    overflow | spikes) echo "$NETEM_OVERFLOW" ;;
     *) echo "unknown profile $1" >&2; exit 1 ;;
     esac
 }
@@ -167,13 +172,19 @@ profile() {
         x "$hub" tc qdisc change dev eth0 root handle 1: netem limit 100000 $(netem_of "$1") seed "$seed"
         return
     fi
-    x "$hub" tc qdisc del dev eth0 root 2>/dev/null || true
+    profile_on "$hub" "$1" "$seed"
+}
+
+# profile_on CONTAINER NAME SEED: what CONTAINER sends goes through profile NAME.
+profile_on() {
+    x "$1" tc qdisc del dev eth0 root 2>/dev/null || true
     # shellcheck disable=SC2046
-    x "$hub" tc qdisc replace dev eth0 root handle 1: netem limit 100000 $(netem_of "$1") seed "$seed"
-    if [ "$1" = overflow ]; then
+    x "$1" tc qdisc replace dev eth0 root handle 1: netem limit 100000 $(netem_of "$2") seed "$3"
+    case $2 in
+    overflow | *spikes)
         # shellcheck disable=SC2086
-        x "$hub" tc qdisc add dev eth0 parent 1:1 handle 10: tbf $TBF_OVERFLOW
-    fi
+        x "$1" tc qdisc add dev eth0 parent 1:1 handle 10: tbf $TBF_OVERFLOW ;;
+    esac
 }
 
 # start SIDE BIN IDX DIR FLAGS...: run fecfwd in SIDE's container, log to DIR/<side>.<idx>.log
@@ -207,7 +218,8 @@ tun_up() {
 mark() { echo "action_at_ns=$(x "$spoke" /out/bin/abtool now)" >>"$1/meta"; }
 
 # run_case SCENARIO CASE LABEL HUBBIN SPOKEBIN RUN PROFILE [ACTION] [HUB_EXTRA] [SPOKE_EXTRA]
-# CASE is LEG-TRAFFIC: tun-tcp, tun-udp, udp-udp, with an optional prefix (hub-, spoke-).
+# CASE is LEG-TRAFFIC: tun-tcp, tun-udp, udp-udp, tun-bidi, with an optional prefix (hub-, spoke-).
+# bidi is a UDP flow each way, both through PROFILE.
 run_case() {
     local sc=$1 cs=$2 lb=$3 hb=$4 sb=$5 n=$6 prof=$7 action=${8:-} hx=${9:-} sx=${10:-}
     local lt=${cs#hub-}
@@ -222,11 +234,15 @@ run_case() {
     hd=$OUT/$sc/$cs/$lb/run$n
     mkdir -p "$hd"
     local burst=$FLOW_BURST
-    [ "$prof" = overflow ] && burst=$OVERFLOW_BURST
+    case $prof in
+    overflow) burst=$OVERFLOW_BURST ;;
+    *spikes) burst="$burst -spike $SPIKE" ;;
+    esac
     printf '%s %-16s %-14s run %s ... ' "$sc" "$cs" "$lb" "$n"
     seed=$((NETEM_SEED + n)) # the same loss sequence for A and B in a run
     reset
     profile "$prof"
+    [ "$traffic" = bidi ] && profile_on "$spoke" "$prof" $((seed + 1000))
     local hf sf iv=1
     [ "$sc" = soak ] && iv=60
     if [ "$leg" = tun ]; then
@@ -276,6 +292,9 @@ EOF
     else
         x -d "$hub" sh -c "exec /out/bin/abtool flow-server -l $srv:5301 -rate $RATE -burst $burst 2>$d/flow-server.log"
     fi
+    if [ "$traffic" = bidi ]; then
+        x -d "$spoke" sh -c "exec /out/bin/abtool flow-server -l 10.91.0.2:5302 -rate $RATE -burst $burst 2>$d/flow-server-up.log"
+    fi
     sleep 0.5
     local tpid
     echo "traffic_start_ns=$(x "$spoke" /out/bin/abtool now)" >>"$hd/meta"
@@ -290,6 +309,9 @@ EOF
           echo $st >"$hd/traffic.status"; } &
     fi
     tpid=$!
+    if [ "$traffic" = bidi ]; then
+        x -d "$hub" sh -c "exec timeout $((dur + 60)) /out/bin/abtool flow-client -r 10.91.0.2:5302 -t ${dur}s -o $d/traffic-up.json 2>$d/traffic-up.err"
+    fi
     case $action in
     restart-hub)
         sleep $((dur / 2)); mark "$hd"; stopfec "$hub"; start "$hub" "$hb" 1 "$d" "$hf" ;;
@@ -359,12 +381,26 @@ for sc in $SCENARIOS; do
                 for lb in A B; do run_case churn $cs $lb $lb $lb "$n" clean churn; done
             done ;;
         mixed)
-            # -report-target on the main (B) side; a v0.3.0 peer is expected to count its reports as bad
+            # -opt: the old side (A) with its own report options
             for cs in tun-tcp udp-udp; do
                 run_case mixed $cs hubA-spokeB A B "$n" "$BASE"
                 run_case mixed $cs hubB-spokeA B A "$n" "$BASE"
-                run_case mixed $cs hubA-spokeB-rt A B "$n" "$BASE" "" "" "-report-target"
-                run_case mixed $cs hubB-spokeA-rt B A "$n" "$BASE" "" "-report-target" ""
+                run_case mixed $cs hubA-spokeB-opt A B "$n" "$BASE" "" "$OLD_OPTS" ""
+                run_case mixed $cs hubB-spokeA-opt B A "$n" "$BASE" "" "" "$OLD_OPTS"
+            done ;;
+        reports-*)
+            # Issue #93, not in the default matrix: build B at both ends, with long loss runs left
+            # out of the reports, and with all loss reported. The order alternates.
+            local lbs="leave all"
+            [ $((n % 2)) = 0 ] && lbs="all leave"
+            for lb in $lbs; do
+                local px=""
+                [ $lb = all ] && px="-peer-max 0"
+                for cs in tun-bidi tun-udp; do
+                    local ux=""
+                    [ $cs = tun-bidi ] && ux="$BIDI_UP"
+                    run_case "$sc" $cs $lb B B "$n" "${sc#reports-}" "" "$px $REPORTS_HUB -status /out/$sc/$cs/$lb/run$n/hub.status" "$px $ux $REPORTS_SPOKE -status /out/$sc/$cs/$lb/run$n/spoke.status"
+                done
             done ;;
         soak)
             for lb in $SOAK_LABELS; do run_case soak "$SOAK_CASE" $lb $lb $lb 1 "$BASE"; done ;;

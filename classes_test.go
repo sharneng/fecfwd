@@ -19,8 +19,8 @@ type classLoop struct {
 	gap   func() time.Duration // time to the next block
 	ch    channel
 	steer bool
-	cls   int // -report-classes at the receiver
-	// -peer-max there, and whether the last packet was lost in a long run: blocks with such a
+	cls   int // the k that the receiver knows, 0: none
+	// The max it knows, and whether the last packet was lost in a long run: blocks with such a
 	// packet are left out of fullLost and shortFailed
 	peerMax int
 	inRun   func() bool
@@ -39,7 +39,7 @@ type classResult struct {
 func (l classLoop) run(t *testing.T, goal, eps float64) (r classResult) {
 	const k, hi, minpar, seq0 = 20, 25, 2, 7
 	defer setConf(func(s *settings) {
-		s.steer, s.target, s.reportClasses, s.minPar = l.steer, 100*goal, l.cls, minpar
+		s.steer, s.target, s.minPar = l.steer, 100*goal, minpar
 	})()
 	c := &clock{time.Unix(1e9, 0)}
 	ep, dp := &pool{}, &pool{}
@@ -48,7 +48,7 @@ func (l classLoop) run(t *testing.T, goal, eps float64) (r classResult) {
 	e := newEncoder(k, hi, seq0, ep, a)
 	e.now, e.minpar = c.now, minpar
 	d := newDecoder(dp)
-	d.rep = newLossReport(l.peerMax)
+	d.rep, d.cls = newLossReport(l.peerMax), newClassCount(l.cls)
 	// Simulated minutes take seconds, and codecs are built within a budget per second: lift it, and
 	// count what is built.
 	d.cs.build = newWorkBudget(1e9, 1<<61)
@@ -285,9 +285,9 @@ func TestSteerClasses(t *testing.T) {
 
 // A receiver's class counters: by size, what can't be told apart, and packets that arrive late.
 func TestClassCount(t *testing.T) {
-	t.Cleanup(setConf(func(s *settings) { s.reportClasses = 4 }))
 	p := &pool{}
 	d := newDecoder(p)
+	d.cls = newClassCount(4)
 	send := func(typ byte, seq uint32, idx, k, m int) {
 		b := p.get()
 		b[0], b[5] = typ, byte(idx)
@@ -403,7 +403,6 @@ func TestClassesFallback(t *testing.T) {
 // and a hub restart ends the old hub's.
 func TestClassReportTun(t *testing.T) {
 	defer func(a *tunTransport) { tunAuth = a }(tunAuth)
-	t.Cleanup(setConf(func(s *settings) { s.reportClasses = 20 }))
 	for _, withK := range []bool{false, true} {
 		freshPeer(t)
 		p := newTunObfsPeers(t, tunGCM)
@@ -448,7 +447,8 @@ func TestClassReportTun(t *testing.T) {
 		if s, ok := a.classes.Take(now); !ok || s.FullData != 20 {
 			t.Fatalf("-k %v: after a restart %+v, %v", withK, s, ok)
 		}
-		// Up: a data packet makes the client report.
+		// Up: a data packet makes the client report, with its classes once it knows the hub's k.
+		send(metaReport(1, 0, 0, 3, 20, 25, p.s.instance^0xFF, 1), now)
 		up.packets = nil
 		send(pipeWire(1, -1)[0], now)
 		x.rw.flush()

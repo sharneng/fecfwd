@@ -112,6 +112,11 @@ type stream struct {
 	rotate    bool // start a new segment at the next record (the writer failed this one)
 	closed    bool
 
+	// RX streams: the limit on the long loss runs that the reports leave out (peerlink.go), and how
+	// often it changed. said is the latter as far as the current file tells.
+	limit         int
+	limitN, saidN uint32
+
 	// -pace-obs (issue #44), TX streams only: the stream holds exact pace observations, and a new
 	// part's base is never later than one still pending. fence is the earliest trace-clock time
 	// (µs) the encode loop may yet record, fenceNone when nothing is pending: the loop publishes
@@ -189,9 +194,6 @@ func (t *tracer) newStream(role, kind, local, remote string, session uint64) *st
 	if conf.shortEps > 0 {
 		s.hdr.ShortEps = fmt.Sprint(conf.shortEps)
 	}
-	if kind == "rx" {
-		s.hdr.PeerMax = conf.peerMax
-	}
 	if kind == "tx" && conf.paceObs && conf.pace != nil {
 		c := conf.pace
 		s.obs = true
@@ -215,6 +217,10 @@ func (s *stream) newSegment(now int64) {
 	h := s.hdr
 	h.Part = s.part
 	s.part++
+	if h.Stream == "rx" {
+		h.Learned = &tf.LearnedMax{Max: s.limit, Changes: s.limitN}
+		s.saidN = s.limitN
+	}
 	h.BaseMonoUS = now
 	h.BaseWallNS = s.tr.t0.Add(time.Duration(now) * time.Microsecond).UnixNano()
 	s.seg = &segment{hdr: h, baseUS: now}
@@ -249,10 +255,10 @@ func (s *stream) rec(r *tf.Record, now int64) {
 }
 
 // fastRel says whether a record at µs now can go straight into the current chunk (nothing to
-// rotate, end or start first: no gap, suspension, close or full chunk), and its time relative
+// rotate, end or start first: no gap, limit change, suspension, close or full chunk), and its time relative
 // to the file. Called with s.mu held. recLocked handles every other case.
 func (s *stream) fastRel(now int64) (uint32, bool) {
-	if s.ch == nil || s.rotate || s.susp || s.gapN != 0 || s.closed || s.tr.suspended.Load() != 0 {
+	if s.ch == nil || s.rotate || s.susp || s.gapN != 0 || s.saidN != s.limitN || s.closed || s.tr.suspended.Load() != 0 {
 		return 0, false
 	}
 	d := now - s.seg.baseUS
@@ -325,7 +331,17 @@ func (s *stream) put(r *tf.Record, at int64) bool {
 			g := tf.HoleRecord(tf.EvGap, s.gapN, s.gapStart, at, at)
 			s.gapN = 0
 			s.write(&g, at)
+		case s.saidN != s.limitN:
+			e := peerMaxRecord(s.limit, s.limitN)
+			s.saidN = s.limitN
+			s.write(&e, at)
+			if r == nil {
+				return true
+			}
 		default:
+			if r == nil {
+				return true
+			}
 			s.write(r, at)
 			return true
 		}
@@ -346,6 +362,27 @@ func (s *stream) writeRel(r *tf.Record, rel uint32) {
 	c.n += tf.RecordLen
 	if c.n+tf.RecordLen > len(c.buf) {
 		s.submit(false)
+	}
+}
+
+// peerMax records at µs now that the reports leave out loss runs over twice max from here on (0:
+// none). If it can't be written now, the next record that can be brings it.
+func (s *stream) peerMax(max int, now int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.limit == max {
+		return
+	}
+	s.limit = max
+	s.limitN++
+	if s.seg == nil || s.closed || s.susp || s.rotate || now-s.seg.baseUS >= traceRotateAt || s.tr.suspended.Load() != 0 {
+		return // the next record starts a file, or resumes: that says it
+	}
+	if !s.put(nil, now) {
+		s.dropped++
 	}
 }
 

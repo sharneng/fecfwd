@@ -385,21 +385,22 @@ func parityCount(t, k, bk, n, mmax int) int {
 // ---------------------------------------------------------------- decoder
 
 type block struct {
-	seq     uint32
-	used    bool
-	done    bool // all data delivered (received or rebuilt)
-	evicted bool // left incomplete too long, or its repair failed: its buffers were dropped
-	acct    bool // accounted for loss: indices < acctN were charged as lost unless seen,
-	acctN   int  // data indices < acctK as unrecovered unless seen or done
-	acctK   int
-	class   byte // the class it was accounted in (classes.go)
-	left    int  // its data packets still charged as lost
-	k, m    int  // known once a parity packet arrives
-	size    int
-	got     int
-	seen    [4]uint64    // indices received, by the header's 1-byte index
-	deliv   [4]uint64    // data indices delivered, received or rebuilt
-	bufs    *[256][]byte // received buffers; only while the block is open (nil otherwise)
+	seq      uint32
+	used     bool
+	done     bool // all data delivered (received or rebuilt)
+	evicted  bool // left incomplete too long, or its repair failed: its buffers were dropped
+	acct     bool // accounted for loss: indices < acctN were charged as lost unless seen,
+	acctN    int  // data indices < acctK as unrecovered unless seen or done
+	acctK    int
+	class    byte   // the class it was accounted in (classes.go)
+	left     int    // its data packets still charged as lost
+	classGen uint32 // classCount.gen it was counted in
+	k, m     int    // known once a parity packet arrives
+	size     int
+	got      int
+	seen     [4]uint64    // indices received, by the header's 1-byte index
+	deliv    [4]uint64    // data indices delivered, received or rebuilt
+	bufs     *[256][]byte // received buffers; only while the block is open (nil otherwise)
 }
 
 func (b *block) has(i int) bool { return b.seen[i>>6]&(1<<(i&63)) != 0 }
@@ -432,8 +433,9 @@ type decoder struct {
 	expected, lost, unrecovered, late uint64
 	lateData                          uint64 // late data packets of blocks not rebuilt: unrecovered, net
 	runs                              runTracker
-	rep                               lossReport // what the reports carry with -peer-max
-	cls                               classCount // -report-classes
+	rep                               lossReport // what the reports carry
+	cls                               classCount // and the class reports
+	peer                              peerLink   // the peer's k and max, which both go by
 }
 
 // dcount is a snapshot of decoder counters, summed over a server's sessions.
@@ -445,10 +447,11 @@ type dcount struct {
 	runs                                 lossRuns
 	long                                 longRuns
 	cls                                  classTotals
+	peer                                 peerCount
 }
 
 func (d *decoder) counts() dcount {
-	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad, d.codecLimited, d.rxEvict, d.rxSkip, d.expected, d.lost, d.unrecovered, d.late, d.runs.lossRuns, d.rep.out, d.cls.totals()}
+	return dcount{d.delivered, d.rebuilt, d.dups, d.stale, d.bad, d.codecLimited, d.rxEvict, d.rxSkip, d.expected, d.lost, d.unrecovered, d.late, d.runs.lossRuns, d.rep.out, d.cls.totals(), d.peer.count(time.Now())}
 }
 
 // rxLimited is the blocks that lost their repair to the receive buffer limit.
@@ -470,6 +473,7 @@ func (a *dcount) add(b dcount) {
 	a.runs.add(b.runs)
 	a.long.add(b.long)
 	a.cls.add(b.cls)
+	a.peer.add(b.peer)
 }
 
 func newDecoder(p *pool) *decoder {
@@ -477,8 +481,8 @@ func newDecoder(p *pool) *decoder {
 	if p.src != nil {
 		p.src.maxFree = p.maxFree // set before the receive pipeline starts
 	}
-	return &decoder{cs: newReceiveCodecs(p.codecBudget), p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1, cls: newClassCount(conf.reportClasses),
-		bufferLimit: min(holdBlocks*maxShards, receiveBufferBytes/bufSize), rep: newLossReport(conf.peerMax)}
+	return &decoder{cs: newReceiveCodecs(p.codecBudget), p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1, cls: newClassCount(0),
+		bufferLimit: min(holdBlocks*maxShards, receiveBufferBytes/bufSize), rep: newLossReport(0)}
 }
 
 // restart discards a previous sender's block state while retaining cumulative
@@ -493,6 +497,7 @@ func (d *decoder) restart() {
 	d.runs.reset()
 	d.rep.restart()
 	d.cls.settle(runCounted)
+	d.setPeer(0, 0) // until the new sender's first report
 }
 
 // account adds a block that has fallen holdBlocks behind to the loss counters. Shards

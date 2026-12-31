@@ -297,18 +297,45 @@ func dump(files []string) error {
 	return nil
 }
 
-// peerMaxNote says that the recorded reports leave out loss (-peer-max, issue #22): the loss
-// fectrace shows comes from the packets and is complete. Empty if they don't.
-func peerMaxNote(pm int) string {
-	if pm == 0 {
+// peerMaxNote says which loss the recorded reports leave out (issues #22 and #93): the loss
+// fectrace shows comes from the packets and is complete. Empty if they leave none out.
+func peerMaxNote(l tracejoin.PeerMaxLog) string {
+	const whole = "; loss from packets is complete\n"
+	if !l.Any() {
 		return ""
 	}
-	return fmt.Sprintf("   the receiver ran with -peer-max %d: its reports, and so the controller, leave out loss runs over %d packets; loss from packets is complete\n", pm, 2*pm)
+	if pm, ok := l.One(); ok {
+		how := "ran with -peer-max"
+		if l.Learned {
+			how = "knew the sender's max,"
+		}
+		return fmt.Sprintf("   the receiver %s %d: its reports, and so the controller, leave out loss runs over %d packets", how, pm, 2*pm) + whole
+	}
+	var s []string
+	for i, p := range l.Spans {
+		if i == 6 && len(l.Spans) > 7 {
+			s = append(s, fmt.Sprintf("and %d more changes", len(l.Spans)-i))
+			break
+		}
+		what := "none"
+		if p.Max > 0 {
+			what = fmt.Sprintf("over %d packets", 2*p.Max)
+		}
+		s = append(s, fmt.Sprintf("%s from %s", what, clock(p.From)))
+	}
+	if l.Missed {
+		s = append(s, "and changes that weren't recorded")
+	}
+	return "   what the receiver's reports, and so the controller, leave out CHANGED with what it knew of the sender: loss runs " + strings.Join(s, ", ") + whole
 }
 
-// peerMaxOther says which of the maxima to replay the recorded reports don't fit: a receiver set
-// for them would have left out other runs. Empty if none.
-func peerMaxOther(pm int, maxes []int) string {
+// peerMaxOther says which of the maxima to replay the recorded reports don't fit: a receiver that
+// knew them would have left out other runs. Empty if none.
+func peerMaxOther(l tracejoin.PeerMaxLog, maxes []int) string {
+	pm, ok := l.One()
+	if !ok {
+		return "   NOTE: what the receiver left out of its reports changed during the capture, so no setting is replayed with one limit throughout: all but the control are APPROXIMATE\n"
+	}
 	var o []string
 	for _, m := range maxes {
 		if pm != 0 && m != pm {
@@ -318,7 +345,7 @@ func peerMaxOther(pm int, maxes []int) string {
 	if o == nil {
 		return ""
 	}
-	return fmt.Sprintf("   NOTE: reports recorded with -peer-max %d; for max %s the receiver would leave out other loss runs, so those replays are approximate\n", pm, strings.Join(o, ", "))
+	return fmt.Sprintf("   NOTE: reports recorded with the sender's max taken as %d; for max %s the receiver would leave out other loss runs, so those replays are approximate\n", pm, strings.Join(o, ", "))
 }
 
 func pct(a, b int) string {

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	fm "github.com/sharneng/fecfwd/internal/fecmodel"
-	tf "github.com/sharneng/fecfwd/internal/tracefmt"
 )
 
 // checkLossReport: what the reports carry, what they left out and the open run add up to the
@@ -19,9 +18,6 @@ func checkLossReport(t *testing.T, d *decoder) {
 	t.Helper()
 	checkClassCount(t, d)
 	l := &d.rep
-	if l.limit == 0 {
-		return
-	}
 	if e := l.expected + l.out.shards + l.shards; e != d.expected {
 		t.Fatalf("expected %d, decoder %d: %d", e, d.expected, l.out)
 	}
@@ -63,17 +59,19 @@ func checkClassCount(t *testing.T, d *decoder) {
 	}
 }
 
-// lossSim sends blocks of any shape to a decoder with -peer-max.
+// lossSim sends blocks of any shape to a decoder that knows the peer's max.
 type lossSim struct {
 	t   *testing.T
 	d   *decoder
 	seq uint32
+	// the class counters started again: those of the stats line, which go on, differ
+	regen bool
 }
 
 func newLossSim(t *testing.T, peerMax int) *lossSim {
 	d := newDecoder(&pool{})
 	d.rep = newLossReport(peerMax)
-	return &lossSim{t, d, 1000}
+	return &lossSim{t: t, d: d, seq: 1000}
 }
 
 // frames is block seq's shards. The parity is real, so lost data is repaired.
@@ -101,7 +99,9 @@ func (s *lossSim) block(k, m int, lost func(i int) bool) {
 		}
 	}
 	s.seq++
-	checkLossReport(s.t, s.d)
+	if !s.regen {
+		checkLossReport(s.t, s.d)
+	}
 }
 
 func (s *lossSim) blocks(n, k, m int) {
@@ -325,10 +325,11 @@ func TestLongRunsAllLate(t *testing.T) {
 		lost []int
 	}
 	runs, counted, saved, cut, open := uint64(0), uint64(0), uint64(0), uint64(0), 0
-	for range 150 {
+	for round := range 300 {
 		s := newLossSim(t, 3+r.IntN(8))
 		sent := map[uint32]block{}
 		s.d.cls = newClassCount(20)
+		changes := round >= 150 // what is known of the peer comes and goes, and its max changes
 		late := func(seq uint32) {
 			b := sent[seq]
 			for _, i := range b.lost {
@@ -344,6 +345,13 @@ func TestLongRunsAllLate(t *testing.T) {
 		k, m := 1+r.IntN(20), 1+r.IntN(7)
 		left, first := 0, s.seq
 		for n := range 120 {
+			if changes && r.IntN(8) == 0 {
+				if r.IntN(2) == 0 {
+					s.d.setPeer(0, 0)
+				} else {
+					s.d.setPeer(20, 3+r.IntN(8))
+				}
+			}
 			b := block{k: k, m: m}
 			s.block(b.k, b.m, func(i int) bool {
 				if left == 0 && r.IntN(60) == 0 {
@@ -379,7 +387,7 @@ func TestLongRunsAllLate(t *testing.T) {
 		if c[fm.FullLost]+c[fm.ShortFailed]+c[fm.UnkFailed]+c[fm.UnkLost] != 0 {
 			t.Fatalf("class counters after all arrived: %d", c)
 		}
-		if n := c[fm.FullData]/20 + c[fm.ShortBlocks] + c[fm.UnkBlocks] + c[fm.NClass]; n != 120+2 {
+		if n := c[fm.FullData]/20 + c[fm.ShortBlocks] + c[fm.UnkBlocks] + c[fm.NClass]; !changes && n != 120+2 {
 			t.Fatalf("%d blocks accounted, of %d: %d", n, 122, c)
 		}
 		cut += c[fm.NClass]
@@ -517,43 +525,26 @@ func TestLongRunsController(t *testing.T) {
 }
 
 func TestLongRunsLine(t *testing.T) {
-	if s := (longRuns{1, 2, 3}).String(); s != "" {
-		t.Fatalf("off: %q", s)
-	}
-	t.Cleanup(setConf(func(s *settings) { s.peerMax = 25 }))
-	if s := (longRuns{2, 300, 120}).String(); s != " | long-runs over 50 unreported 2 packets 300 unrecovered 120" {
+	if s := (longRuns{2, 300, 120}).String(); s != " | long-runs unreported 2 packets 300 unrecovered 120" {
 		t.Fatalf("%q", s)
 	}
-	t.Cleanup(setConf(func(s *settings) { s.reportClasses = 20 }))
 	if s := (classTotals{1, 2, 3, 4, 5, 6, 7, 8, 9}).String(); !strings.HasSuffix(s, " unknown-blocks n 5 failed 6 data 7 unrec 8 left-out-blocks n 9") {
 		t.Fatalf("%q", s)
 	}
-	if d := newDecoder(&pool{}); d.rep.limit != 50 || !strings.Contains(d.counts().long.String(), "unreported 0") {
-		t.Fatalf("limit %d", d.rep.limit)
-	}
-}
-
-// The receiver's trace says that its reports leave loss out; the sender's says nothing.
-func TestLongRunsTraceHeader(t *testing.T) {
-	t.Cleanup(setConf(func(s *settings) { s.peerMax = 25 }))
-	tr := startTracer(t, 4)
-	for _, kind := range []string{"tx", "rx"} {
-		tr.newStream("client", kind, "l", "r", 0).rec(&tf.Record{Kind: tf.KEvent, Idx: tf.EvOpen}, 0)
-	}
-	tr.stop()
-	want := map[string]int{"tx": 0, "rx": 25}
-	for _, p := range files(t, tr.dir) {
-		f, err := tf.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
+	var c peerCount
+	for _, x := range []struct {
+		p    peerCount
+		want string
+	}{
+		{peerCount{}, " | peers known 0"},
+		{peerCount{1, 20, 25}, " | peers known 1 k 20 max 25"},
+		{peerCount{}, " | peers known 1 k 20 max 25"},
+		{peerCount{1, 20, 10}, " | peers known 2 k 20 max mixed"},
+		{peerCount{1, 10, 25}, " | peers known 3 k mixed max mixed"},
+	} {
+		if c.add(x.p); c.String() != x.want {
+			t.Fatalf("%q, want %q", c, x.want)
 		}
-		if f.Header.PeerMax != want[f.Header.Stream] {
-			t.Errorf("%s: peer_max %d", f.Header.Stream, f.Header.PeerMax)
-		}
-		delete(want, f.Header.Stream)
-	}
-	if len(want) != 0 {
-		t.Errorf("no files for %v", want)
 	}
 }
 

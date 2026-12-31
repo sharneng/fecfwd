@@ -25,6 +25,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/metrics"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -689,6 +690,7 @@ func client(k, mmin, mmax int, configuredPeer *net.UDPAddr) {
 		p.src = sp
 	}
 	x.d = newDecoder(p)
+	x.d.peer.tr = rxs
 	go stats(func() (dcount, int) {
 		x.mu.Lock()
 		defer x.mu.Unlock()
@@ -775,6 +777,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 	d, rxs := x.d, x.rxs
 	got := false
 	x.mu.Lock()
+	d.tick(now, tnow)
 	for i := range msgs {
 		msg := &msgs[i]
 		ua, ok := msg.Addr.(*net.UDPAddr)
@@ -804,6 +807,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 					}
 				}
 				x.tunInstance = instance
+				d.followPeer(instance)
 				peerT.follow(instance)
 			}
 		}
@@ -813,6 +817,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 			if x.a != nil {
 				x.a.report(bufs[i], now)
 			}
+			d.peerReport(bufs[i], ln, now)
 			peerT.report(bufs[i], ln, now)
 			continue
 		}
@@ -837,10 +842,12 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 		}
 	}
 	if got && now.Sub(x.lastRep) >= reportEvery {
-		if conf.reportClasses > 0 {
+		built := time.Now() // not the batch's read
+		d.tick(built, tnow)
+		if d.peer.k > 0 {
 			x.rw.add(x.cb[:d.buildClasses(x.cb, rxs, tnow)], x.ra) // first: the report it goes with acts on it
 		}
-		x.rw.add(x.rb[:buildReport(d, x.rb, time.Now())], x.ra) // the target as of now, not the batch's read
+		x.rw.add(x.rb[:buildReport(d, x.rb, built)], x.ra)
 		rxs.traceReport(tf.KReportTx, x.rb, 0, tnow)
 		x.lastRep = now
 	}
@@ -874,6 +881,7 @@ func newSession(c *net.UDPConn, pub sock, p *pool, peer *net.UDPAddr, k, mmin, m
 		s.tx = trc.newStream("server", "tx", la, peer.String(), id)
 		s.rx = trc.newStream("server", "rx", la, peer.String(), id)
 		s.rx.event(tf.EvOpen, 0, 0)
+		s.d.peer.tr = s.rx
 		if s.a != nil {
 			s.a.tr = s.tx
 		}
@@ -1038,6 +1046,9 @@ func server(k, mmin, mmax int) {
 				continue // not ours: no session for it
 			}
 			s := sessions.live[ap]
+			if s != nil {
+				s.d.tick(tnow, ttr)
+			}
 			if isReport(r.bufs[i], ln) {
 				ctr.reports.Add(1)
 				if s != nil {
@@ -1100,10 +1111,12 @@ func server(k, mmin, mmax int) {
 		}
 		for _, s := range reporting {
 			if tnow.Sub(s.lastRep) >= reportEvery {
-				if conf.reportClasses > 0 {
+				built := time.Now() // not the batch's read
+				s.d.tick(built, ttr)
+				if s.d.peer.k > 0 {
 					rw.add(cb[:s.d.buildClasses(cb, s.rx, ttr)], s.peer) // first: the report it goes with acts on it
 				}
-				rw.add(rb[:buildReport(s.d, rb, time.Now())], s.peer) // the target as of now, not the batch's read
+				rw.add(rb[:buildReport(s.d, rb, built)], s.peer)
 				s.rx.traceReport(tf.KReportTx, rb, 0, ttr)
 				rw.flush() // rb and cb are reused: one session's reports per send (without -k, add keeps a reference)
 				s.lastRep = tnow
@@ -1124,6 +1137,7 @@ func (s *session) takeReport(b []byte, n int, now time.Time, ttr int64) {
 	if s.a != nil {
 		s.a.report(b, now)
 	}
+	s.d.peerReport(b, n, now)
 	peerT.report(b, n, now)
 }
 
@@ -1149,8 +1163,10 @@ func reapIdle(mu *sync.Mutex, sessions *sessionTable, now int64) {
 			s.local.c.Close()
 			s.tx.close()
 			s.rx.close()
-			s.d.runs.end()                    // counts has finished runs only
-			sessions.closed.add(s.d.counts()) // keep the server's totals monotonic
+			s.d.runs.end() // counts has finished runs only
+			c := s.d.counts()
+			c.peer = peerCount{}
+			sessions.closed.add(c) // keep the server's totals monotonic
 			s.d.discard()
 			delete(sessions.live, ap)
 			sessions.closing[ap] = s.done
@@ -1180,7 +1196,7 @@ func stats(dec func() (dcount, int)) {
 		c, n := dec()
 		s += decLine(c)
 		s += fmt.Sprintf(" | wire expected %d lost %d late %d unrecovered %d reports %d peer-target accepted %d pending %d rejected %d", c.expected, c.lost, c.late, c.unrecovered, ctr.reports.Load(), peerT.accepted.Load(), peerT.pending.Load(), peerT.rejected.Load())
-		s += c.runs.String() + c.long.String()
+		s += c.runs.String() + c.peer.String() + c.long.String()
 		s += c.cls.String()
 		if n >= 0 {
 			s += fmt.Sprintf(" sessions %d session-limited %d session-rate-limited %d", n, ctr.sessionLimited.Load(), ctr.sessionRateLimited.Load())
@@ -1333,6 +1349,12 @@ func start(s *settings) {
 			tunAuth.trace, err = openTunWireTrace(s.tunWireTrace, s.tunTraceMax)
 			check(err)
 		}
+	}
+	if len(s.ignored) > 0 {
+		log.Printf("%s: ignored, the loss reports carry what they were for", strings.Join(s.ignored, ", "))
+	}
+	if s.keepLongRuns {
+		log.Print("-peer-max 0: the loss reports have the long loss runs too")
 	}
 	if p := s.pace; p != nil {
 		log.Printf("pace: ceiling %.0f Mbit/s (IPv4 packets, -k overhead counted at its largest), burst %d bytes, queue bounds %v and %d bytes",
