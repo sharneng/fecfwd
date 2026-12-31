@@ -206,7 +206,7 @@ func TestBinsForLimit(t *testing.T) {
 	}
 }
 
-// Parts of one stream with different wire overhead or -k cannot be joined.
+// Parts of one stream with different wire overhead or obfs cannot be joined.
 func TestLoadInconsistentParts(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name string, h tf.Header) string {
@@ -228,17 +228,17 @@ func TestLoadInconsistentParts(t *testing.T) {
 	if _, err := Load([]string{p0, write("p1b", h)}); err == nil || !strings.Contains(err.Error(), "fixed_wire_overhead") {
 		t.Fatalf("mixed overhead: %v", err)
 	}
-	h.FixedWireOverhead, h.PeerMax = 0, 25 // one receiver, one -peer-max (issue #22)
+	h.FixedWireOverhead, h.PeerMax = 0, 25 // one receiver, one max (issue #22)
 	if _, err := Load([]string{p0, write("p1d", h)}); err == nil || !strings.Contains(err.Error(), "peer_max 25") {
 		t.Fatalf("peer_max: %v", err)
 	}
 	h.PeerMax, h.Obfs = 0, true
 	if _, err := Load([]string{p0, write("p1c", h)}); err == nil {
-		t.Fatal("mixed -k accepted")
+		t.Fatal("mixed obfs accepted")
 	}
 	h.Obfs, h.Steer = false, true
 	if _, err := Load([]string{p0, write("p1d", h)}); err == nil || !strings.Contains(err.Error(), "steer") {
-		t.Fatalf("mixed -steer: %v", err)
+		t.Fatalf("mixed steering: %v", err)
 	}
 }
 

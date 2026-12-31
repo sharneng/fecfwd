@@ -102,7 +102,7 @@ func TestPoly1305Carries(t *testing.T) {
 
 // checkSame compares the 32-bit code with x/crypto on one message: sealing apart and in place,
 // opening in place, and refusal of a changed tag with the buffer left as it was. off
-// misaligns the buffers, as -k does.
+// misaligns the buffers, as obfs does.
 func checkSame(t *testing.T, key *[KeySize]byte, nonce, aad, plain []byte, off int) {
 	t.Helper()
 	ref, err := chacha20poly1305.New(key[:])

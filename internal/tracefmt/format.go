@@ -1,4 +1,4 @@
-// Package tracefmt is the on-disk format of fecfwd's per-packet traces (-trace DIR, issue #14):
+// Package tracefmt is the on-disk format of fecfwd's per-packet traces (trace DIR, issue #14):
 // a JSON file header followed by fixed 16-byte little-endian records.
 //
 // File layout:
@@ -34,7 +34,7 @@ import (
 const (
 	Magic   = "FECTRC01"
 	Version = 1
-	// VersionPace is the version of a TX stream written with -pace-obs (issue #44): the header
+	// VersionPace is the version of a TX stream written with -debug pace-obs (issue #44): the header
 	// adds Pace and PaceObs and the file holds the pace records (KEnq .. KPhase). Every other
 	// stream is written as Version, byte for byte as before.
 	VersionPace = 2
@@ -48,9 +48,9 @@ const (
 	KTxData     = 0x01 // a data packet handed to the socket (written after the send call returns; Time = the call's start)
 	KTxParity   = 0x02 // a parity packet, likewise
 	KBatch      = 0x03 // one send call: A = packets, Idx = failed (capped at 255), B = duration µs
-	KBlockClose = 0x04 // a block closed: Seq, Idx = data packets k, H0 = parity m (0 included), H1 = the -shorteps bound mε(k) in force (0: none)
+	KBlockClose = 0x04 // a block closed: Seq, Idx = data packets k, H0 = parity m (0 included), H1 = the short-target bound mε(k) in force (0: none)
 	KAdapt      = 0x05 // the controller's m changed: H0 = old m, H1 = new m
-	KReportRx   = 0x06 // a loss report received: Report = its 6 counter bytes; Len = with -steer, the data share it was judged at, in 1/65535 (0: unknown)
+	KReportRx   = 0x06 // a loss report received: Report = its 6 counter bytes; Len = with steering, the data share it was judged at, in 1/65535 (0: unknown)
 	KClassRx    = 0x0B // a class report received (issue #82), in ClassParts records: PutClasses
 	KRxData     = 0x11 // a received packet whose inner type is data
 	KRxParity   = 0x12 // ... parity
@@ -59,7 +59,7 @@ const (
 	KClassTx    = 0x15 // a class report sent, likewise
 	KEvent      = 0x20 // an event: Idx = event type, A, B as per type
 
-	// Pace observations (-pace-obs, issue #44), on a paced TX stream only. Their times are
+	// Pace observations (-debug pace-obs, issue #44), on a paced TX stream only. Their times are
 	// exact: Time is µs as usual and H0:H1 (little endian) the ns remainder, 0..999 (PaceNS).
 	// A, B as per kind. All are written by the encode loop alone, in the order it measured them,
 	// and the writer never puts one before its file's base (see EvPaceClip).
@@ -122,12 +122,12 @@ func (r *Record) SetRem(ns int64) {
 	r.H0, r.H1 = byte(rem), byte(rem>>8)
 }
 
-// PaceConfig is the pacer's setting, in the header of a -pace-obs stream.
+// PaceConfig is the pacer's setting, in the header of a -debug pace-obs stream.
 type PaceConfig struct {
 	RateBps  float64 `json:"rate_Bps"`   // bytes/s
 	Burst    float64 `json:"burst"`      // bytes
-	MaxAgeNS int64   `json:"max_age_ns"` // -pace-delay
-	MaxBytes int     `json:"max_bytes"`  // -pace-max
+	MaxAgeNS int64   `json:"max_age_ns"` // pace's delay
+	MaxBytes int     `json:"max_bytes"`  // pace's queue limit
 }
 
 // Event types (Record.Idx of a KEvent).
@@ -138,9 +138,9 @@ const (
 	EvGap     = 4 // records dropped (no buffer free): A = records; a hole (see Hole) ending at Time
 	EvSuspend = 5 // tracing suspended from Time: A = reason (SuspendLowSpace)
 	EvResume  = 6 // tracing resumed at Time: A = records dropped while suspended; a hole from the suspension
-	EvConfig  = 7 // reserved: runtime -f change (phase 2)
+	EvConfig  = 7 // reserved: runtime fec change (phase 2)
 	EvPartEnd = 8 // this file ends here, the stream goes on in the next part (rotation)
-	// -pace-obs streams only (issue #44):
+	// -debug pace-obs streams only (issue #44):
 	EvPaceClip = 9  // a pace observation (A = its kind) was taken before this file's base: lost, not clamped; analysis stops here
 	EvPaceMark = 10 // the stats line's tick, seen by the encode loop: A = the online late counter (all loops, mod 2^32), B = paced-loop registration generation, H0 = paced loops registered (capped at 255)
 
@@ -182,7 +182,7 @@ const (
 	RxDup          = 1
 	RxStale        = 2
 	RxBad          = 3 // rejected by the decoder's validation (length, k/m, size)
-	RxUnwrapFailed = 4 // -k unwrap failed: not ours, or corrupt; Len = wire length
+	RxUnwrapFailed = 4 // obfs unwrap failed: not ours, or corrupt; Len = wire length
 	RxOversize     = 5 // longer than any valid wire packet: Len = wire length
 )
 
@@ -191,8 +191,8 @@ type Record struct {
 	Kind    byte
 	Seq     uint32 // packets, block-close: block sequence. Batch, event: A
 	Idx     byte   // packets: index. Block-close: k. Batch: failed. Event: type
-	H0, H1  byte   // packets: inner header [6], [7]. Block-close: H0 = m, H1 = -shorteps bound. Adapt: old, new m
-	Len     uint16 // packets: inner length (or wire length, see RxUnwrapFailed, RxOversize). Report-rx: data share (-steer)
+	H0, H1  byte   // packets: inner header [6], [7]. Block-close: H0 = m, H1 = short-target bound. Adapt: old, new m
+	Len     uint16 // packets: inner length (or wire length, see RxUnwrapFailed, RxOversize). Report-rx: data share (steering)
 	Pad     byte   // packets: obfuscation padding (0..15)
 	Outcome byte   // TX packets: OutSent / OutFailed
 	Code    byte   // TX: errno class; RX: validation result
@@ -200,12 +200,12 @@ type Record struct {
 	Time    uint32 // µs since the file's base
 }
 
-// WrapMaxOvh is the most -k (obfs) adds to an inner packet: 2-byte salt, up to 15 bytes of
+// WrapMaxOvh is the most obfs adds to an inner packet: 2-byte salt, up to 15 bytes of
 // padding and the length byte (fecfwd's obfsOvh).
 const WrapMaxOvh = 18
 
-// TunWireOverhead is the fixed wire overhead an authenticated -tun stream records: fecfwd's
-// TUN header and tag (tunOverhead). Without -tun it is 0.
+// TunWireOverhead is the fixed wire overhead an authenticated TUN mode stream records: fecfwd's
+// TUN header and tag (tunOverhead). Without TUN mode it is 0.
 const TunWireOverhead = 40
 
 // MaxUDPPayload is the largest IPv4 UDP payload: no packet record's wire length exceeds it.
@@ -244,10 +244,10 @@ func (h *Header) checkRecord(r *Record) error {
 	return nil
 }
 
-// WireLen is a TX or RX packet record's UDP payload length: Len, plus with -k (obfs) the
+// WireLen is a TX or RX packet record's UDP payload length: Len, plus with obfs the
 // 2-byte salt, Pad bytes of padding and the length byte.
 func (h *Header) WireLen(r *Record) int {
-	if h.Obfs { // -k outermost: salt, padding and its length byte around the fixed overhead
+	if h.Obfs { // obfs outermost: salt, padding and its length byte around the fixed overhead
 		return int(r.Len) + h.FixedWireOverhead + 2 + int(r.Pad) + 1
 	}
 	return int(r.Len) + h.FixedWireOverhead
@@ -385,20 +385,20 @@ func (c *ClassReader) Add(r *Record) bool {
 type Header struct {
 	Version           int         `json:"version"`
 	Role              string      `json:"role"`      // "client" or "server"
-	Leg               string      `json:"leg"`       // stable leg ID (-trace-leg)
+	Leg               string      `json:"leg"`       // stable leg ID (trace's leg)
 	Dir               string      `json:"direction"` // "down" (server to client) or "up"
 	Stream            string      `json:"stream"`    // "tx" or "rx"
 	Host              string      `json:"host"`
 	BootID            string      `json:"boot_id,omitempty"`
 	PID               int         `json:"pid"`
 	Start             string      `json:"process_start"`                 // RFC 3339, ns
-	FEC               string      `json:"fec"`                           // -f
-	Target            string      `json:"target"`                        // -target, %
-	ShortEps          string      `json:"short_eps,omitempty"`           // -shorteps, % (issue #31); empty: off
-	Steer             bool        `json:"steer,omitempty"`               // -steer (issue #82)
+	FEC               string      `json:"fec"`                           // fec
+	Target            string      `json:"target"`                        // target, %
+	ShortEps          string      `json:"short_eps,omitempty"`           // short-target, % (issue #31); empty: off
+	Steer             bool        `json:"steer,omitempty"`               // steering (issue #82)
 	FixedWireOverhead int         `json:"fixed_wire_overhead,omitempty"` // TUN protection overhead
-	Obfs              bool        `json:"obfs"`                          // -k in use
-	PeerMax           int         `json:"peer_max,omitempty"`            // rx: -peer-max (issue #22): the reports sent leave out loss runs over twice this; 0: off, or see Learned
+	Obfs              bool        `json:"obfs"`                          // obfs in use
+	PeerMax           int         `json:"peer_max,omitempty"`            // rx: the peer's max (issue #22): the reports sent leave out loss runs over twice this; 0: off, or see Learned
 	Learned           *LearnedMax `json:"learned_peer_max,omitempty"`
 	Local             string      `json:"local"`             // this end's socket address
 	Remote            string      `json:"remote"`            // the other end: the server (client), or the client addr:port as seen (server)
@@ -412,7 +412,7 @@ type Header struct {
 	// The file's base: record times are µs after it. Both taken together.
 	BaseWallNS int64 `json:"base_wall_ns"` // Unix ns
 	BaseMonoUS int64 `json:"base_mono_us"` // µs on the process's monotonic trace clock
-	// -pace-obs (VersionPace only): the pacer's setting, and that the stream holds pace records.
+	// -debug pace-obs (VersionPace only): the pacer's setting, and that the stream holds pace records.
 	Pace    *PaceConfig `json:"pace,omitempty"`
 	PaceObs bool        `json:"pace_obs,omitempty"`
 }

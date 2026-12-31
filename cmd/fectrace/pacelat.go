@@ -9,7 +9,7 @@ import (
 	"github.com/sharneng/fecfwd/internal/tracejoin"
 )
 
-// paceLat analyzes every -pace-obs TX stream in the files (issue #44). With none, it fails.
+// paceLat analyzes every pace-obs TX stream in the files (issue #44). With none, it fails.
 func paceLat(files []string) error {
 	sets, err := tracejoin.Load(files)
 	if err != nil {

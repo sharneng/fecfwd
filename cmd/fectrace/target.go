@@ -10,7 +10,7 @@ import (
 // sweepCand is one setting of the target sweep (issue #36).
 type sweepCand struct {
 	max         int
-	target, eps float64 // shares; eps 0: no -shorteps
+	target, eps float64 // shares; eps 0: no short-target
 	run         tracejoin.CapRun
 	t           tracejoin.CapTally
 	fail        [3][]float64 // per block, by mapping
@@ -43,9 +43,9 @@ func targetReplay(files, explicit []string, grace time.Duration, minpar int, war
 	fmt.Println("A looser target sends less parity than recorded: those blocks' outcomes are exact (the trace says which parity arrived). Blocks given more parity than recorded are modeled, and counted.")
 	fmt.Println("The replay holds feedback fixed: later reports, and so the estimate and the burst floor, are the recorded ones whatever a setting would have changed; it can't tell which way the closed-loop result would move.")
 	if tie {
-		fmt.Println("Each setting sets -shorteps to its target (-tie-shorteps); the control is the leg as recorded.")
+		fmt.Println("Each setting sets short-target to its target (-tie-shorteps); the control is the leg as recorded.")
 	} else {
-		fmt.Println("Each setting keeps the leg's recorded -shorteps.")
+		fmt.Println("Each setting keeps the leg's recorded short-target.")
 	}
 	for _, l := range ls {
 		fmt.Printf("\n== %s\n", l.name())

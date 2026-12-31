@@ -7,7 +7,7 @@ import (
 
 // Class counters of a class report (issue #82), cumulative, mod 2^32: what the receiver accounted
 // in full blocks, in short ones, and in blocks whose size it couldn't tell because none of their
-// parity arrived. -target counts data lost, -shorteps blocks failed, so each class has its own.
+// parity arrived. target counts data lost, short-target blocks failed, so each class has its own.
 const (
 	FullData    = iota // data packets in full blocks
 	FullLost           // ... lost after repair
@@ -36,7 +36,7 @@ type Mix struct {
 	NoPar uint16 // the share of all data sent as single packets without parity
 	// Of the short blocks and those single packets, in 1/255: how many a larger correction could
 	// give more parity (they have less than max), and how many a smaller one less (they have more
-	// than they get without the -shorteps bound).
+	// than they get without the short-target bound).
 	Up, Down uint8
 }
 
@@ -53,7 +53,7 @@ type SentBlock struct {
 	K, M  int
 	Full  bool
 	Alone bool // a single packet, because the block opened with no parity to give
-	Floor int  // short blocks: the parity without the -shorteps bound
+	Floor int  // short blocks: the parity without the short-target bound
 	Max   int
 }
 
@@ -177,7 +177,7 @@ func (c *Classes) Report(r ClassReport, k int, x Mix, now time.Time) {
 	}
 	full, short := float64(x.Full)/65535, float64(x.Short)/65535
 	if x.NoPar >= noParMin {
-		// Such a packet is data for -target, and a short block, of one packet, for -shorteps.
+		// Such a packet is data for target, and a short block, of one packet, for short-target.
 		full, short = 1, 1
 	}
 	c.add.FullData += d[FullData] + full*d[UnkData]
@@ -219,7 +219,7 @@ func (c *Classes) retire() {
 func (c *Classes) Restart() { c.retire() }
 
 // ShortSteer corrects the short blocks' parity by the result, as Steer does the full blocks': it
-// scales the loss the -shorteps table is read at, so that all block sizes move together, until
+// scales the loss the short-target table is read at, so that all block sizes move together, until
 // Goal of the short blocks fail.
 type ShortSteer struct {
 	Goal float64 // share of short blocks failed

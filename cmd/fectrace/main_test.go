@@ -42,6 +42,6 @@ func TestLegTotalBySetting(t *testing.T) {
 	lt.add([]tracejoin.FloorResult{row(20, 2, 0, tracejoin.Chain, 1)})
 	lt.add([]tracejoin.FloorResult{row(10, 2, 0, tracejoin.Chain, 1)})
 	if len(lt.keys) != 2 || !lt.mixedFEC() {
-		t.Fatalf("mixed -f: %d rows, mixed %v", len(lt.keys), lt.mixedFEC())
+		t.Fatalf("mixed fec: %d rows, mixed %v", len(lt.keys), lt.mixedFEC())
 	}
 }

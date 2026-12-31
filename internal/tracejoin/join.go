@@ -66,7 +66,7 @@ func Load(paths []string) ([]*Set, error) {
 		sort.Slice(s.Parts, func(i, j int) bool { return s.Parts[i].Header.Part < s.Parts[j].Header.Part })
 		s.Header = s.Parts[0].Header
 		// Wire sizes are computed per part: parts of one stream must agree on them. And one
-		// receiver sent all its reports with one -peer-max, or all by what it learned.
+		// receiver sent all its reports with one max of the peer, or all by what it learned.
 		for _, f := range s.Parts[1:] {
 			if h := &f.Header; h.FixedWireOverhead != s.Header.FixedWireOverhead || h.Obfs != s.Header.Obfs {
 				return nil, fmt.Errorf("%s: part %d has fixed_wire_overhead %d, obfs %v; part %d has %d, %v",
@@ -373,7 +373,7 @@ type Packet struct {
 	Idx     byte
 	Parity  bool
 	Len     uint16 // inner length
-	Wire    uint16 // bytes on the wire: UDP payload (with -k: salt, padding, length byte) + IPv4 and UDP headers
+	Wire    uint16 // bytes on the wire: UDP payload (with obfs: salt, padding, length byte) + IPv4 and UDP headers
 	TX      int64  // wall µs at the sender
 	RX      int64  // wall µs at the receiver, first arrival (0: none)
 	Outcome Outcome
@@ -417,7 +417,7 @@ type Result struct {
 	ReportLog []ReportRx
 	Closes    map[uint32]int64
 	// The controller's recorded decisions, for checking a replay of it (issue #33): its m changes
-	// (KAdapt) and every block close with its k, m and -shorteps bound, in record order.
+	// (KAdapt) and every block close with its k, m and short-target bound, in record order.
 	AdaptLog []AdaptRx
 	CloseLog []BlockClose
 }
@@ -432,7 +432,7 @@ type AdaptRx struct {
 }
 
 // BlockClose is a recorded block close: when (µs), the block's sequence, its data packets K,
-// parity M and the -shorteps bound in force (0: none).
+// parity M and the short-target bound in force (0: none).
 type BlockClose struct {
 	At          int64
 	Seq         uint32
@@ -454,7 +454,7 @@ type ReportRx struct {
 	At      int64
 	E, L, U uint16
 	Classes []ClassRx // class reports received since the last one, which it acts on (issue #82)
-	Share   uint16    // with -steer: the data share it was judged at, in 1/65535 (0: unknown)
+	Share   uint16    // with steering: the data share it was judged at, in 1/65535 (0: unknown)
 }
 
 // LossRate is lost / (delivered + late + lost): the line's loss on judged packets.

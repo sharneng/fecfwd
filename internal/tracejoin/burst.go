@@ -63,7 +63,7 @@ func (e Episode) Minutes() Episode {
 // RBlock is one judged block as recorded, for replays.
 type RBlock struct {
 	Seq             uint32
-	K, M, Bound     int   // data packets, parity, -shorteps bound (recorded)
+	K, M, Bound     int   // data packets, parity, short-target bound (recorded)
 	Open, Close     int64 // first data packet sent; block-close record
 	DataIn, DataGot int   // data packets in time for repair; forwarded (in time or late)
 	ParIn           Shards

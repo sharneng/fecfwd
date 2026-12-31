@@ -1,6 +1,6 @@
-// Package pacelat splits paced packets' waits from fecfwd's -pace-obs traces (issue #44).
+// Package pacelat splits paced packets' waits from fecfwd's -debug pace-obs traces (issue #44).
 //
-// A -pace-obs TX stream records, exact to the ns, every packet's enqueue E, the Release that let
+// A -debug pace-obs TX stream records, exact to the ns, every packet's enqueue E, the Release that let
 // it go (R) and the start of the send call that settled it (C), plus the encode loop's phases.
 // Replaying the enqueues through the same pacer at ideal service (pace.ReplayDetail: a loop that
 // wakes at every arrival and exactly when Next says) gives each packet's ideal release I. Then
@@ -30,8 +30,8 @@ import (
 	"github.com/sharneng/fecfwd/internal/tracejoin"
 )
 
-// ErrNoObs means a stream has no pace observations (not written with -pace-obs).
-var ErrNoObs = errors.New("no pace observations (trace not written with -pace -pace-obs)")
+// ErrNoObs means a stream has no pace observations (not written with -debug pace-obs).
+var ErrNoObs = errors.New("no pace observations (the trace needs pace and -debug pace-obs)")
 
 // Packet is one enqueued packet; times are ns on the trace clock.
 type Packet struct {
@@ -603,7 +603,7 @@ func (rp *Report) Print(w io.Writer) {
 	}
 	switch {
 	case len(rp.Online) == 0:
-		fmt.Fprintln(w, "online/offline late: unavailable (fewer than two stats-line marks in the verified prefix; run with -stats)")
+		fmt.Fprintln(w, "online/offline late: unavailable (fewer than two stats-line marks in the verified prefix; run with log-interval)")
 	case n == 0:
 		fmt.Fprintf(w, "online/offline late: unavailable (%d intervals, none comparable: %s)\n", len(rp.Online), rp.Online[0].Why)
 	default:
