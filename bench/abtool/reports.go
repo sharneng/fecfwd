@@ -116,7 +116,7 @@ func reports(args []string) {
 	dir := fs.Arg(0)
 	w := bufio.NewWriter(os.Stdout)
 	defer w.Flush()
-	fmt.Fprintln(w, "leave: long loss runs left out of the reports; all: every loss reported. Medians over the pairs [min–max]; Δ is the mean of leave − all over the pairs, ± its 95 % confidence interval.")
+	fmt.Fprintln(w, "leave: long loss runs left out of the reports; all: every loss reported. Medians over the pairs [min–max]; Δ is the mean of leave − all over the pairs, ± its 95 % confidence interval. The decoder's unrecovered includes data that arrived after its block was given up, which was still delivered: the flow's loss is what counts.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "| profile | case | way | pairs | sender's max as learned | runs left out | packets left out | lost on the wire % (leave / all) | flow lost after repair % (leave / all) | Δ | decoder unrecovered % (leave / all) | Δ | parity per 100 data (leave / all) | Δ |")
 	fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
