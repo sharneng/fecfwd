@@ -223,7 +223,7 @@ func TestRunningClient(t *testing.T) {
 	if err != nil || !strings.Contains(string(b), " wire="+server.LocalAddr().String()) {
 		t.Errorf("status %q, %v", b, err)
 	}
-	for _, want := range []string{"client: LOCAL udp:" + local.String() + ", WIRE " + server.LocalAddr().String() + "\n", "fec 2:0:1, target 2% on average, short-target 2%\n"} {
+	for _, want := range []string{"client: LOCAL udp:" + local.String() + ", WIRE " + server.LocalAddr().String() + "\n", "the same at both ends: mtu not set, obfs set\n", "fec 2:0:1, target 2% on average, short-target 2%\n"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("no %q in the log", want)
 		}

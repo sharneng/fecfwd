@@ -1391,6 +1391,20 @@ func start(c *config) {
 	}
 }
 
+// bothEnds is the settings that must be the same at both ends, for the log: if they differ, the
+// link may just stay silent. No secret is in it.
+func (c *config) bothEnds() string {
+	cipher := ""
+	if c.tun != "" {
+		cipher = "cipher " + c.shown("cipher") + ", "
+	}
+	obfs := c.shown("obfs")
+	if obfs == "derived" {
+		obfs = "derived from psk"
+	}
+	return fmt.Sprintf("the same at both ends: mtu %s, %sobfs %s", c.shown("mtu"), cipher, obfs)
+}
+
 // logStart logs what runs. WIRE is shown as the address in use, because the command line may only
 // have a name or a file.
 func (c *config) logStart() {
@@ -1400,6 +1414,7 @@ func (c *config) logStart() {
 		role = "server"
 	}
 	log.Printf("%s: LOCAL %s, WIRE %s", role, c.local.text, wireInUse)
+	log.Print(c.bothEnds())
 	if s.adaptive {
 		how, short := "at most", "off"
 		if s.steer {

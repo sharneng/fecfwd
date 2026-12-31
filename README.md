@@ -39,6 +39,7 @@ fecfwd -f 20:1 -o local-endpoint=127.0.0.1:WG_PORT udp:127.0.0.1:LOCAL_PORT HUB_
 
 - `LOCAL` is `udp:HOST:PORT` (where a client listens for the local program, where a server sends to it) or `tun:DEVICE`.
 - `WIRE` is `HOST:PORT`, or on a server `:PORT` or `ADDRESS:PORT`. A client also takes `file:PATH` with an absolute path: a file with one line `HOST:PORT`, read once at startup. The log and the status file show the address in use.
+- At startup, the log also has the settings that must be the same at both ends: `mtu`, `obfs` and, with `tun:`, `cipher`. If they differ, the link may just stay silent, so compare both logs.
 - Ports are numbers. Names such as `:domain` are errors.
 - Options can stand before or after the two arguments.
 
@@ -158,7 +159,7 @@ The old options are gone. Each gives an error that names its replacement. The wi
 | TUN without `-k` | `obfs = off`; or leave it out at both ends and lower the devices' MTU by 18 first |
 | `-tun-private-key F`, `-tun-peer-key F`, `-tun-auth-keyfile F` | `private-key`, `peer-key`, `psk` = `file:F` |
 | `-tun-auth-alg A`, `-tun-allow-src P` | `cipher = A`, `tun-allow = P` |
-| `-wire-gso`, `-gso`, `-gso-limit N` | `gso = 64/`, `gso = /64`, `gso = N/N` |
+| `-wire-gso`, `-gso`, or both | `gso = 64/`, `gso = /64`, `gso = 64/64`; with `-gso-limit N`, N instead of 64 |
 | `-pipeline-tx N`, `-pipeline N` | `pipeline = N/`, `pipeline = /N` |
 | `-pace R -pace-delay D -pace-burst B` | `pace = R:D:B` |
 | `-stats T`, `-status FILE` | `log-interval = T`, `status-file = FILE` |
