@@ -24,12 +24,13 @@ for peer in s c; do
 done
 openssl rand 32 > "$tmp/psk"
 docker network create --internal "$name" >/dev/null
-for case in "gmac 2 1" "gcm 3 1" "gcm 2 3" "poly1305 2 1" "chacha20poly1305 2 3"; do
+for case in "gmac 2 1 file:/test/psk" "gcm 3 1 derived" "gcm 2 3 file:/test/psk" "poly1305 2 1 file:/test/psk" "chacha20poly1305 2 3 derived"; do
     set -- $case
     mode=$1
     rx=$2
     tx=$3
-    echo "TUN $mode RX=$rx TX=$tx"
+    psk=$4
+    echo "TUN $mode RX=$rx TX=$tx psk=$psk"
     for side in "$server" "$client"; do
         docker run -d --name "$side" --network "$name" --cap-add NET_ADMIN --device /dev/net/tun \
             --mount "type=bind,source=$tmp,target=/test" "$image" sleep 300 >/dev/null
@@ -47,7 +48,7 @@ for case in "gmac 2 1" "gcm 3 1" "gcm 2 3" "poly1305 2 1" "chacha20poly1305 2 3"
         printf 'fec = 20:10\npace = 100M:100ms\n' > "$tmp/live.conf"
         extra="-debug pace-obs -o trace=bench:/test/trace-$mode"
     fi
-    common="-config /test/live.conf -o cipher=$mode -o psk=file:/test/psk -o pipeline=$tx/$rx -o gso=64/ -log-interval 1s"
+    common="-config /test/live.conf -o cipher=$mode -o psk=$psk -o pipeline=$tx/$rx -o gso=64/ -log-interval 1s"
     docker exec -d "$server" sh -c "exec /test/fecfwd -s $common $extra \
         -o private-key=file:/test/s.private -o peer-key=file:/test/c.public -o tun-allow=10.91.0.2/32 \
         tun:fec0 :41000 >/test/$mode-$tx-server.log 2>&1"

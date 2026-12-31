@@ -98,7 +98,9 @@ var reloadSettings = []setting{
 
 	{"private-key", false, func(c *config) any { return c.tunSecret(func(k *tunKeys) []byte { return k.own.Private }) }},
 	{"peer-key", false, func(c *config) any { return c.tunSecret(func(k *tunKeys) []byte { return k.peer }) }},
-	{"psk", false, func(c *config) any { return c.tunSecret(func(k *tunKeys) []byte { return k.psk }) }},
+	{"psk", false, func(c *config) any {
+		return [2]any{c.tunKeys != nil && c.tunKeys.derived, c.tunSecret(func(k *tunKeys) []byte { return k.psk })}
+	}},
 	{"cipher", false, func(c *config) any { return c.tunSecret(func(k *tunKeys) []byte { return []byte{k.mode} }) }},
 	{"mtu", false, func(c *config) any { return strings.TrimLeft(c.keys["mtu"].text, "0") }},
 	{"obfs", false, func(c *config) any { return c.key }},

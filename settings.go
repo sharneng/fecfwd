@@ -32,6 +32,7 @@ type settings struct {
 	sockBuf    int
 
 	key        string   // the obfuscation key itself; "": off
+	pskObfs    bool     // key comes from psk
 	tunKeys    *tunKeys // nil: UDP mode
 	tunPathMTU int
 
@@ -67,10 +68,11 @@ type liveSettings struct {
 
 // tunKeys authenticate a TUN link.
 type tunKeys struct {
-	mode byte
-	own  noise.DHKey
-	peer []byte
-	psk  []byte
+	mode    byte
+	own     noise.DHKey
+	peer    []byte
+	psk     []byte // nil with derived, until start
+	derived bool   // psk = derived
 }
 
 // conf is the settings the process started with: set once by start, before anything reads it. For
