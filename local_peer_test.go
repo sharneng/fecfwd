@@ -35,7 +35,11 @@ func TestResolveLocalPeer(t *testing.T) {
 		{"255.255.255.255:51820", true, false, false},
 		{"[::1]:51820", true, false, false},
 	} {
-		a, err := resolveLocalPeer(tc.value, tc.client, tc.tun)
+		e, err := parseLocalPeer(tc.value, tc.client, tc.tun)
+		var a *net.UDPAddr
+		if err == nil {
+			a, err = resolveLocalPeer(e)
+		}
 		if (err == nil) != tc.valid || (tc.value != "" && tc.valid && (a == nil || unmapped(a) != netip.MustParseAddrPort("127.0.0.1:51820"))) {
 			t.Errorf("resolveLocalPeer(%q, client=%v, tun=%v) = %v, %v", tc.value, tc.client, tc.tun, a, err)
 		}
@@ -108,9 +112,7 @@ func TestLocalPeerLearningAfterValidation(t *testing.T) {
 }
 
 func TestLocalPeerTunInputHasNoUDPSender(t *testing.T) {
-	old := *fTun
-	*fTun = "test-tun"
-	defer func() { *fTun = old }()
+	t.Cleanup(setConf(func(s *settings) { s.tun = "test-tun" }))
 	p := &pool{}
 	peer := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:1234"))
 	var encoded int

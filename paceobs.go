@@ -1,7 +1,6 @@
 package main
 
 import (
-	"flag"
 	"fmt"
 	"math"
 	"runtime/metrics"
@@ -23,7 +22,6 @@ import (
 // Online, with or without -trace, the stats line gets counters whose definitions need no model:
 // released packets by reason, backlog time, credit the burst cap took while backlogged, time per
 // loop phase, send calls, and the Go scheduler's latency (process-wide).
-var fPaceObs = flag.Bool("pace-obs", false, "with -pace: record pacer observations in -trace (fectrace pacelat) and add pacer counters to the stats line (issue #44)")
 
 // Online counters, all paced loops, cumulative (the stats line shows deltas).
 var octr struct {
@@ -239,7 +237,7 @@ var obs0 struct {
 
 // paceObsLine is the stats line's -pace-obs part, since the previous line.
 func paceObsLine() string {
-	if !*fPaceObs || paceCfg == nil {
+	if !conf.paceObs || conf.pace == nil {
 		return ""
 	}
 	v := [10]uint64{octr.funded.Load(), octr.age.Load(), octr.size.Load(), octr.fundedBytes.Load(),

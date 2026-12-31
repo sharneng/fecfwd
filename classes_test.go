@@ -38,8 +38,9 @@ type classResult struct {
 
 func (l classLoop) run(t *testing.T, goal, eps float64) (r classResult) {
 	const k, hi, minpar, seq0 = 20, 25, 2, 7
-	defer func(s bool, g float64, c, mp int) { *fSteer, *fTarget, *fReportClasses, *fMinPar = s, g, c, mp }(*fSteer, *fTarget, *fReportClasses, *fMinPar)
-	*fSteer, *fTarget, *fReportClasses, *fMinPar = l.steer, 100*goal, l.cls, minpar
+	defer setConf(func(s *settings) {
+		s.steer, s.target, s.reportClasses, s.minPar = l.steer, 100*goal, l.cls, minpar
+	})()
 	c := &clock{time.Unix(1e9, 0)}
 	ep, dp := &pool{}, &pool{}
 	a := adaptFor(k, 0, hi)
@@ -284,8 +285,7 @@ func TestSteerClasses(t *testing.T) {
 
 // A receiver's class counters: by size, what can't be told apart, and packets that arrive late.
 func TestClassCount(t *testing.T) {
-	defer func(n int) { *fReportClasses = n }(*fReportClasses)
-	*fReportClasses = 4
+	t.Cleanup(setConf(func(s *settings) { s.reportClasses = 4 }))
 	p := &pool{}
 	d := newDecoder(p)
 	send := func(typ byte, seq uint32, idx, k, m int) {
@@ -402,8 +402,8 @@ func TestClassesFallback(t *testing.T) {
 // ahead of the loss report and the hub reads them back; the hub's reach the client's controller,
 // and a hub restart ends the old hub's.
 func TestClassReportTun(t *testing.T) {
-	defer func(a *tunTransport, n int) { tunAuth, *fReportClasses = a, n }(tunAuth, *fReportClasses)
-	*fReportClasses = 20
+	defer func(a *tunTransport) { tunAuth = a }(tunAuth)
+	t.Cleanup(setConf(func(s *settings) { s.reportClasses = 20 }))
 	for _, withK := range []bool{false, true} {
 		freshPeer(t)
 		p := newTunObfsPeers(t, tunGCM)

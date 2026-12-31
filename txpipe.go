@@ -32,7 +32,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"sync"
@@ -41,29 +40,7 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-var txPipeMode int // 0/1: off; 2 or 3: stages (from -pipeline-tx)
-
 var txWriteHook func() // tests: runs before each of the writing stage's flushes
-
-func parsePipelineTx() error {
-	switch *fPipelineTx {
-	case "off", "1", "":
-		txPipeMode = 1
-	case "2":
-		txPipeMode = 2
-	case "3":
-		txPipeMode = 3
-	default:
-		return fmt.Errorf("-pipeline-tx %q: want off, 2 or 3", *fPipelineTx)
-	}
-	if txPipeMode > 1 && *fTrace != "" {
-		return errors.New("-pipeline-tx: not with -trace")
-	}
-	if txPipeMode > 1 && (*fPace != "" || *fPaceObs) {
-		return errors.New("-pipeline-tx: not with -pace or -pace-obs (the writing stage doesn't own the pacer yet, #46)")
-	}
-	return nil
-}
 
 type txSlot struct {
 	msgs []ipv4.Message
@@ -176,7 +153,7 @@ func (t *txPipe) after() {
 func (t *txPipe) run(x *encPath) {
 	t.wg.Add(1)
 	go t.writeLoop()
-	if txPipeMode == 3 {
+	if conf.pipelineTx == 3 {
 		t.freeSlot, t.fullSlot = make(chan *txSlot, pipeSlots), make(chan *txSlot, pipeSlots)
 		for range pipeSlots {
 			s := &txSlot{msgs: make([]ipv4.Message, batch), bufs: make([][]byte, batch)}

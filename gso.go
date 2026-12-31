@@ -16,7 +16,6 @@ package main
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"log"
 	"net"
@@ -26,15 +25,9 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-var (
-	fWireGSO  = flag.Bool("wire-gso", false, "group equal-size wire packets using UDP_SEGMENT (with -k, padding is chosen per run of equal-size packets, issue #52)")
-	fGSO      = flag.Bool("gso", false, "send decoded packets to local WireGuard with UDP segmentation offload, grouping runs of equal-size packets (Linux 4.18+; helps on a saturated line, issue #46)")
-	fGSOLimit = flag.Int("gso-limit", 64, "with -gso or -wire-gso: most packets per group (2..64)")
-)
-
 const gsoMaxBytes = 65507 // a UDP datagram's payload, the group's limit
 
-var gsoOn bool // -gso, after the probe
+var gsoOn bool // -gso or -wire-gso is on and the kernel has it (startGSO)
 
 // gctr counts -gso's work, for the stats line.
 var gctr struct {
@@ -42,15 +35,14 @@ var gctr struct {
 	off                  atomic.Bool   // turned off by a refused send
 }
 
-func parseGSO() error {
-	if !*fGSO && !*fWireGSO {
+// startGSO asks the kernel whether it has what -gso or -wire-gso needs. -gso fails without it;
+// -wire-gso then does ordinary sends.
+func startGSO() error {
+	if !conf.gso && !conf.wireGSO {
 		return nil
 	}
-	if *fGSOLimit < 2 || *fGSOLimit > 64 {
-		return fmt.Errorf("-gso-limit %d: want 2..64", *fGSOLimit)
-	}
 	if err := gsoProbe(); err != nil {
-		if *fGSO {
+		if conf.gso {
 			return fmt.Errorf("-gso: %v", err)
 		}
 		log.Printf("-wire-gso unavailable: %v; using ordinary UDP sends", err)
@@ -63,8 +55,8 @@ func parseGSO() error {
 // newLocalWriter is the writer towards local WireGuard: with -gso, through a gsoWriter.
 func newLocalWriter(s sock) *writer {
 	w := newWriter(s, nil)
-	if *fGSO && gsoOn && w.mmsg {
-		w.bw = newGSOWriter(w.bw, *fGSOLimit)
+	if conf.gso && gsoOn && w.mmsg {
+		w.bw = newGSOWriter(w.bw, conf.gsoLimit)
 	}
 	return w
 }

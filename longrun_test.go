@@ -520,13 +520,11 @@ func TestLongRunsLine(t *testing.T) {
 	if s := (longRuns{1, 2, 3}).String(); s != "" {
 		t.Fatalf("off: %q", s)
 	}
-	defer func(n int) { *fPeerMax = n }(*fPeerMax)
-	*fPeerMax = 25
+	t.Cleanup(setConf(func(s *settings) { s.peerMax = 25 }))
 	if s := (longRuns{2, 300, 120}).String(); s != " | long-runs over 50 unreported 2 packets 300 unrecovered 120" {
 		t.Fatalf("%q", s)
 	}
-	defer func(n int) { *fReportClasses = n }(*fReportClasses)
-	*fReportClasses = 20
+	t.Cleanup(setConf(func(s *settings) { s.reportClasses = 20 }))
 	if s := (classTotals{1, 2, 3, 4, 5, 6, 7, 8, 9}).String(); !strings.HasSuffix(s, " unknown-blocks n 5 failed 6 data 7 unrec 8 left-out-blocks n 9") {
 		t.Fatalf("%q", s)
 	}
@@ -537,8 +535,7 @@ func TestLongRunsLine(t *testing.T) {
 
 // The receiver's trace says that its reports leave loss out; the sender's says nothing.
 func TestLongRunsTraceHeader(t *testing.T) {
-	defer func(n int) { *fPeerMax = n }(*fPeerMax)
-	*fPeerMax = 25
+	t.Cleanup(setConf(func(s *settings) { s.peerMax = 25 }))
 	tr := startTracer(t, 4)
 	for _, kind := range []string{"tx", "rx"} {
 		tr.newStream("client", kind, "l", "r", 0).rec(&tf.Record{Kind: tf.KEvent, Idx: tf.EvOpen}, 0)

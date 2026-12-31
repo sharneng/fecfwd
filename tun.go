@@ -3,35 +3,17 @@ package main
 import (
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/netip"
 	"os"
-	"strings"
 	"sync/atomic"
 
-	"github.com/flynn/noise"
 	"github.com/sharneng/fecfwd/internal/chapoly"
 	"golang.org/x/net/ipv4"
-)
-
-var (
-	fTun          = flag.String("tun", "", "Linux point-to-point IP TUN interface; one process per peer")
-	fTunKey       = flag.String("tun-auth-keyfile", "", "32-byte binary preshared key for Noise IKpsk2")
-	fTunPrivate   = flag.String("tun-private-key", "", "32-byte binary X25519 private key")
-	fTunPeer      = flag.String("tun-peer-key", "", "32-byte binary X25519 peer public key")
-	fTunAlg       = flag.String("tun-auth-alg", "gmac", "TUN protection: gmac or poly1305 (authenticated plaintext), gcm or chacha20poly1305 (encrypted); the ChaCha20-Poly1305 family suits CPUs without AES instructions")
-	fTunUnsafe    = flag.Bool("tun-unsafe", false, "TEST ONLY: permit unauthenticated TUN packets from a fixed UDP peer")
-	fTunPathMTU   = flag.Int("tun-path-mtu", 1500, "IPv4 WAN path MTU for TUN, including outer IP and UDP headers")
-	fTunAllow     = flag.String("tun-allow-src", "", "comma-separated IPv4 source prefixes allowed from the peer (required on hub)")
-	fTunWireTrace = flag.String("tun-wire-trace", "", "optional CSV of authenticated wire counters, FEC IDs and I/O times; diagnostic overhead")
-	fTunTraceMax  = flag.Int64("tun-wire-trace-max", tunTraceDefaultMax, "with -tun-wire-trace: largest trace file, bytes; tracing stops there")
 )
 
 const (
@@ -55,7 +37,6 @@ const (
 
 var (
 	tunAuth  *tunTransport
-	tunAllow []netip.Prefix
 	tunBadIP atomic.Uint64
 )
 
@@ -212,110 +193,10 @@ func readTunKey(path string) ([]byte, error) {
 	return b, nil
 }
 
-func tunSetup() error {
-	if *fTun == "" {
-		if *fTunKey != "" || *fTunPrivate != "" || *fTunPeer != "" || *fTunUnsafe || *fTunAllow != "" || *fTunAlg != "gmac" || *fTunWireTrace != "" || *fTunPathMTU != 1500 || *fTunTraceMax != tunTraceDefaultMax {
-			return errors.New("TUN options require -tun")
-		}
-		return nil
-	}
-	if *fGSO {
-		return errors.New("-tun does not support local UDP -gso; use -wire-gso")
-	}
-	if *fTunUnsafe && *fKey == "-" {
-		return errors.New("-k - derives the key from the TUN preshared key: not with -tun-unsafe")
-	}
-	if tunMode(*fTunAlg) == 0 {
-		return errors.New("-tun-auth-alg must be gmac, gcm, poly1305 or chacha20poly1305")
-	}
-	if *fTunAllow != "" {
-		for _, token := range strings.Split(*fTunAllow, ",") {
-			p, err := netip.ParsePrefix(token)
-			if err != nil || !p.Addr().Is4() {
-				return fmt.Errorf("-tun-allow-src: invalid IPv4 prefix %q", token)
-			}
-			tunAllow = append(tunAllow, p.Masked())
-		}
-	}
-	overhead := 0
-	if *fTunUnsafe {
-		if *fTunKey != "" || *fTunPrivate != "" || *fTunPeer != "" || *fTunAlg != "gmac" || *fTunWireTrace != "" {
-			return errors.New("-tun-unsafe cannot use authentication options")
-		}
-	} else {
-		if *fTunKey == "" || *fTunPrivate == "" || *fTunPeer == "" {
-			return errors.New("-tun requires -tun-private-key, -tun-peer-key and -tun-auth-keyfile")
-		}
-		if *fServer && len(tunAllow) == 0 {
-			return errors.New("authenticated hub requires -tun-allow-src")
-		}
-		priv, err := readTunKey(*fTunPrivate)
-		if err != nil {
-			return err
-		}
-		private, err := ecdh.X25519().NewPrivateKey(priv)
-		if err != nil {
-			return err
-		}
-		peer, err := readTunKey(*fTunPeer)
-		if err != nil {
-			return err
-		}
-		public, err := ecdh.X25519().NewPublicKey(peer)
-		if err != nil {
-			return err
-		}
-		if _, err = private.ECDH(public); err != nil {
-			return fmt.Errorf("invalid TUN peer key: %w", err)
-		}
-		psk, err := readTunKey(*fTunKey)
-		if err != nil {
-			return err
-		}
-		if string(private.PublicKey().Bytes()) == string(peer) {
-			return errors.New("TUN local and peer static keys must differ")
-		}
-		// The largest control datagram, the (wrapped) initiation, must fit the path too.
-		if c := tunInitLen + tunKeyOvh() + 28; c > *fTunPathMTU {
-			return fmt.Errorf("-tun-path-mtu %d: below the %d-byte handshake initiation (IPv4/UDP included)", *fTunPathMTU, c)
-		}
-		tunAuth = newTunTransport(*fClient, tunMode(*fTunAlg), noise.DHKey{Private: priv, Public: private.PublicKey().Bytes()}, peer, psk)
-		overhead = tunOverhead
-	}
-	overhead += tunKeyOvh()
-	if *fTunPathMTU < 68 || *fTunPathMTU > 65535 || maxPayload < 68 || maxInner+overhead+28 > *fTunPathMTU {
-		return fmt.Errorf("-maxpkt %d exceeds TUN path budget (inner IP minimum 68; WAN MTU %d, overhead %d)", maxPayload, *fTunPathMTU, hdrLen+2+overhead+28)
-	}
-	// Reserve room for the fixed-size Noise initiation, even with a small inner MTU.
-	bufSize = max(maxInner+overhead+1, tunInitLen+tunKeyOvh()+1)
-	if *fTunWireTrace == "" && *fTunTraceMax != tunTraceDefaultMax {
-		return errors.New("-tun-wire-trace-max requires -tun-wire-trace")
-	}
-	if *fTunTraceMax < tunTraceMinBudget {
-		return fmt.Errorf("-tun-wire-trace-max must be at least %d bytes", tunTraceMinBudget)
-	}
-	if *fTunWireTrace != "" {
-		var err error
-		tunAuth.trace, err = openTunWireTrace(*fTunWireTrace, *fTunTraceMax)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// tunKeyOvh is -k's worst-case growth of a TUN datagram (issue #52); 0 without -k.
-func tunKeyOvh() int {
-	if *fKey != "" || *fKeyFile != "" {
-		return obfsOvh
-	}
-	return 0
-}
-
-// obfsKey derives -k -'s obfuscation key from the link's preshared key, domain-separated
+// pskObfsKey derives -k -'s obfuscation key from the link's preshared key, domain-separated
 // from the Noise and admission keys.
-func (t *tunTransport) obfsKey() string {
-	mac := hmac.New(sha256.New, t.psk)
+func pskObfsKey(psk []byte) string {
+	mac := hmac.New(sha256.New, psk)
 	mac.Write([]byte("fecfwd FT01 obfuscation v1"))
 	return string(mac.Sum(nil))
 }
@@ -345,7 +226,7 @@ type tunDevice struct{ *os.File }
 func (t *tunDevice) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 	for i := range ms {
 		b := ms[i].Buffers[0]
-		if !tunIPOK(b, tunAllow) {
+		if !tunIPOK(b, conf.tunAllow) {
 			tunBadIP.Add(1)
 			continue
 		}
@@ -368,7 +249,7 @@ func tunWireOverhead() int {
 }
 
 func authLine() string {
-	if *fTun == "" {
+	if conf.tun == "" {
 		return ""
 	}
 	s := fmt.Sprintf(" | tun badip %d", tunBadIP.Load())

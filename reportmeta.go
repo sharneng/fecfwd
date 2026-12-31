@@ -22,13 +22,10 @@ package main
 import (
 	"crypto/rand"
 	"encoding/binary"
-	"flag"
 	"sync"
 	"sync/atomic"
 	"time"
 )
-
-var fReportTarget = flag.Bool("report-target", false, "send the parity target (-status par_target, k, max) with each loss report (tReportT, issue #62); the peer must read tReportT (it drops them otherwise)")
 
 const (
 	tReportT   = 0xA8
@@ -74,8 +71,8 @@ func processTarget(wall time.Time) int {
 
 // parTargetLocked is processTarget with senders held.
 func parTargetLocked(wall time.Time) int {
-	t, any := parProf.max, false
-	if !parProf.adaptive {
+	t, any := conf.max, false
+	if !conf.adaptive {
 		return t
 	}
 	for s := range senders.set {
@@ -95,10 +92,10 @@ func parTargetLocked(wall time.Time) int {
 // now samples the target: the time the report is built, not when the batch that triggered it was read.
 func buildReport(d *decoder, b []byte, now time.Time) int {
 	n := d.encodeReport(b)
-	if !*fReportTarget {
+	if !conf.reportTarget {
 		return n
 	}
-	return putTarget(b, processTarget(now), parProf.k, parProf.max, reportGen(), rtSend.seq.Add(1))
+	return putTarget(b, processTarget(now), conf.k, conf.max, reportGen(), rtSend.seq.Add(1))
 }
 
 // putTarget turns the tReport in b[:reportLen] into a tReportT with this metadata.

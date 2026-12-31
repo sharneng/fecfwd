@@ -387,8 +387,8 @@ func TestShortReplayStart(t *testing.T) {
 // Server sessions share the table built once in main: a new session builds nothing (it is
 // created on the receive loop, so building there would stall every session).
 func TestShortTableShared(t *testing.T) {
-	defer func(e float64, tb fm.ShortTable) { *fShortEps, shortTbl = e, tb }(*fShortEps, shortTbl)
-	*fShortEps = 0.1
+	defer func(tb fm.ShortTable) { shortTbl = tb }(shortTbl)
+	t.Cleanup(setConf(func(s *settings) { s.shortEps = 0.1 }))
 	shortTbl = fm.NewShortTable(20, 20, 0.001)
 	a, b := adaptFor(20, 0, 20), adaptFor(20, 0, 20)
 	if a.eps != 0.001 || &a.pfail[1][0] != &shortTbl[1][0] || &b.pfail[1][0] != &shortTbl[1][0] {

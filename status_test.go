@@ -227,9 +227,9 @@ func TestStatusCountersAcrossSessionChurn(t *testing.T) {
 // With -pace, the gauges give the queued bytes and the oldest queued packet's age, across
 // encode loops, and fall to zero when the queues drain.
 func TestStatusPaceGauges(t *testing.T) {
-	old := paceCfg
-	paceCfg = &pace.Config{Rate: 1e6, Burst: 2000, MaxAge: int64(time.Second), MaxBytes: 1 << 20}
-	defer func() { paceCfg = old }()
+	t.Cleanup(setConf(func(s *settings) {
+		s.pace = &pace.Config{Rate: 1e6, Burst: 2000, MaxAge: int64(time.Second), MaxBytes: 1 << 20}
+	}))
 	var now int64 = 1_000
 	mk := func() *sender {
 		w := newWriter(sock{}, nil)
@@ -292,9 +292,7 @@ func (b *blockSend) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 // Without -pace, packets pushed are counted before a send call can block, including the
 // writer's implicit flush when its buffer fills mid-batch.
 func TestStatusWireCountedBeforeBlockedSend(t *testing.T) {
-	old := paceCfg
-	paceCfg = nil
-	defer func() { paceCfg = old }()
+	t.Cleanup(setConf(func(s *settings) { s.pace = nil }))
 	w := newWriter(sock{}, nil)
 	bs := newBlockSend()
 	w.bw = bs
@@ -329,9 +327,9 @@ func TestStatusWireCountedBeforeBlockedSend(t *testing.T) {
 // With -pace, the queue left after a release is published before the released packets go to
 // the writer, so a blocked first send shows the backlog and its age.
 func TestStatusQueueBeforeBlockedSend(t *testing.T) {
-	old := paceCfg
-	paceCfg = &pace.Config{Rate: 1e6, Burst: 2000, MaxAge: int64(time.Second), MaxBytes: 1 << 20}
-	defer func() { paceCfg = old }()
+	t.Cleanup(setConf(func(s *settings) {
+		s.pace = &pace.Config{Rate: 1e6, Burst: 2000, MaxAge: int64(time.Second), MaxBytes: 1 << 20}
+	}))
 	var now atomic.Int64
 	now.Store(1_000)
 	w := newWriter(sock{}, nil)
@@ -344,7 +342,7 @@ func TestStatusQueueBeforeBlockedSend(t *testing.T) {
 	pkt := make([]byte, 1000)
 	charge := pace.Charge(1000, 0)
 	// The same pacer, replayed, says how many are released at once.
-	ref := pace.New(*paceCfg)
+	ref := pace.New(*conf.pace)
 	for i := 0; i < 4; i++ {
 		s.push(pkt, nil)
 		ref.Push(charge, 1_000)
@@ -372,9 +370,9 @@ func TestStatusQueueBeforeBlockedSend(t *testing.T) {
 // The queue gauges come from one sample: a reader never pairs an empty queue with an age, or
 // a backlog with no age, while a sender fills and drains its queue.
 func TestStatusQueueGaugesCoherent(t *testing.T) {
-	old := paceCfg
-	paceCfg = &pace.Config{Rate: 1e9, Burst: 2000, MaxAge: int64(time.Second), MaxBytes: 1 << 20}
-	defer func() { paceCfg = old }()
+	t.Cleanup(setConf(func(s *settings) {
+		s.pace = &pace.Config{Rate: 1e9, Burst: 2000, MaxAge: int64(time.Second), MaxBytes: 1 << 20}
+	}))
 	var now atomic.Int64
 	now.Store(1)
 	w := newWriter(sock{}, nil)

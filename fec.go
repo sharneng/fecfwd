@@ -54,24 +54,30 @@ const (
 	tParity            = 0xF2
 )
 
-// Packet sizes, set from -maxpkt by setMaxPayload:
+// sizes are the packet sizes that follow from -maxpkt:
 //
-//	maxPayload  plain payload, as WireGuard sends it
-//	maxInner    fecfwd packet: header + 2-byte length + payload (parity carries the length too)
-//	maxRecv     longest inner packet received: maxInner, or a report if longer (a small -maxpkt;
-//	            issue #62: every receiver takes both report types, whatever its data MTU)
-//	bufSize     per packet buffer: maxRecv + worst-case obfuscation growth + 1, so wrap fits
-//	            and any datagram longer than the limits (or truncated to the buffer) shows as too long
+//	payload  plain payload, as WireGuard sends it
+//	inner    fecfwd packet: header + 2-byte length + payload (parity carries the length too)
+//	recv     longest inner packet received: inner, or a report if longer (a small -maxpkt;
+//	         issue #62: every receiver takes both report types, whatever its data MTU)
+//	buf      per packet buffer: recv + worst-case obfuscation growth + 1, so wrap fits
+//	         and any datagram longer than the limits (or truncated to the buffer) shows as too long
+type sizes struct{ payload, inner, recv, buf int }
+
+func sizesFor(payload int) sizes {
+	inner := hdrLen + 2 + payload
+	recv := max(inner, reportMax)
+	return sizes{payload: payload, inner: inner, recv: recv, buf: recv + obfsOvh + 1}
+}
+
+// The process's packet sizes, set by start.
 var maxPayload, maxInner, maxRecv, bufSize int
 
 func init() { setMaxPayload(defaultMaxPayload) }
 
-func setMaxPayload(n int) {
-	maxPayload = n
-	maxInner = hdrLen + 2 + n
-	maxRecv = max(maxInner, reportMax)
-	bufSize = maxRecv + obfsOvh + 1
-}
+func setMaxPayload(n int) { setSizes(sizesFor(n)) }
+
+func setSizes(s sizes) { maxPayload, maxInner, maxRecv, bufSize = s.payload, s.inner, s.recv, s.buf }
 
 // receiveBudget is shared by the UDP server's decoders under the server lock.
 // It bounds open-block packet storage across all live sessions.
@@ -471,8 +477,8 @@ func newDecoder(p *pool) *decoder {
 	if p.src != nil {
 		p.src.maxFree = p.maxFree // set before the receive pipeline starts
 	}
-	return &decoder{cs: newReceiveCodecs(p.codecBudget), p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1, cls: newClassCount(*fReportClasses),
-		bufferLimit: min(holdBlocks*maxShards, receiveBufferBytes/bufSize), rep: newLossReport(*fPeerMax)}
+	return &decoder{cs: newReceiveCodecs(p.codecBudget), p: p, sh: make([][]byte, maxShards), miss: make([]int, 0, maxShards), lastN: 1, lastK: 1, cls: newClassCount(conf.reportClasses),
+		bufferLimit: min(holdBlocks*maxShards, receiveBufferBytes/bufSize), rep: newLossReport(conf.peerMax)}
 }
 
 // restart discards a previous sender's block state while retaining cumulative

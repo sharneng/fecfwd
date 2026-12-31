@@ -1,9 +1,7 @@
 package main
 
 import (
-	"flag"
 	"fmt"
-	"log"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -16,41 +14,6 @@ import (
 // -pace (issue #24): space the FEC packets an encode loop sends at a rate ceiling, so a clump
 // (a stalled vCPU's backlog, a read batch, a block's parity) leaves spread out instead of at
 // line rate. See package pace.
-var (
-	fPace      = flag.String("pace", "", "pace the FEC sends at this rate ceiling, bit/s, e.g. 500M: the shaper's rate plus room for parity (empty: off)")
-	fPaceDelay = flag.Duration("pace-delay", 100*time.Millisecond, "with -pace: queue-age bound; a packet that has waited this long is sent at once, above the ceiling")
-	fPaceBurst = flag.Int("pace-burst", 16<<10, "with -pace: burst credit, bytes")
-	fPaceMax   = flag.Int("pace-max", 8<<20, "with -pace: queue-size bound, bytes (beyond it packets are sent at once)")
-)
-
-var paceCfg *pace.Config // nil: off
-
-// paceSetup checks the -pace flags.
-func paceSetup() {
-	if *fPace == "" {
-		if *fPaceObs {
-			log.Fatalf("-pace-obs needs -pace")
-		}
-		return
-	}
-	bps, err := parseRate(*fPace)
-	if err != nil || bps < 1e6 {
-		log.Fatalf("-pace %s: want a rate of at least 1M bit/s (%v)", *fPace, err)
-	}
-	if *fPaceDelay <= 0 {
-		log.Fatalf("-pace-delay %v: want a positive duration", *fPaceDelay)
-	}
-	if *fPaceBurst < bufSize+obfsOvh+pace.IPUDP || *fPaceMax < *fPaceBurst {
-		log.Fatalf("-pace-burst %d, -pace-max %d: want %d <= burst <= max", *fPaceBurst, *fPaceMax, bufSize+obfsOvh+pace.IPUDP)
-	}
-	c := pace.Config{Rate: bps / 8, Burst: float64(*fPaceBurst), MaxAge: int64(*fPaceDelay), MaxBytes: *fPaceMax}
-	if err := c.Check(); err != nil {
-		log.Fatalf("-pace: %v", err)
-	}
-	paceCfg = &c
-	log.Printf("pace: ceiling %.0f Mbit/s (IPv4 packets, -k overhead counted at its largest), burst %d bytes, queue bounds %v and %d bytes",
-		bps/1e6, *fPaceBurst, *fPaceDelay, *fPaceMax)
-}
 
 // Pacer counters, all encode loops (shown in the stats line with -pace).
 var sctr struct {
@@ -66,7 +29,7 @@ var sctr struct {
 func sendWaited(ns int64) {
 	sctr.out.Add(1)
 	sctr.waitNS.Add(uint64(max(ns, 0)))
-	if paceCfg != nil && ns > paceCfg.MaxAge {
+	if conf.pace != nil && ns > conf.pace.MaxAge {
 		sctr.late.Add(1)
 	}
 	for m := sctr.maxWaitNS.Load(); ns > m && !sctr.maxWaitNS.CompareAndSwap(m, ns); m = sctr.maxWaitNS.Load() {
@@ -112,10 +75,10 @@ func newSender(w *writer, p *pool) *sender {
 		s.wrapOvh = obfsOvh
 	}
 	s.wrapOvh += w.authOvh
-	if paceCfg != nil {
-		s.pc = pace.New(*paceCfg)
+	if conf.pace != nil {
+		s.pc = pace.New(*conf.pace)
 		w.enq, w.clock, w.waited = make([]int64, len(w.msgs)), s.clock, sendWaited
-		if *fPaceObs {
+		if conf.paceObs {
 			s.pc.Detail = true
 			s.obs = newPaceObs(s, w.tr)
 			w.called, w.flushing = s.obs.called, s.obs.flushing
@@ -261,7 +224,7 @@ func (s *sender) next() (time.Time, bool) {
 var pace0 [7]uint64
 
 func paceLine() string {
-	if paceCfg == nil {
+	if conf.pace == nil {
 		return ""
 	}
 	v := [7]uint64{sctr.out.Load(), sctr.waitNS.Load(), sctr.late.Load(), sctr.escapes.Load(), sctr.ageEsc.Load(), sctr.excessPkts.Load(), sctr.excessBytes.Load()}

@@ -15,9 +15,7 @@ import (
 // -report-target, tReportT and peer_* (issue #62).
 
 func withReportTarget(t *testing.T, on bool) {
-	old := *fReportTarget
-	t.Cleanup(func() { *fReportTarget = old })
-	*fReportTarget = on
+	t.Cleanup(setConf(func(s *settings) { s.reportTarget = on }))
 }
 
 // freshPeer starts the test with no accepted target, and leaves none behind.
@@ -157,9 +155,7 @@ func TestReportTTargetIsParTarget(t *testing.T) {
 	check("back to 0", now, 0)
 	check("reports lost", now.Add(reportsLost+time.Millisecond), 20)
 
-	oldMin := *fMinPar
-	t.Cleanup(func() { *fMinPar = oldMin })
-	*fMinPar = 5
+	t.Cleanup(setConf(func(s *settings) { s.minPar = 5 }))
 	a.setShortEps(0.001)
 	check("-minpar and -shorteps", now, 0)
 

@@ -214,8 +214,8 @@ func TestPadRunGSO(t *testing.T) {
 
 // wireGSO gives an encode loop's wire writer a padRun with -k, and none without -k or GSO.
 func TestWireGSOSetup(t *testing.T) {
-	oldW, oldOn := *fWireGSO, gsoOn
-	defer func() { *fWireGSO, gsoOn = oldW, oldOn }()
+	defer func(on bool) { gsoOn = on }(gsoOn)
+	t.Cleanup(setConf(func(*settings) {}))
 	o := newObfs("test key")
 	for _, c := range []struct {
 		name          string
@@ -228,7 +228,8 @@ func TestWireGSOSetup(t *testing.T) {
 		{"-k, probe failed", true, false, o, false, false},
 		{"-k", false, true, o, false, false},
 	} {
-		*fWireGSO, gsoOn = c.flag, c.on
+		setConf(func(s *settings) { s.wireGSO = c.flag })
+		gsoOn = c.on
 		w := newWriter(sock{}, c.ob)
 		w.mmsg = true
 		w.bw = &fakeGSOSend{}

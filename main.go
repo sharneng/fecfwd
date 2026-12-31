@@ -15,7 +15,6 @@ package main
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"log"
 	"math"
@@ -26,8 +25,6 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/metrics"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -46,34 +43,7 @@ const (
 	defaultSessionBurst = 32
 )
 
-var (
-	fClient           = flag.Bool("c", false, "client mode: -l is where local WireGuard sends, -r is the server")
-	fServer           = flag.Bool("s", false, "server mode: -l is the public FEC port, -r is local WireGuard")
-	fListen           = flag.String("l", "", "listen address, host:port")
-	fRemote           = flag.String("r", "", "remote address, host:port")
-	fLocalPeer        = flag.String("local-peer", "", "UDP client: authorized local sender and return destination, IPv4 host:port (empty: learn from valid local datagrams)")
-	fFEC              = flag.String("f", "20:10", "FEC for what this end sends: k:m (m=0: none), or k:min:max to adapt m to the measured loss")
-	fTarget           = flag.Float64("target", 100*defaultTarget, "with -f k:min:max: aim for at most this % of data lost after repair")
-	fTimeout          = flag.Duration("timeout", 4*time.Millisecond, "close a partly filled block after this long")
-	fStats            = flag.Duration("stats", 0, "log counters at this interval (0: never)")
-	fDrop             = flag.Float64("drop", 0, "TEST ONLY: drop this share of received FEC packets")
-	fRcvBuf           = flag.Int("rcvbuf", 4<<20, "socket receive buffer, bytes")
-	fKey              = flag.String("k", "", "obfuscation key; both ends must match (empty: plain wire format; with -tun, \"-\" derives it from the preshared key)")
-	fKeyFile          = flag.String("kfile", "", "read the obfuscation key from this file (keeps it out of ps)")
-	fMaxSessions      = flag.Int("max-sessions", 32, "UDP server: maximum concurrent sessions, including those closing")
-	fMaxSessionsPerIP = flag.Int("max-sessions-per-ip", 8, "UDP server: maximum concurrent sessions per source IPv4 address")
-	fSessionRate      = flag.Int("session-rate", defaultSessionRate, "UDP server: new-session allocation attempts per second")
-	fSessionBurst     = flag.Int("session-burst", defaultSessionBurst, "UDP server: burst capacity for new-session allocation attempts")
-	fServerRXBytes    = flag.Int("server-rx-bytes", 32<<20, "UDP server: total open-block packet buffer budget, bytes")
-	fMaxPkt           = flag.Int("maxpkt", defaultMaxPayload, "largest UDP payload forwarded, bytes; larger ones are dropped (both ends: the same)")
-	fSteer            = flag.Bool("steer", false, "with -f k:min:max: steer the parity until the data lost after repair averages -target, instead of keeping it at most that")
-	fShortEps         = flag.Float64("shorteps", 0, "with -f k:min:max: give a short block at least the parity for at most this % of such blocks to fail at the measured loss, capped by max (0: off)")
-	fMinPar           = flag.Int("minpar", -1, "parity floor for a short block that gets parity: at least this many parity packets, capped by max (-1: 2 with -f k:min:max, else 0)")
-)
-
 var ob *obfs // nil: no obfuscation
-
-var startDebug func() // set by pprof.go in builds with -tags pprof
 
 type counters struct {
 	in, out, enc, flushed, reports, oversize atomic.Uint64
@@ -101,8 +71,8 @@ type sock struct {
 }
 
 func newSock(c *net.UDPConn) sock {
-	c.SetReadBuffer(*fRcvBuf)
-	c.SetWriteBuffer(*fRcvBuf)
+	c.SetReadBuffer(conf.rcvBuf)
+	c.SetWriteBuffer(conf.rcvBuf)
 	return sock{c: c, pc: ipv4.NewPacketConn(c)}
 }
 
@@ -444,16 +414,16 @@ func (w *writer) drop() {
 // wireGSO sets up -wire-gso on an encode loop's wire writer: its sends go through a gsoWriter
 // and, with -k, its padding is chosen per run (issue #52).
 func wireGSO(w *writer) {
-	if !*fWireGSO || !gsoOn || !w.mmsg {
+	if !conf.wireGSO || !gsoOn || !w.mmsg {
 		return
 	}
 	if w.obfuscates() {
-		w.run = newPadRun(*fGSOLimit, w.authOvh)
+		w.run = newPadRun(conf.gsoLimit, w.authOvh)
 	}
 	if aw, ok := w.bw.(*tunWireWriter); ok {
-		aw.bw = newGSOWriter(aw.bw, *fGSOLimit)
+		aw.bw = newGSOWriter(aw.bw, conf.gsoLimit)
 	} else {
-		w.bw = newGSOWriter(w.bw, *fGSOLimit)
+		w.bw = newGSOWriter(w.bw, conf.gsoLimit)
 	}
 }
 
@@ -469,12 +439,12 @@ func encodeLoop(src, dst sock, to func() net.Addr, k, m int, a *adapt, acceptSrc
 	seq := rand.Uint32()
 	e := newEncoder(k, m, seq, p, a)
 	e.tr = tx
-	e.minpar = *fMinPar
+	e.minpar = conf.minPar
 	tx.event(tf.EvOpen, seq, 0)
 	w := newWriter(dst, ob)
 	wireGSO(w)
 	var tp *txPipe
-	if txPipeMode > 1 {
+	if conf.pipelineTx > 1 {
 		// -pipeline-tx: the encoder's writer only hands packets to the writing stage, which
 		// sends them with w (issue #46)
 		tp = newTxPipe(src, w, p, stop)
@@ -511,7 +481,7 @@ type encPath struct {
 func (x *encPath) deadline() time.Time {
 	var dl time.Time
 	if x.e.n > 0 {
-		dl = x.e.opened.Add(*fTimeout)
+		dl = x.e.opened.Add(conf.timeout)
 	}
 	if t, ok := x.snd.next(); ok && (dl.IsZero() || t.Before(dl)) {
 		dl = t
@@ -523,7 +493,7 @@ func (x *encPath) deadline() time.Time {
 // is due.
 func (x *encPath) idle() {
 	x.addr = x.to()
-	if (x.addr != nil || tunAuth != nil) && x.e.n > 0 && time.Since(x.e.opened) >= *fTimeout {
+	if (x.addr != nil || tunAuth != nil) && x.e.n > 0 && time.Since(x.e.opened) >= conf.timeout {
 		x.e.flush(x.emit)
 		ctr.flushed.Add(1)
 	}
@@ -555,7 +525,7 @@ func (x *encPath) batch(msgs []ipv4.Message, bufs [][]byte, n int, take func(i i
 		if msg.N <= 0 {
 			continue
 		}
-		if *fTun != "" && !tunIPOK(bufs[i][hdrLen:hdrLen+msg.N], nil) {
+		if conf.tun != "" && !tunIPOK(bufs[i][hdrLen:hdrLen+msg.N], nil) {
 			tunBadIP.Add(1)
 			continue
 		}
@@ -574,7 +544,7 @@ func (x *encPath) batch(msgs []ipv4.Message, bufs [][]byte, n int, take func(i i
 		enc++
 	}
 	ctr.enc.Add(enc)
-	if e.n > 0 && time.Since(e.opened) >= *fTimeout {
+	if e.n > 0 && time.Since(e.opened) >= conf.timeout {
 		e.flush(x.emit)
 		ctr.flushed.Add(1)
 	}
@@ -650,7 +620,7 @@ func readHow(err error) uint32 {
 var testDrops atomic.Uint64 // packets -drop dropped (shown in the stats line when -drop is set)
 
 func lossy() bool {
-	if *fDrop > 0 && rand.Float64() < *fDrop {
+	if conf.drop > 0 && rand.Float64() < conf.drop {
 		testDrops.Add(1)
 		return true
 	}
@@ -660,17 +630,15 @@ func lossy() bool {
 // ------------------------------------------------------------ client
 
 func client(k, mmin, mmax int, configuredPeer *net.UDPAddr) {
-	la, err := net.ResolveUDPAddr("udp4", *fListen)
+	la, err := conf.listen.resolve()
 	check(err)
-	ra, err := net.ResolveUDPAddr("udp4", *fRemote)
+	ra, err := conf.remote.resolve()
 	check(err)
 	var local sock
 	var wireAddr *net.UDPAddr
-	if *fTun != "" {
-		if la.Port == 0 && (tunAuth == nil || *fServer) || (tunAuth == nil || *fClient) && (ra.Port == 0 || ra.IP == nil || ra.IP.IsUnspecified()) {
-			log.Fatal("-tun hub/unsafe mode needs a local UDP port; initiator/unsafe mode needs a remote IP and port")
-		}
-		tun, err := openTun(*fTun)
+	if conf.tun != "" {
+		check(conf.checkTunEnds(la, ra))
+		tun, err := openTun(conf.tun)
 		check(err)
 		local.tun = tun
 		wireAddr = la
@@ -689,7 +657,7 @@ func client(k, mmin, mmax int, configuredPeer *net.UDPAddr) {
 	}
 	server := unmapped(ra)
 	role := "client"
-	if *fTun != "" && *fServer {
+	if conf.tun != "" && conf.server {
 		role = "server"
 	}
 	txs := trc.newStream(role, "tx", addrString(rc.LocalAddr()), ra.String(), 0)
@@ -716,7 +684,7 @@ func client(k, mmin, mmax int, configuredPeer *net.UDPAddr) {
 	x := &rxPath{rxs: rxs, txs: txs, a: a, rw: newWriter(remote, ob), rb: make([]byte, reportMax), cb: make([]byte, reportCLen), ra: ra, server: server}
 	p := &pool{}
 	var sp *spool
-	if pipeMode > 1 {
+	if conf.pipeline > 1 {
 		sp = &spool{}
 		p.src = sp
 	}
@@ -726,8 +694,8 @@ func client(k, mmin, mmax int, configuredPeer *net.UDPAddr) {
 		defer x.mu.Unlock()
 		return x.d.counts(), -1
 	})
-	if pipeMode > 1 {
-		newRxPipe(pipeMode, remote, newLocalWriter(local), x, sp, peer.addr.Load).start()
+	if conf.pipeline > 1 {
+		newRxPipe(conf.pipeline, remote, newLocalWriter(local), x, sp, peer.addr.Load).start()
 		select {} // the pipeline runs for the life of the process
 	}
 	r := newReader(remote, 0)
@@ -869,7 +837,7 @@ func (x *rxPath) batch(msgs []ipv4.Message, bufs [][]byte, now time.Time, tnow i
 		}
 	}
 	if got && now.Sub(x.lastRep) >= reportEvery {
-		if *fReportClasses > 0 {
+		if conf.reportClasses > 0 {
 			x.rw.add(x.cb[:d.buildClasses(x.cb, rxs, tnow)], x.ra) // first: the report it goes with acts on it
 		}
 		x.rw.add(x.rb[:buildReport(d, x.rb, time.Now())], x.ra) // the target as of now, not the batch's read
@@ -1003,16 +971,16 @@ func (t *sessionTable) admit(ap netip.AddrPort, buf []byte, n int, now time.Time
 }
 
 func server(k, mmin, mmax int) {
-	la, err := net.ResolveUDPAddr("udp4", *fListen)
+	la, err := conf.listen.resolve()
 	check(err)
-	wgAddr, err := net.ResolveUDPAddr("udp4", *fRemote)
+	wgAddr, err := conf.remote.resolve()
 	check(err)
 	pc, err := net.ListenUDP("udp4", la)
 	check(err)
 	pub := newWireSock(pc)
 
 	p := &pool{
-		receive:     &receiveBudget{limit: *fServerRXBytes / bufSize},
+		receive:     &receiveBudget{limit: conf.serverRXBytes / bufSize},
 		codecBudget: newServerCodecBudget(),
 	} // shared receive budgets
 	r := newReader(pub, 0)
@@ -1021,7 +989,7 @@ func server(k, mmin, mmax int) {
 	// mu guards sessions and their decoders (the reaper and the stats line read them);
 	// the read loop holds it for each batch, uncontended but for those two.
 	var mu sync.Mutex
-	sessions := newSessionTable(*fMaxSessions, *fMaxSessionsPerIP, *fSessionRate, *fSessionBurst)
+	sessions := newSessionTable(conf.maxSessions, conf.maxSessionsIP, conf.sessionRate, conf.sessionBurst)
 	var touched, reporting []*session
 	flushTouched := func() {
 		for _, s := range touched {
@@ -1132,7 +1100,7 @@ func server(k, mmin, mmax int) {
 		}
 		for _, s := range reporting {
 			if tnow.Sub(s.lastRep) >= reportEvery {
-				if *fReportClasses > 0 {
+				if conf.reportClasses > 0 {
 					rw.add(cb[:s.d.buildClasses(cb, s.rx, ttr)], s.peer) // first: the report it goes with acts on it
 				}
 				rw.add(rb[:buildReport(s.d, rb, time.Now())], s.peer) // the target as of now, not the batch's read
@@ -1203,11 +1171,11 @@ func decLine(c dcount) string {
 // stats logs the counters every -stats. dec returns the decoder counters (on a server,
 // summed over its live and reaped sessions) and the number of sessions (-1 on a client).
 func stats(dec func() (dcount, int)) {
-	if *fStats <= 0 {
+	if conf.stats <= 0 {
 		return
 	}
 	var pk0, ms0, mn0, mx0 uint64
-	for range time.Tick(*fStats) {
+	for range time.Tick(conf.stats) {
 		s := fmt.Sprintf("in %d out %d encoded %d short-blocks %d oversize %d", ctr.in.Load(), ctr.out.Load(), ctr.enc.Load(), ctr.flushed.Load(), ctr.oversize.Load())
 		c, n := dec()
 		s += decLine(c)
@@ -1216,10 +1184,10 @@ func stats(dec func() (dcount, int)) {
 		s += c.cls.String()
 		if n >= 0 {
 			s += fmt.Sprintf(" sessions %d session-limited %d session-rate-limited %d", n, ctr.sessionLimited.Load(), ctr.sessionRateLimited.Load())
-		} else if *fTun == "" {
+		} else if conf.tun == "" {
 			s += fmt.Sprintf(" local-src-rejected %d", ctr.localSrcRejected.Load())
 		}
-		if *fDrop > 0 {
+		if conf.drop > 0 {
 			s += fmt.Sprintf(" testdrop %d", testDrops.Load())
 		}
 		s += sendLine()
@@ -1228,15 +1196,15 @@ func stats(dec func() (dcount, int)) {
 		s += pipeLine()
 		s += gsoLine()
 		s += authLine()
-		if *fPaceObs && trc != nil {
+		if conf.paceObs && trc != nil {
 			paceMarkReq.Add(1) // each paced loop notes this line in its trace (EvPaceMark)
 		}
-		if adaptive {
+		if conf.adaptive {
 			// since the last line, per data packet sent: average m, share at min and at max
 			pk, ms, mn, mx := actr.pkts.Load(), actr.msum.Load(), actr.atMin.Load(), actr.atMax.Load()
 			if d := pk - pk0; d > 0 {
 				s += fmt.Sprintf(" | fec m %.1f at-min %d%% at-max %d%%", float64(ms-ms0)/float64(d), 100*(mn-mn0)/d, 100*(mx-mx0)/d)
-				if *fSteer {
+				if conf.steer {
 					s += fmt.Sprintf(" steer full %+.1f short x%.2f", float64(steerZ.full.Load())/1000, math.Exp(float64(steerZ.short.Load())/1000))
 				}
 			} else {
@@ -1313,41 +1281,18 @@ func unmapped(a *net.UDPAddr) netip.AddrPort {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }
 
-var (
-	adaptive bool          // -f k:min:max with min < max
-	shortTbl fm.ShortTable // -shorteps: built once in main, before any session, and shared
-)
+var shortTbl fm.ShortTable // -shorteps: built once in start, before any session, and shared
 
 func adaptFor(k, mmin, mmax int) *adapt {
 	if mmin == mmax {
 		return nil
 	}
-	a := newAdapt(k, mmin, mmax, *fTarget/100)
-	a.useShortTable(*fShortEps/100, shortTbl)
-	if *fSteer {
+	a := newAdapt(k, mmin, mmax, conf.target/100)
+	a.useShortTable(conf.shortEps/100, shortTbl)
+	if conf.steer {
 		a.setSteer()
 	}
 	return a
-}
-
-// parseFEC reads -f: k:m (fixed, min = max = m) or k:min:max.
-func parseFEC(f string) (k, mmin, mmax int, err error) {
-	p := strings.Split(f, ":")
-	if len(p) < 2 || len(p) > 3 {
-		return 0, 0, 0, fmt.Errorf("-f %q: want k:m or k:min:max", f)
-	}
-	v := make([]int, len(p))
-	for i, x := range p {
-		if v[i], err = strconv.Atoi(x); err != nil {
-			return 0, 0, 0, fmt.Errorf("-f %q: %v", f, err)
-		}
-	}
-	k, mmin, mmax = v[0], v[1], v[len(v)-1]
-	// k = 1 (every packet its own block, parity = copies) has no real use; refused since adaptive FEC.
-	if k < 2 || mmin < 0 || mmin > mmax || k+mmax > maxShards {
-		return 0, 0, 0, fmt.Errorf("-f %q: want k >= 2, 0 <= min <= max, k+max <= %d", f, maxShards)
-	}
-	return
 }
 
 func check(err error) {
@@ -1357,116 +1302,61 @@ func check(err error) {
 }
 
 func main() {
-	flag.Parse()
 	log.SetFlags(0)
-	configuredPeer, err := resolveLocalPeer(*fLocalPeer, *fClient && !*fServer, *fTun != "")
-	check(err)
-	k, mmin, mmax, err := parseFEC(*fFEC)
-	check(err)
-	adaptive = mmin < mmax
-	parProf.k, parProf.max, parProf.adaptive = k, mmax, adaptive
-	if *fTarget <= 0 || *fTarget >= 100 {
-		log.Fatalf("-target %v: want a percentage between 0 and 100, e.g. 0.1", *fTarget)
+	o, err := parseOptions(os.Args[0], os.Args[1:], os.Stderr)
+	if err == errHelp {
+		os.Exit(0)
 	}
-	// TUN's default payload fits the configured WAN MTU; explicit limits are validated.
-	if *fTun != "" {
-		explicit := false
-		flag.Visit(func(f *flag.Flag) {
-			if f.Name == "maxpkt" {
-				explicit = true
-			}
-		})
-		if !explicit {
-			overhead := tunOverhead
-			if *fTunUnsafe {
-				overhead = 0
-			}
-			*fMaxPkt = *fTunPathMTU - 28 - hdrLen - 2 - overhead - tunKeyOvh()
-		}
-	}
-	// The wire packet (payload + 10, + 18 with -k) must fit in one UDP datagram.
-	if *fMaxPkt < 1 || *fMaxPkt > 65507-hdrLen-2-obfsOvh {
-		log.Fatalf("-maxpkt %d: want 1..%d", *fMaxPkt, 65507-hdrLen-2-obfsOvh)
-	}
-	setMaxPayload(*fMaxPkt)
-	if *fServer && *fTun == "" {
-		if *fMaxSessions <= 0 || *fMaxSessionsPerIP <= 0 {
-			log.Fatal("-max-sessions and -max-sessions-per-ip must be positive")
-		}
-		if *fSessionRate <= 0 || *fSessionBurst <= 0 || time.Duration(*fSessionBurst) > (1<<63-1)/workInterval(*fSessionRate) {
-			log.Fatal("-session-rate and -session-burst must be positive, with a burst duration that fits in time.Duration")
-		}
-		if *fServerRXBytes < bufSize {
-			log.Fatalf("-server-rx-bytes must allow at least one %d-byte packet buffer", bufSize)
-		}
-	}
-	check(tunSetup())
-	paceSetup()
-	check(parsePipeline())
-	check(parsePipelineTx())
-	check(parseGSO())
-	pipeProfSetup()
-	if pipeMode > 1 && !*fClient && *fTun == "" {
-		log.Fatalf("-pipeline %s: client only (-c) for now", *fPipeline)
-	}
-	if *fShortEps < 0 || *fShortEps >= 100 {
-		log.Fatalf("-shorteps %v: want a percentage between 0 (off) and 100, e.g. 0.1", *fShortEps)
-	}
-	if *fSteer && !adaptive {
-		log.Fatalf("-steer needs adaptive FEC (-f k:min:max with min < max)")
-	}
-	if *fReportClasses != 0 && (*fReportClasses < 2 || *fReportClasses >= maxShards) {
-		log.Fatalf("-report-classes %d: want the peer's data packets per full block (its -f k), 2..%d, or 0 for off", *fReportClasses, maxShards-1)
-	}
-	if *fShortEps > 0 && !adaptive {
-		log.Fatalf("-shorteps needs adaptive FEC (-f k:min:max with min < max): it sizes parity from the measured loss")
-	}
-	if *fShortEps > 0 {
-		// Up to about a second for the largest blocks: here, not in a session's first packet.
-		shortTbl = fm.NewShortTable(k, mmax, *fShortEps/100)
-	}
-	if *fPeerMax < 0 || *fPeerMax >= maxShards {
-		log.Fatalf("-peer-max %d: want 0..%d", *fPeerMax, maxShards-1)
-	}
-	if *fMinPar < -1 || *fMinPar > maxShards {
-		log.Fatalf("-minpar %d: want 0..%d, or -1 for the default", *fMinPar, maxShards)
-	}
-	if *fMinPar == -1 {
-		*fMinPar = 0
-		if adaptive {
-			*fMinPar = 2
-		}
-	}
-	if *fListen == "" || (*fRemote == "" && (tunAuth == nil || *fClient)) || *fClient == *fServer {
-		fmt.Fprintln(os.Stderr, "usage: fecfwd -c|-s -l host:port -r host:port [-f k:m | k:min:max]")
-		flag.PrintDefaults()
+	if err != nil {
 		os.Exit(2)
 	}
-	if *fKeyFile != "" {
-		b, err := os.ReadFile(*fKeyFile)
-		check(err)
-		*fKey = strings.TrimSpace(string(b))
-		if *fKey == "" {
-			log.Fatalf("-kfile %s: empty", *fKeyFile)
+	s, err := o.validate()
+	if err == errUsage {
+		fmt.Fprintln(os.Stderr, "usage: fecfwd -c|-s -l host:port -r host:port [-f k:m | k:min:max]")
+		o.flags.PrintDefaults()
+		os.Exit(2)
+	}
+	check(err)
+	start(s)
+}
+
+// start runs the process with these settings and doesn't return. What can still fail here
+// depends on the machine: names to look up, the kernel's GSO, files to write, sockets, the device.
+func start(s *settings) {
+	conf = s
+	setSizes(s.size)
+	localPeer, err := resolveLocalPeer(s.localPeer)
+	check(err)
+	if t := s.tunKeys; t != nil {
+		tunAuth = newTunTransport(s.client, t.mode, t.own, t.peer, t.psk)
+		if s.tunWireTrace != "" {
+			tunAuth.trace, err = openTunWireTrace(s.tunWireTrace, s.tunTraceMax)
+			check(err)
 		}
 	}
-	if key := *fKey; key != "" {
-		if key == "-" { // -k - (issue #52): derived from the TUN link's preshared key
-			if tunAuth == nil {
-				log.Fatal("-k -: derives the key from the TUN preshared key; needs -tun with -tun-auth-keyfile")
-			}
-			key = tunAuth.obfsKey()
-		}
-		ob = newObfs(key)
+	if p := s.pace; p != nil {
+		log.Printf("pace: ceiling %.0f Mbit/s (IPv4 packets, -k overhead counted at its largest), burst %d bytes, queue bounds %v and %d bytes",
+			p.Rate*8/1e6, int(p.Burst), time.Duration(p.MaxAge), p.MaxBytes)
+	}
+	check(startGSO())
+	if s.pipeProf {
+		pm = &pipeMetrics{}
+	}
+	if s.shortEps > 0 {
+		// Up to about a second for the largest blocks: here, not in a session's first packet.
+		shortTbl = fm.NewShortTable(s.k, s.max, s.shortEps/100)
+	}
+	if s.key != "" {
+		ob = newObfs(s.key)
 		if tunAuth != nil {
 			tunAuth.ob = ob
 		}
 	}
 	if startDebug != nil {
-		startDebug()
+		startDebug(s.pprof)
 	}
 	traceStart()
-	check(statusStart(*fStatus, *fStatusOptional, nil))
+	check(statusStart(s.status, s.statusOptional, nil))
 	if trc != nil || tunAuth != nil && tunAuth.trace != nil {
 		// Close the trace files cleanly (close events, buffers written) on SIGTERM or SIGINT.
 		sig := make(chan os.Signal, 1)
@@ -1482,9 +1372,9 @@ func main() {
 			os.Exit(0)
 		}()
 	}
-	if *fClient || *fTun != "" {
-		client(k, mmin, mmax, configuredPeer)
+	if s.client || s.tun != "" {
+		client(s.k, s.min, s.max, localPeer)
 	} else {
-		server(k, mmin, mmax)
+		server(s.k, s.min, s.max)
 	}
 }

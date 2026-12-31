@@ -12,10 +12,9 @@ import (
 // an address (the client's writers) and on a connected socket with no address (a server
 // session's socket to WireGuard).
 func TestGSOLoopback(t *testing.T) {
-	old, oldOn := *fGSO, gsoOn
-	defer func() { *fGSO, gsoOn = old, oldOn }()
-	*fGSO = true
-	if err := parseGSO(); err != nil {
+	defer func(on bool) { gsoOn = on }(gsoOn)
+	t.Cleanup(setConf(func(s *settings) { s.gso = true }))
+	if err := startGSO(); err != nil {
 		t.Skipf("no UDP_SEGMENT here: %v", err)
 	}
 	for _, connected := range []bool{false, true} {
