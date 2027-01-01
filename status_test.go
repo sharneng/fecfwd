@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -391,16 +392,34 @@ func TestStatusQueueGaugesCoherent(t *testing.T) {
 				s.push(pkt, nil)
 			}
 			s.send()
-			now.Add(1 << 20) // the next send drains it
-			s.send()
+			for s.pc.Len() > 0 { // the credit covers about two packets per send
+				now.Add(1 << 20)
+				s.send()
+			}
 		}
 	}()
-	for i := 0; i < 20000; i++ {
-		st := snapshot(now.Load() + 1<<30)
+	// Both states must be seen: with one only, there is nothing to mix up.
+	var empty, backlog int
+	deadline := time.Now().Add(20 * time.Second)
+	for i := 0; i < 20000 || empty == 0 || backlog == 0; i++ {
+		if time.Now().After(deadline) {
+			stop.Store(true)
+			<-done
+			t.Fatalf("after %d samples: %d with an empty queue, %d with a backlog; want both", i, empty, backlog)
+		}
+		// The latest time there is, not the fake clock plus a margin: the sender can move that
+		// clock past any margin while this goroutine waits for a CPU, and a packet from later
+		// than the reader's time has age 0.
+		st := snapshot(math.MaxInt64)
 		if (st.queueBytes == 0) != (st.queueAge == 0) {
 			stop.Store(true)
 			<-done
 			t.Fatalf("incoherent gauges: %d bytes, age %d", st.queueBytes, st.queueAge)
+		}
+		if st.queueBytes == 0 {
+			empty++
+		} else {
+			backlog++
 		}
 	}
 	stop.Store(true)
