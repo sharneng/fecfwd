@@ -133,7 +133,7 @@ For WireGuard over `udp:`, its own MTU can be at most 32 less than the payload. 
 On SIGHUP fecfwd reads the config file and the key files again and takes the changes while traffic goes on (issue #95). Sessions stay.
 
 - **Live:** `fec` MIN and MAX, also between fixed and adaptive; `target`, `short-target`, `short-min`, `block-timeout`, `log-interval`, `tun-allow`, `pace` and `max-sessions`.
-- **Only with a restart:** K in `fec` and every other key, also when only the content of a key file changed.
+- **Only with a restart:** K in `fec` and every other key. For `private-key`, `peer-key`, `psk` and `obfs` that is also another content of the key file, or another path, even if that file has the same key.
 - **All or nothing.** If something is wrong, or a change needs a restart, nothing changes and the log says why. Otherwise one line lists each change, e.g. `reload: fec 20:0:20 -> 20:0:25`.
 - **The command line still wins.** The line warns about a changed key that has no effect because of it.
 - `LOCAL`, `WIRE` and `-s` stay, and a `WIRE` file isn't read again. Both ends can be reloaded in any order: no live key must match at the other end.
@@ -301,7 +301,7 @@ With `psk = derived` at both ends there is no third secret to make and copy. Eac
 
 - **If only a private key leaks,** a separate `psk` still protects. If the whole machine is read, assume that both are lost.
 - **If X25519 is broken later,** a separate `psk` can protect traffic that was recorded before, as long as the `psk` stays secret and the cipher holds. That goes only for the ciphers that encrypt, `gcm` and `chacha20poly1305`, and not for the first handshake message.
-- **`derived` gives up both.** Whoever gets either end's private key can calculate the `psk`.
+- **`derived` gives up both.** Whoever gets either end's private key, or breaks X25519, can calculate the `psk`. But if a private key leaks later, sessions that have ended stay protected with `gcm` and `chacha20poly1305`, apart from the first handshake message, because each session also uses fresh keys.
 
 `gmac` and `poly1305` don't encrypt, whatever the `psk` is, and `obfs` only hides the look of the traffic.
 

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/ecdh"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
@@ -233,6 +234,48 @@ func TestReloadRestartOnly(t *testing.T) {
 			t.Errorf("with the old keys back: %q", out)
 		}
 	})
+}
+
+// For a key that can be file:PATH, the same bytes from another place need a restart (issue #88).
+func TestReloadKeySource(t *testing.T) {
+	values := map[string]string{"private-key": "c.private", "peer-key": "s.public", "psk": "psk", "obfs": "obfs-key"}
+	order := []string{"private-key", "peer-key", "psk", "obfs"}
+	for _, key := range order {
+		rig := &reloadRig{t: t, dir: configDir(t)}
+		if err := os.WriteFile(filepath.Join(rig.dir, "obfs-key"), []byte(marker), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rig.copy(values[key], "same")
+		inline := marker
+		if key != "obfs" {
+			b, err := os.ReadFile(filepath.Join(rig.dir, "same"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			inline = base64.StdEncoding.EncodeToString(b)
+		}
+		with := func(value string) string {
+			text := ""
+			for _, k := range order {
+				v := "file:@/" + values[k]
+				if k == key {
+					v = value
+				}
+				text += k + " = " + v + "\n"
+			}
+			return text
+		}
+		file, same := "file:@/"+values[key], "file:@/same"
+		for _, c := range [][2]string{{file, same}, {file, inline}, {inline, same}} {
+			rig.start("tun:t0 hub.invalid:51840", with(c[0]))
+			rig.write(with(c[1]) + "short-min = 1\n")
+			rig.refused(key, "only a restart can change "+key+"\n")
+			rig.write(with(c[0]) + "short-min = 1\n")
+			if out := rig.reload(); !strings.HasPrefix(out, "reload: short-min ") {
+				t.Errorf("%s: another setting: %q", key, out)
+			}
+		}
+	}
 }
 
 // other writes a third key pair, o.private and o.public.
