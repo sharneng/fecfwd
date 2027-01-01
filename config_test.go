@@ -57,25 +57,25 @@ func loadLine(dir, line, file string) (*config, error) {
 }
 
 const (
-	udpClient = "udp:127.0.0.1:5400 hub.invalid:51831"
-	udpServer = "-s udp:127.0.0.1:51820 :51831"
-	tunClient = "-o private-key=file:@/c.private -o peer-key=file:@/s.public -o psk=file:@/psk tun:t0 hub.invalid:51840"
-	tunServer = "-s -o private-key=file:@/s.private -o peer-key=file:@/c.public -o psk=file:@/psk -o tun-allow=10.0.0.0/8 tun:t0 :51840"
+	udpClient = "udp:127.0.0.1:4000 hub.invalid:41001"
+	udpServer = "-s udp:127.0.0.1:51820 :41001"
+	tunClient = "-o private-key=file:@/c.private -o peer-key=file:@/s.public -o psk=file:@/psk tun:t0 hub.invalid:41000"
+	tunServer = "-s -o private-key=file:@/s.private -o peer-key=file:@/c.public -o psk=file:@/psk -o tun-allow=10.0.0.0/8 tun:t0 :41000"
 	adaptive  = "-f 20:0:25 "
 )
 
 func TestConfigEnds(t *testing.T) {
 	dir := configDir(t)
 	for _, c := range []struct{ args, listen, remote, tun string }{
-		{udpClient, "127.0.0.1:5400", "hub.invalid:51831", ""},
-		{udpServer, ":51831", "127.0.0.1:51820", ""},
-		{tunClient, ":0", "hub.invalid:51840", "t0"},
-		{tunServer, ":51840", "", "t0"},
-		{"udp::5400 1.2.3.4:5", ":5400", "1.2.3.4:5", ""},
-		{"udp:localhost:5400 1.2.3.4:5", "localhost:5400", "1.2.3.4:5", ""},
+		{udpClient, "127.0.0.1:4000", "hub.invalid:41001", ""},
+		{udpServer, ":41001", "127.0.0.1:51820", ""},
+		{tunClient, ":0", "hub.invalid:41000", "t0"},
+		{tunServer, ":41000", "", "t0"},
+		{"udp::4000 1.2.3.4:5", ":4000", "1.2.3.4:5", ""},
+		{"udp:localhost:4000 1.2.3.4:5", "localhost:4000", "1.2.3.4:5", ""},
 		{"-s udp:wg:5 0.0.0.0:6", "0.0.0.0:6", "wg:5", ""},
 		{"-s udp:wg:5 10.0.0.1:6", "10.0.0.1:6", "wg:5", ""},
-		{"udp::5400 file:@/wire", ":5400", "hub.invalid:5", ""},
+		{"udp::4000 file:@/wire", ":4000", "hub.invalid:5", ""},
 		// Options before, between and after the arguments.
 		{"udp:wg:5 -s :6", ":6", "wg:5", ""},
 		{"udp:wg:5 :6 -s", ":6", "wg:5", ""},
@@ -514,24 +514,24 @@ func describe(s *settings) string {
 func TestConfigConversion(t *testing.T) {
 	dir := configDir(t)
 	for _, c := range []struct{ name, old, args, file, want string }{
-		{"UDP client", "-c -l 127.0.0.1:5400 -r hub.invalid:51831", udpClient, "",
-			`client tun="" 127.0.0.1:5400>hub.invalid:51831 payload=1500 buf=1529 obfs=off fec=20:10:10 short-min=0 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[]`},
-		{"UDP client, all", "-c -l 127.0.0.1:5400 -r hub.invalid:51831 -f 20:0:25 -target 1 -shorteps 2 -minpar 3 -timeout 8ms -stats 10m -rcvbuf 1048576 -kfile @/obfs -maxpkt 1444 -local-peer 127.0.0.1:51820 -gso -wire-gso -gso-limit 32 -pipeline 2 -pace 50M -pace-delay 20ms -pace-burst 20000 -status /st -trace /tr -trace-leg a -drop 0.1",
+		{"UDP client", "-c -l 127.0.0.1:4000 -r hub.invalid:41001", udpClient, "",
+			`client tun="" 127.0.0.1:4000>hub.invalid:41001 payload=1500 buf=1529 obfs=off fec=20:10:10 short-min=0 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[]`},
+		{"UDP client, all", "-c -l 127.0.0.1:4000 -r hub.invalid:41001 -f 20:0:25 -target 1 -shorteps 2 -minpar 3 -timeout 8ms -stats 10m -rcvbuf 1048576 -kfile @/obfs -maxpkt 1444 -local-peer 127.0.0.1:51820 -gso -wire-gso -gso-limit 32 -pipeline 2 -pace 50M -pace-delay 20ms -pace-burst 20000 -status /st -trace /tr -trace-leg a -drop 0.1",
 			udpClient + " -debug drop=0.1", "fec = 20:0:25\ntarget = 1!\nshort-target = 2\nshort-min = 3\nblock-timeout = 8ms\nlog-interval = 10m\nsockbuf = 1MiB\nobfs = file:@/obfs\nmtu = 1500\nlocal-endpoint = 127.0.0.1:51820\ngso = 32/32\npipeline = /2\npace = 50M:20ms:20000\nstatus-file = /st\ntrace = a:/tr",
-			`client tun="" 127.0.0.1:5400>hub.invalid:51831 payload=1444 buf=1473 obfs=key a key fec=20:0:25 short-min=3 gso=32/32 pipeline=1/2 timeout=8ms stats=10m0s sockbuf=1048576 status="/st" trace=a:/tr drop=0.1 local=127.0.0.1:51820 allow=[] target=1 most short=2 pace=5e+07,20000,20ms`},
-		{"UDP server, steered", "-s -l :51831 -r 127.0.0.1:51820 -f 20:2:20 -target 1 -steer -k secret -pipeline-tx 2 -gso", "-s udp:127.0.0.1:51820 :51831",
+			`client tun="" 127.0.0.1:4000>hub.invalid:41001 payload=1444 buf=1473 obfs=key a key fec=20:0:25 short-min=3 gso=32/32 pipeline=1/2 timeout=8ms stats=10m0s sockbuf=1048576 status="/st" trace=a:/tr drop=0.1 local=127.0.0.1:51820 allow=[] target=1 most short=2 pace=5e+07,20000,20ms`},
+		{"UDP server, steered", "-s -l :41001 -r 127.0.0.1:51820 -f 20:2:20 -target 1 -steer -k secret -pipeline-tx 2 -gso", "-s udp:127.0.0.1:51820 :41001",
 			"fec = 20:2:20\ntarget = 1\nshort-target = off\nobfs = secret\npipeline = 2/\ngso = /64",
-			`server tun="" :51831>127.0.0.1:51820 payload=1500 buf=1529 obfs=key secret fec=20:2:20 short-min=2 gso=1/64 pipeline=2/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] target=1 average short=0`},
-		{"UDP client, -maxpkt without -k", "-c -l :5400 -r hub.invalid:1 -maxpkt 1452 -f 20:0:20", "udp::5400 hub.invalid:1", "mtu = 1490\nfec = 20:0:20\nshort-target = off",
-			`client tun="" :5400>hub.invalid:1 payload=1452 buf=1481 obfs=off fec=20:0:20 short-min=2 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] target=0.1 most short=0`},
-		{"TUN client without -k", "-c -l :0 -r hub.invalid:51840 -tun t0 (keys)", tunClient, "obfs = off",
-			`client tun="t0" :0>hub.invalid:51840 payload=1422 buf=1473 obfs=off fec=20:10:10 short-min=0 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] mode=` + fmt.Sprint(tunMode("gmac"))},
-		{"TUN client with -k -", "-c -l :0 -r hub.invalid:51840 -k - -tun-auth-alg gcm -tun-path-mtu 1492 -wire-gso -f 20:0:25 -target 1 -steer -shorteps 1 -tun t0 (keys)", tunClient, "cipher = gcm\nmtu = 1492\ngso = 64/\nfec = 20:0:25\ntarget = 1",
-			`client tun="t0" :0>hub.invalid:51840 payload=1396 buf=1465 obfs=derived fec=20:0:25 short-min=2 gso=64/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] target=1 average short=1 mode=` + fmt.Sprint(tunMode("gcm"))},
-		{"TUN server with a key", "-s -l :51840 -k secret -pipeline 2 -pipeline-tx 3 -tun-auth-alg chacha20poly1305 -tun t0 -tun-allow-src 10.0.0.0/8 (keys)", tunServer, "cipher = chacha20poly1305\nobfs = secret\npipeline = 3/2",
-			`server tun="t0" :51840> payload=1404 buf=1473 obfs=key secret fec=20:10:10 short-min=0 gso=1/1 pipeline=3/2 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[10.0.0.0/8] mode=` + fmt.Sprint(tunMode("chacha20poly1305"))},
-		{"TUN server, small MTU", "-s -l 10.0.0.1:51840 -kfile @/obfs -tun-path-mtu 400 -tun t0 -tun-allow-src 10.0.0.0/8 (keys)", strings.Replace(tunServer, ":51840", "10.0.0.1:51840", 1), "obfs = file:@/obfs\nmtu = 400",
-			`server tun="t0" 10.0.0.1:51840> payload=304 buf=373 obfs=key a key fec=20:10:10 short-min=0 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[10.0.0.0/8] mode=` + fmt.Sprint(tunMode("gmac"))},
+			`server tun="" :41001>127.0.0.1:51820 payload=1500 buf=1529 obfs=key secret fec=20:2:20 short-min=2 gso=1/64 pipeline=2/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] target=1 average short=0`},
+		{"UDP client, -maxpkt without -k", "-c -l :4000 -r hub.invalid:1 -maxpkt 1452 -f 20:0:20", "udp::4000 hub.invalid:1", "mtu = 1490\nfec = 20:0:20\nshort-target = off",
+			`client tun="" :4000>hub.invalid:1 payload=1452 buf=1481 obfs=off fec=20:0:20 short-min=2 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] target=0.1 most short=0`},
+		{"TUN client without -k", "-c -l :0 -r hub.invalid:41000 -tun t0 (keys)", tunClient, "obfs = off",
+			`client tun="t0" :0>hub.invalid:41000 payload=1422 buf=1473 obfs=off fec=20:10:10 short-min=0 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] mode=` + fmt.Sprint(tunMode("gmac"))},
+		{"TUN client with -k -", "-c -l :0 -r hub.invalid:41000 -k - -tun-auth-alg gcm -tun-path-mtu 1492 -wire-gso -f 20:0:25 -target 1 -steer -shorteps 1 -tun t0 (keys)", tunClient, "cipher = gcm\nmtu = 1492\ngso = 64/\nfec = 20:0:25\ntarget = 1",
+			`client tun="t0" :0>hub.invalid:41000 payload=1396 buf=1465 obfs=derived fec=20:0:25 short-min=2 gso=64/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[] target=1 average short=1 mode=` + fmt.Sprint(tunMode("gcm"))},
+		{"TUN server with a key", "-s -l :41000 -k secret -pipeline 2 -pipeline-tx 3 -tun-auth-alg chacha20poly1305 -tun t0 -tun-allow-src 10.0.0.0/8 (keys)", tunServer, "cipher = chacha20poly1305\nobfs = secret\npipeline = 3/2",
+			`server tun="t0" :41000> payload=1404 buf=1473 obfs=key secret fec=20:10:10 short-min=0 gso=1/1 pipeline=3/2 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[10.0.0.0/8] mode=` + fmt.Sprint(tunMode("chacha20poly1305"))},
+		{"TUN server, small MTU", "-s -l 10.0.0.1:41000 -kfile @/obfs -tun-path-mtu 400 -tun t0 -tun-allow-src 10.0.0.0/8 (keys)", strings.Replace(tunServer, ":41000", "10.0.0.1:41000", 1), "obfs = file:@/obfs\nmtu = 400",
+			`server tun="t0" 10.0.0.1:41000> payload=304 buf=373 obfs=key a key fec=20:10:10 short-min=0 gso=1/1 pipeline=1/1 timeout=4ms stats=0s sockbuf=4194304 status="" trace=: drop=0 local= allow=[10.0.0.0/8] mode=` + fmt.Sprint(tunMode("gmac"))},
 	} {
 		s, err := loadLine(dir, c.args, c.file)
 		if err != nil {
@@ -831,7 +831,7 @@ func FuzzConfigFile(f *testing.F) {
 // FuzzWireFile: any text as a WIRE file. What is accepted is one HOST:PORT that start can use, and
 // reading it again gives the same.
 func FuzzWireFile(f *testing.F) {
-	for _, s := range []string{"hub.invalid:5\n", " 1.2.3.4:51840 ", "a:1\nb:2", "[::1]:5", "", ":5", "a:0", "@", "@:@", "1.2.3:5", "a\x00b:5", "file:/x:5"} {
+	for _, s := range []string{"hub.invalid:5\n", " 1.2.3.4:41000 ", "a:1\nb:2", "[::1]:5", "", ":5", "a:0", "@", "@:@", "1.2.3:5", "a\x00b:5", "file:/x:5"} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, b []byte) {

@@ -51,8 +51,8 @@ func (l classLoop) run(t *testing.T, goal, eps float64) (r classResult) {
 	d.rep, d.cls = newLossReport(l.peerMax), newClassCount(l.cls)
 	// Simulated minutes take seconds, and codecs are built within a budget per second: lift it, and
 	// count what is built.
-	d.cs.build = newWorkBudget(1e9, 1<<61)
-	d.cs.build.updated = time.Now().Add(24 * time.Hour) // no refill: what is spent is what was built
+	d.cs.build = workBudget{interval: 1, capacity: 1 << 61, credit: 1 << 61,
+		updated: time.Now().Add(24 * time.Hour)} // no refill: what is spent is what was built
 	credit := d.cs.build.credit
 	type block struct {
 		k, m, got int

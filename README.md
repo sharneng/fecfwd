@@ -31,11 +31,11 @@ fecfwd -f 20:1 -o local-endpoint=127.0.0.1:WG_PORT udp:127.0.0.1:LOCAL_PORT HUB_
 
 | Setup | Command |
 |---|---|
-| UDP client | `fecfwd udp:127.0.0.1:5400 hub:51831` |
-| UDP server | `fecfwd -s udp:127.0.0.1:51820 :51831` |
-| TUN client | `fecfwd -config hub1.conf tun:us_hub1 hub:51840` |
-| TUN client, address from a file | `fecfwd -config hub1.conf tun:us_hub1 file:/run/fecfwd/hub1.wire` |
-| TUN server | `fecfwd -s -config spoke1.conf tun:cn_spoke1 :51840` |
+| UDP client | `fecfwd udp:127.0.0.1:4000 hub:41001` |
+| UDP server | `fecfwd -s udp:127.0.0.1:51820 :41001` |
+| TUN client | `fecfwd -config hub1.conf tun:fec-hub1 hub:41000` |
+| TUN client, address from a file | `fecfwd -config hub1.conf tun:fec-hub1 file:/run/fecfwd/hub1.wire` |
+| TUN server | `fecfwd -s -config spoke1.conf tun:fec-spoke1 :41000` |
 
 - `LOCAL` is `udp:HOST:PORT` (where a client listens for the local program, where a server sends to it) or `tun:DEVICE`.
 - `WIRE` is `HOST:PORT`, or on a server `:PORT` or `ADDRESS:PORT`. A client also takes `file:PATH` with an absolute path: a file with one line `HOST:PORT`, read once at startup. The log and the status file show the address in use.
@@ -128,6 +128,78 @@ For WireGuard over `udp:`, its own MTU can be at most 32 less than the payload. 
 
 **Signals.** SIGHUP reloads the config file, see below. SIGTERM and SIGINT end fecfwd. SIGUSR1 is only logged, as "not supported yet".
 
+### Four complete examples
+
+Two links, each with both ends. The paths and addresses are examples. `fecfwd -check` with the same arguments checks each one.
+
+**WireGuard over UDP, server.** WireGuard listens on port 51820, the clients' fecfwd on the WAN reach port 41001. `/etc/fecfwd/wg.conf`:
+
+```
+fec          = 20:0:10
+target       = 1!
+obfs         = file:/etc/fecfwd/obfs.key
+mtu          = 1492
+log-interval = 10m
+```
+
+```sh
+fecfwd -s -config /etc/fecfwd/wg.conf udp:127.0.0.1:51820 :41001
+```
+
+**WireGuard over UDP, client.** WireGuard's `Endpoint` is 127.0.0.1:4000, and its own `ListenPort` is 51820. `/etc/fecfwd/wg.conf`:
+
+```
+fec            = 20:1
+obfs           = file:/etc/fecfwd/obfs.key
+mtu            = 1492
+local-endpoint = 127.0.0.1:51820
+log-interval   = 10m
+```
+
+```sh
+fecfwd -config /etc/fecfwd/wg.conf udp:127.0.0.1:4000 192.0.2.10:41001
+```
+
+With `mtu = 1492` and `obfs`, WireGuard's MTU can be at most 1404.
+
+**TUN link, server.** One process and one port for each spoke. `/etc/fecfwd/spoke1.conf`:
+
+```
+private-key  = file:/etc/fecfwd/hub.private
+peer-key     = file:/etc/fecfwd/spoke1.public
+psk          = file:/etc/fecfwd/spoke1.psk
+cipher       = gcm
+tun-allow    = 10.91.0.2/32
+mtu          = 1492
+fec          = 20:0:10
+target       = 1!
+gso          = 64/
+log-interval = 10m
+```
+
+```sh
+fecfwd -s -config /etc/fecfwd/spoke1.conf tun:fec-spoke1 :41000
+```
+
+**TUN link, client.** `/etc/fecfwd/hub.conf`:
+
+```
+private-key  = file:/etc/fecfwd/spoke1.private
+peer-key     = file:/etc/fecfwd/hub.public
+psk          = file:/etc/fecfwd/spoke1.psk
+cipher       = gcm
+mtu          = 1492
+fec          = 20:0
+pipeline     = /2
+log-interval = 10m
+```
+
+```sh
+fecfwd -config /etc/fecfwd/hub.conf tun:fec-hub 192.0.2.10:41000
+```
+
+With `mtu = 1492` and `obfs`, the TUN devices' MTU is at most 1396. [Native Linux IP tunnel](#native-linux-ip-tunnel-issue-50) shows how to make the keys and the devices.
+
 ### Live reload: SIGHUP
 
 On SIGHUP fecfwd reads the config file and the key files again and takes the changes while traffic goes on (issue #95). Sessions stay.
@@ -161,7 +233,7 @@ When the changes apply:
 
 ### Moving from v0.4.1 or older
 
-The old options are gone. Each gives an error that names its replacement. The wire format is the same, so one end can move alone, if the other has v0.4.0 or later and both have the same keys, cipher, `obfs` and MTU.
+The old options are gone. Each gives an error that names its replacement. The wire format is the same, so one end can move alone, if the other has v0.4.0 or later and both have the same keys, cipher, `obfs` and MTU. The [release notes of v0.5.0](docs/releases/v0.5.0.md#moving-a-host) have all the steps for a host, with examples, and what else changes: services, file permissions, scripts and readers of the status file.
 
 | Old | New |
 |---|---|
@@ -186,6 +258,7 @@ The old options are gone. Each gives an error that names its replacement. The wi
 | `-pace R -pace-delay D -pace-burst B` | `pace = R:D:B` |
 | `-stats T`, `-status FILE` | `log-interval = T`, `status-file = FILE` |
 | `-trace DIR -trace-leg LEG` | `trace = LEG:DIR` |
+| `-trace-buf N`, `-trace-min-free N` | `trace-buf = N`, `trace-min-free = N` |
 | `-local-peer ADDR`, `-rcvbuf N` | `local-endpoint = ADDR`, `sockbuf = N` |
 | `-max-sessions N -max-sessions-per-ip M` | `max-sessions = N:M` |
 | `-drop`, `-pace-obs`, `-pipe-prof`, `-pprof` | `-debug drop=...`, `pace-obs`, `pipe-prof`, `pprof=...` |
