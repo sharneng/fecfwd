@@ -96,12 +96,18 @@ var reloadSettings = []setting{
 	}},
 	{"max-sessions", true, func(c *config) any { return [2]int{c.maxSessions, c.maxSessionsIP} }},
 
-	{"private-key", false, func(c *config) any { return c.tunSecret(func(k *tunKeys) []byte { return k.own.Private }) }},
-	{"peer-key", false, func(c *config) any { return c.tunSecret(func(k *tunKeys) []byte { return k.peer }) }},
-	{"psk", false, func(c *config) any { return c.tunSecret(func(k *tunKeys) []byte { return k.psk }) }},
+	{"private-key", false, func(c *config) any {
+		return c.written("private-key", c.tunSecret(func(k *tunKeys) []byte { return k.own.Private }))
+	}},
+	{"peer-key", false, func(c *config) any {
+		return c.written("peer-key", c.tunSecret(func(k *tunKeys) []byte { return k.peer }))
+	}},
+	{"psk", false, func(c *config) any {
+		return c.written("psk", c.tunSecret(func(k *tunKeys) []byte { return k.psk }))
+	}},
 	{"cipher", false, func(c *config) any { return c.tunSecret(func(k *tunKeys) []byte { return []byte{k.mode} }) }},
 	{"mtu", false, func(c *config) any { return strings.TrimLeft(c.keys["mtu"].text, "0") }},
-	{"obfs", false, func(c *config) any { return c.key }},
+	{"obfs", false, func(c *config) any { return c.written("obfs", c.key) }},
 	{"gso", false, func(c *config) any { return [2]int{c.gsoTx, c.gsoRx} }},
 	{"pipeline", false, func(c *config) any { return [2]int{c.pipelineTx, c.pipeline} }},
 	{"sockbuf", false, func(c *config) any { return c.sockBuf }},
@@ -110,6 +116,12 @@ var reloadSettings = []setting{
 	{"trace", false, func(c *config) any { return [2]string{c.traceLeg, c.trace} }},
 	{"trace-buf", false, func(c *config) any { return c.traceBuf }},
 	{"trace-min-free", false, func(c *config) any { return c.traceMinFree }},
+}
+
+// written is a key's value as it is in the configuration, and the secret that it gives: another
+// file needs a restart, even with the same bytes (issue #88).
+func (c *config) written(key, secret string) [2]string {
+	return [2]string{c.keys[key].text, secret}
 }
 
 func (c *config) tunSecret(get func(*tunKeys) []byte) string {

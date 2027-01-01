@@ -1396,6 +1396,7 @@ func start(c *config) {
 	}
 	c.logStart()
 	if t := s.tunKeys; t != nil {
+		check(s.startKeys())
 		tunAuth = newTunTransport(s.client, t.mode, t.own, t.peer, t.psk)
 	}
 	startGSO(gsoProbe)
@@ -1437,7 +1438,7 @@ func start(c *config) {
 func (c *config) bothEnds() string {
 	cipher := ""
 	if c.tun != "" {
-		cipher = "cipher " + c.shown("cipher") + ", "
+		cipher = fmt.Sprintf("cipher %s, psk %s, ", c.shown("cipher"), c.shown("psk"))
 	}
 	obfs := c.shown("obfs")
 	if obfs == "derived" {

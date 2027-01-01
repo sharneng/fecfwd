@@ -84,7 +84,7 @@ Everyday keys:
 |---|---|---|
 | `fec` | Parity this end sends: `K:M`, or `K:MIN:MAX` to adapt it to the measured loss, see [Adaptive FEC](#adaptive-fec-fec--kminmax) | `20:10` |
 | `target` | With `K:MIN:MAX`, the data lost after repair, in %: `1!` for at most 1 %, `1` for 1 % on average | `0.1!` |
-| `private-key`, `peer-key`, `psk` | This end's X25519 private key, the other end's public key, and a secret that both ends share. Base64 as WireGuard's, or `file:PATH` with that text or 32 raw bytes. Needed with `tun:`, not available with `udp:` | none |
+| `private-key`, `peer-key`, `psk` | This end's X25519 private key, the other end's public key, and a secret that both ends share. Base64 as WireGuard's, or `file:PATH` with that text or 32 raw bytes. `psk = derived` calculates the secret from the other two keys, see [below](#psk-a-separate-secret-or-derived). Needed with `tun:`, not available with `udp:` | none |
 | `cipher` | `gmac` or `poly1305` authenticate, `gcm` and `chacha20poly1305` also encrypt. The same at both ends | `gmac` |
 | `tun-allow` | Source prefixes allowed inside the tunnel, separated by commas. Required on a TUN server | all, on a client |
 | `mtu` | The WAN path's MTU, the same at both ends, see below | 1500 with `tun:`, not set with `udp:` |
@@ -133,7 +133,7 @@ For WireGuard over `udp:`, its own MTU can be at most 32 less than the payload. 
 On SIGHUP fecfwd reads the config file and the key files again and takes the changes while traffic goes on (issue #95). Sessions stay.
 
 - **Live:** `fec` MIN and MAX, also between fixed and adaptive; `target`, `short-target`, `short-min`, `block-timeout`, `log-interval`, `tun-allow`, `pace` and `max-sessions`.
-- **Only with a restart:** K in `fec` and every other key, also when only the content of a key file changed.
+- **Only with a restart:** K in `fec` and every other key. For `private-key`, `peer-key`, `psk` and `obfs` that is also another content of the key file, or another path, even if that file has the same key.
 - **All or nothing.** If something is wrong, or a change needs a restart, nothing changes and the log says why. Otherwise one line lists each change, e.g. `reload: fec 20:0:20 -> 20:0:25`.
 - **The command line still wins.** The line warns about a changed key that has no effect because of it.
 - `LOCAL`, `WIRE` and `-s` stay, and a `WIRE` file isn't read again. Both ends can be reloaded in any order: no live key must match at the other end.
@@ -242,7 +242,7 @@ wg genpsk > tun.psk                  # once per link, copy securely to the other
 
 A key file can also hold the 32 raw bytes, as the old options needed. For example, with OpenSSL: `openssl genpkey -algorithm X25519 -out tun.pem`, then `openssl pkey -in tun.pem -outform DER | tail -c 32 > tun.private`, the same with `-pubout` for the public key, and `openssl rand 32 > tun.psk`.
 
-Exchange public keys and securely provision the PSK. Keep private keys and PSKs readable only by the service account. The public key can stand in the config file itself. The commands below use example tunnel addresses and a 1500-byte IPv4 WAN path MTU. Run as an account with access to the configured TUN device.
+Exchange public keys and securely provision the PSK, or choose [`psk = derived`](#psk-a-separate-secret-or-derived). Keep private keys and PSKs readable only by the service account. The public key can stand in the config file itself. The commands below use example tunnel addresses and a 1500-byte IPv4 WAN path MTU. Run as an account with access to the configured TUN device.
 
 ```sh
 # Hub:
@@ -295,6 +295,20 @@ The largest inner packet is `mtu` (default 1500) minus 28 bytes for IPv4/UDP, 10
 
 The summary line includes rejected IP packets, authentication and replay rejection reasons, initiation Noise reads, cheap replay rejections and rate-limited attempts, accepted reordered packets and deepest accepted lag, confirmed sessions and endpoint migrations. `wiretx` and `wirerx` count protected data/parity/report datagrams successfully submitted to the kernel and accepted after authentication, respectively, with IPv4/UDP bytes. Control byte counts are separate (sent successfully and received control-shaped packets); control packet counts include attempts. The existing status wire bytes and pacing charge remain data/parity offered bytes including IP/UDP and protection overhead.
 
+#### `psk`: a separate secret, or `derived`
+
+With `psk = derived` at both ends there is no third secret to make and copy. Each end calculates the same `psk` from its private key and the other end's public key when it starts, and uses it wherever a separate one is used: in the handshake, for the tag on the first packets, and for the default `obfs` key. A separate `psk` (`wg genpsk`) is the stronger choice:
+
+- **If only a private key leaks,** a separate `psk` still protects. If the whole machine is read, assume that both are lost.
+- **If X25519 is broken later,** a separate `psk` can protect traffic that was recorded before, as long as the `psk` stays secret and the cipher holds. That goes only for the ciphers that encrypt, `gcm` and `chacha20poly1305`, and not for the first handshake message.
+- **`derived` gives up both.** Whoever gets either end's private key, or breaks X25519, can calculate the `psk`. But if a private key leaks later, sessions that have ended stay protected with `gcm` and `chacha20poly1305`, apart from the first handshake message, because each session also uses fresh keys.
+
+`gmac` and `poly1305` don't encrypt, whatever the `psk` is, and `obfs` only hides the look of the traffic.
+
+`derived` is always a choice: a `psk` that is left out, wrong or can't be read stops fecfwd. Both ends must use `derived`, or both the same separate `psk`. They don't tell each other which one they use; each logs its own at the start (`psk set` or `psk derived`). If it doesn't match, the link stays silent, as with a wrong address or a blocked port. Changing it needs a restart.
+
+The calculation is `psk = HKDF-SHA256(secret = X25519(own private key, peer public key), no salt, info = "fecfwd FT01 derived psk v1" || client public key || server public key, length = 32)`.
+
 #### TUN session and wire protocol v1
 
 Noise IKpsk2 with X25519, AES-GCM and SHA-256 establishes fresh directional transport keys. The prologue binds the version and configured protection mode. The wire header starts with ASCII `FT01`, one-byte kind (1 initiation, 2 response, 3 protected transport), one-byte mode (1 GMAC, 2 GCM, 3 Poly1305, 4 ChaCha20-Poly1305), and two zero reserved bytes. Handshake messages end in a 16-byte truncated HMAC-SHA256 admission tag. For the initiation only, an eight-byte big-endian Unix-nanosecond timestamp follows the kind prefix and precedes the Noise message; this MAC-authenticated timestamp permits stale initiation rejection before Noise. The independent admission key is HMAC-SHA256 keyed by the link PSK over a protocol label, mode, initiator static public key and responder static public key; the response tag also covers the exact initiation including its tag. Both peers verify this tag before Noise processing or charging the admission budget. The tagged initiation is 144 bytes and the tagged response is 88 bytes. The initiation contains an encrypted copy of the outer timestamp (which must match) and a random nonzero 64-bit process instance ID. The response contains an encrypted random nonzero 64-bit session ID and the responder process instance ID. Both integers are big-endian. The response proves possession of the responder static key and PSK. On the responder the first authenticated transport frame (including an empty keepalive) confirms the pending keys before they replace an established session. An authenticated initiation alone does not change the active keys or endpoint.
@@ -303,7 +317,7 @@ Each protected datagram contains the eight-byte prefix, eight-byte session ID, e
 
 The initiator retransmits an identical handshake every two seconds for up to 20 seconds, then uses a fresh ephemeral. The responder verifies the admission MAC, then rejects timestamps at or below the confirmed or pending timestamp and keeps a bounded FIFO of the last 256 processed admission tags across expiry. Eligible Noise reads are limited to four per second, including failed reads. Invalid MACs and stale or cached replays do not charge the limit. When a candidate arrives inside the limit, the responder retains only the MAC-verified initiation with the highest timestamp. The next available slot processes that candidate, on packet arrival or the 250 ms control ticker. This preserves the work bound and lets a newer initiation reconnect after a hub restart despite a stream of older captures. Replayed packets cannot displace a newer waiting candidate. The responder keeps only one pending response and retransmits it on a duplicate of that initiation before the replay checks. Confirmed initiation timestamps are monotonic while a session is live; expired pending attempts cannot permanently advance this watermark. If a client restarts after its clock moves backward, it may have to wait for the hub's current key to expire. Either restart derives fresh keys. Both peers send empty authenticated keepalives at five-second intervals. The initiator rekeys at two minutes, when either counter reaches 2^30, or after 15 seconds without authenticated receive traffic. The hard key lifetime is four minutes and no send can exceed 2^32-1 counters. Old confirmed keys overlap for at most 20 seconds within the hard lifetime if the peer process instance is unchanged. A new peer instance retires old keys immediately and clears the FEC block state while retaining cumulative counters. Old or reordered packets cannot move the endpoint; only a new-high authenticated counter under the current session can do so. The initiator returns to its configured rendezvous when the current endpoint is unresponsive.
 
-Run the isolated Linux integration with `bench/tun-loopback.sh LINUX_BINARY IMAGE` (image requires iproute2, Python and ping; see script). The `mixed` scenario of `bench/ab.sh` checks that two versions work together. The production path benchmarks, TUN offload investigation and homenet deployment remain separate acceptance steps in issue #50.
+Run the isolated Linux integration with `bench/tun-loopback.sh LINUX_BINARY IMAGE` (image requires iproute2, Python and ping; see script). `bench/psk-links.sh NEW OLD IMAGE` links ends with each kind of `psk`, also with v0.4.1. The `mixed` scenario of `bench/ab.sh` checks that two versions work together. The production path benchmarks, TUN offload investigation and homenet deployment remain separate acceptance steps in issue #50.
 
 ### Pacing: `pace`
 

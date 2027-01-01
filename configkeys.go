@@ -31,7 +31,7 @@ var configKeys = []key{
 	{name: "target", help: "with K:MIN:MAX, % of data lost after repair: N! at most, N on average", def: "0.1!"},
 	{name: "private-key", help: "this end's X25519 private key, base64 or file:PATH; tun: only", def: "none, required with tun:", secret: true},
 	{name: "peer-key", help: "the other end's public key, base64 or file:PATH", def: "none, required with tun:"},
-	{name: "psk", help: "secret shared by both ends, base64 or file:PATH", def: "none, required with tun:", secret: true, words: []string{"derived"}},
+	{name: "psk", help: "secret shared by both ends, base64 or file:PATH; or derived, from the other two keys", def: "none, required with tun:", secret: true, words: []string{"derived"}},
 	{name: "cipher", help: "gmac or poly1305 (authenticated), gcm or chacha20poly1305 (also encrypted); the same at both ends", def: "gmac"},
 	{name: "tun-allow", help: "source prefixes allowed inside the tunnel, separated by commas", def: "all on a client; required on a server"},
 	{name: "mtu", help: "the WAN path's MTU, the same at both ends", def: "1500 with tun:; with udp: not set, payloads up to 1500 bytes"},
@@ -461,8 +461,6 @@ func (l *loader) protection() {
 		l.missing(pair[1], "private-key needs it")
 	case !l.given("psk"):
 		l.missing("psk", "it is required with private-key and peer-key; give both ends the same, e.g. from wg genpsk")
-	case l.keys["psk"].text == "derived":
-		l.bad("psk", "derived is not supported yet: give both ends the same key, e.g. from wg genpsk")
 	default:
 		l.tunnel()
 	}
@@ -475,7 +473,8 @@ func (l *loader) protection() {
 		l.get("obfs", "off")
 	case !l.given("obfs"):
 		l.get("obfs", "derived")
-		s.key = pskObfsKey(s.tunKeys.psk)
+		s.pskObfs = true
+		s.useKeys()
 	default:
 		b, file := l.secretText("obfs")
 		s.key = strings.TrimSpace(string(b))
@@ -513,7 +512,12 @@ func (l *loader) tunnel() {
 	} else if s.server {
 		l.missing("tun-allow", "a server with tun: needs the source addresses it allows, e.g. 10.0.0.2/32")
 	}
-	priv, peer, psk := l.key32("private-key"), l.key32("peer-key"), l.key32("psk")
+	priv, peer := l.key32("private-key"), l.key32("peer-key")
+	var psk []byte
+	derived := l.keys["psk"].text == "derived"
+	if !derived {
+		psk = l.key32("psk")
+	}
 	if l.err != nil {
 		return
 	}
@@ -524,7 +528,9 @@ func (l *loader) tunnel() {
 	}
 	public, err := ecdh.X25519().NewPublicKey(peer)
 	if err == nil {
-		_, err = private.ECDH(public)
+		var shared []byte
+		shared, err = private.ECDH(public) // refuses a peer key that gives all zeros
+		clear(shared)
 	}
 	own := private.PublicKey().Bytes()
 	switch {
@@ -535,14 +541,20 @@ func (l *loader) tunnel() {
 	case string(priv) == string(peer):
 		l.bad("peer-key", "it is the same as private-key: want the other end's public key")
 	}
-	s.tunKeys = &tunKeys{mode: mode, own: noise.DHKey{Private: priv, Public: own}, peer: peer, psk: psk}
+	s.tunKeys = &tunKeys{mode: mode, own: noise.DHKey{Private: priv, Public: own}, peer: peer, psk: psk, derived: derived}
+	if derived && l.prev != nil && l.prev.tunKeys != nil {
+		// A reload keeps the secret from the start. With other keys it is refused anyway.
+		if p := l.prev.tunKeys; p.derived && string(p.own.Private) == string(priv) && string(p.peer) == string(peer) {
+			s.tunKeys.psk = p.psk
+		}
+	}
 }
 
 // sizes reads mtu, which gives the largest payload.
 func (l *loader) sizes() {
 	s := l.settings
 	obfs := 0
-	if s.key != "" {
+	if l.keys["obfs"].text != "off" {
 		obfs = obfsOvh
 	}
 	over := 28 + hdrLen + 2 + obfs

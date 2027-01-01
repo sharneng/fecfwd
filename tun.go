@@ -3,6 +3,8 @@ package main
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -180,6 +182,46 @@ func (r *replayBitmap) accept(seq uint64, c *tunCounters) bool {
 	pos := seq % replayWindow
 	r.seen[pos/64] |= uint64(1) << (pos % 64)
 	return fresh
+}
+
+// derivePSK is psk = derived: the preshared key calculated from this end's private key and the
+// peer's public key, so both ends get the same (issue #96). Whoever has either private key, or can
+// break X25519, has it too; an independent psk protects then. Called once, at the start.
+func derivePSK(private, peer []byte, server bool) ([]byte, error) {
+	own, err := ecdh.X25519().NewPrivateKey(private)
+	if err != nil {
+		return nil, err
+	}
+	public, err := ecdh.X25519().NewPublicKey(peer)
+	if err != nil {
+		return nil, err
+	}
+	shared, err := own.ECDH(public) // an error if it is all zeros
+	if err != nil {
+		return nil, err
+	}
+	defer clear(shared)
+	cl, srv := own.PublicKey().Bytes(), peer
+	if server {
+		cl, srv = srv, cl
+	}
+	return hkdf.Key(sha256.New, shared, nil, "fecfwd FT01 derived psk v1"+string(cl)+string(srv), 32)
+}
+
+// startKeys derives psk, if it is derived, for a process that starts.
+func (s *settings) startKeys() (err error) {
+	if k := s.tunKeys; k.derived {
+		k.psk, err = derivePSK(k.own.Private, k.peer, s.server)
+		s.useKeys()
+	}
+	return err
+}
+
+// useKeys sets the obfs key that comes from psk, once psk is known, unless obfs is set.
+func (s *settings) useKeys() {
+	if k := s.tunKeys; s.pskObfs && k.psk != nil {
+		s.key = pskObfsKey(k.psk)
+	}
 }
 
 // pskObfsKey derives the default obfuscation key from the link's preshared key, domain-separated
