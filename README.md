@@ -31,11 +31,11 @@ fecfwd -f 20:1 -o local-endpoint=127.0.0.1:WG_PORT udp:127.0.0.1:LOCAL_PORT HUB_
 
 | Setup | Command |
 |---|---|
-| UDP client | `fecfwd udp:127.0.0.1:5400 hub:51831` |
-| UDP server | `fecfwd -s udp:127.0.0.1:51820 :51831` |
-| TUN client | `fecfwd -config hub1.conf tun:us_hub1 hub:51840` |
-| TUN client, address from a file | `fecfwd -config hub1.conf tun:us_hub1 file:/run/fecfwd/hub1.wire` |
-| TUN server | `fecfwd -s -config spoke1.conf tun:cn_spoke1 :51840` |
+| UDP client | `fecfwd udp:127.0.0.1:4000 hub:41001` |
+| UDP server | `fecfwd -s udp:127.0.0.1:51820 :41001` |
+| TUN client | `fecfwd -config hub1.conf tun:fec-hub1 hub:41000` |
+| TUN client, address from a file | `fecfwd -config hub1.conf tun:fec-hub1 file:/run/fecfwd/hub1.wire` |
+| TUN server | `fecfwd -s -config spoke1.conf tun:fec-spoke1 :41000` |
 
 - `LOCAL` is `udp:HOST:PORT` (where a client listens for the local program, where a server sends to it) or `tun:DEVICE`.
 - `WIRE` is `HOST:PORT`, or on a server `:PORT` or `ADDRESS:PORT`. A client also takes `file:PATH` with an absolute path: a file with one line `HOST:PORT`, read once at startup. The log and the status file show the address in use.
@@ -132,7 +132,7 @@ For WireGuard over `udp:`, its own MTU can be at most 32 less than the payload. 
 
 Two links, each with both ends. The paths and addresses are examples. `fecfwd -check` with the same arguments checks each one.
 
-**WireGuard over UDP, server.** WireGuard listens on port 51820, the clients' fecfwd on the WAN reach port 51831. `/etc/fecfwd/wg.conf`:
+**WireGuard over UDP, server.** WireGuard listens on port 51820, the clients' fecfwd on the WAN reach port 41001. `/etc/fecfwd/wg.conf`:
 
 ```
 fec          = 20:0:10
@@ -143,10 +143,10 @@ log-interval = 10m
 ```
 
 ```sh
-fecfwd -s -config /etc/fecfwd/wg.conf udp:127.0.0.1:51820 :51831
+fecfwd -s -config /etc/fecfwd/wg.conf udp:127.0.0.1:51820 :41001
 ```
 
-**WireGuard over UDP, client.** WireGuard's `Endpoint` is 127.0.0.1:5400, and its own `ListenPort` is 51820. `/etc/fecfwd/wg.conf`:
+**WireGuard over UDP, client.** WireGuard's `Endpoint` is 127.0.0.1:4000, and its own `ListenPort` is 51820. `/etc/fecfwd/wg.conf`:
 
 ```
 fec            = 20:1
@@ -157,7 +157,7 @@ log-interval   = 10m
 ```
 
 ```sh
-fecfwd -config /etc/fecfwd/wg.conf udp:127.0.0.1:5400 192.0.2.10:51831
+fecfwd -config /etc/fecfwd/wg.conf udp:127.0.0.1:4000 192.0.2.10:41001
 ```
 
 With `mtu = 1492` and `obfs`, WireGuard's MTU can be at most 1404.

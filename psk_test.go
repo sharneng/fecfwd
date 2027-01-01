@@ -290,7 +290,7 @@ func TestPSKReload(t *testing.T) {
 		r.copy("c.private", "k1")
 		r.copy("psk", "k2")
 		other(r)
-		r.start("tun:t0 hub.invalid:51840", keys+psk)
+		r.start("tun:t0 hub.invalid:41000", keys+psk)
 		if err := r.c.startKeys(); err != nil {
 			t.Fatal(err)
 		}

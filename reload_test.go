@@ -86,7 +86,7 @@ const reloadBase = "fec = 20:0:10\ntarget = 2\npace = 50M:8ms\nmax-sessions = 64
 const reloadTun = "tun-allow = 10.0.0.0/8\n"
 
 func TestReloadLiveKeys(t *testing.T) {
-	r := newReloadRig(t, tunServer[:strings.Index(tunServer, "-o tun-allow")]+"tun:t0 :51840", reloadBase[:strings.Index(reloadBase, "max-")]+reloadTun)
+	r := newReloadRig(t, tunServer[:strings.Index(tunServer, "-o tun-allow")]+"tun:t0 :41000", reloadBase[:strings.Index(reloadBase, "max-")]+reloadTun)
 	for _, c := range []struct{ text, log string }{
 		{"fec = 20:2:12", "fec 20:0:10 -> 20:2:12"},
 		{"fec = 20:4", "fec 20:2:12 -> 20:4"},
@@ -209,7 +209,7 @@ func TestReloadRestartOnly(t *testing.T) {
 			r.copy("c.private", "k1")
 			r.copy("psk", "k2")
 			other(r)
-			return r.start("tun:t0 hub.invalid:51840", keys)
+			return r.start("tun:t0 hub.invalid:41000", keys)
 		}()
 		for _, c := range []struct{ key, old, new string }{
 			{"peer-key", "s.public", "o.public"},
@@ -267,7 +267,7 @@ func TestReloadKeySource(t *testing.T) {
 		}
 		file, same := "file:@/"+values[key], "file:@/same"
 		for _, c := range [][2]string{{file, same}, {file, inline}, {inline, same}} {
-			rig.start("tun:t0 hub.invalid:51840", with(c[0]))
+			rig.start("tun:t0 hub.invalid:41000", with(c[0]))
 			rig.write(with(c[1]) + "short-min = 1\n")
 			rig.refused(key, "only a restart can change "+key+"\n")
 			rig.write(with(c[0]) + "short-min = 1\n")
@@ -363,7 +363,7 @@ func TestReloadCommandLineWins(t *testing.T) {
 
 // The address in WIRE's file stays, whatever is in the file now.
 func TestReloadKeepsWire(t *testing.T) {
-	r := newReloadRig(t, "udp:127.0.0.1:5400 file:@/wire", "log-interval = 2s\n")
+	r := newReloadRig(t, "udp:127.0.0.1:4000 file:@/wire", "log-interval = 2s\n")
 	was := r.c.wireAddr
 	if err := os.Remove(filepath.Join(r.dir, "wire")); err != nil {
 		t.Fatal(err)
