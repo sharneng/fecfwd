@@ -485,7 +485,7 @@ func FuzzObfsUnwrap(f *testing.F) {
 					t.Fatalf("n %d, least %d: inner length %d", n, lo, got)
 				}
 				if got != -1 && check {
-					if x := b[0]; x != tData && x != tParity && x != tReport && x != tReportT {
+					if x := b[0]; x != tData && x != tParity && x != tReport && x != tReportT && x != tReportC {
 						t.Fatalf("unwrap accepted inner type %#x", x)
 					}
 				}
@@ -511,7 +511,7 @@ func FuzzObfsUnwrap(f *testing.F) {
 		}
 		b = bytes.Clone(w)
 		got := o.unwrap(b, len(b))
-		ours := len(inner) >= reportLen && (inner[0] == tData || inner[0] == tParity || inner[0] == tReport || inner[0] == tReportT)
+		ours := len(inner) >= reportLen && (inner[0] == tData || inner[0] == tParity || inner[0] == tReport || inner[0] == tReportT || inner[0] == tReportC)
 		if ours && (got != len(inner) || !bytes.Equal(b[:got], inner)) || !ours && got != -1 {
 			t.Fatalf("inner %d (type %#x), padding %d: unwrap gave %d", len(inner), inner[0:min(1, len(inner))], pad, got)
 		}
